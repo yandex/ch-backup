@@ -26,7 +26,7 @@ from ch_backup.backup.copy_deduplication import (
     CopyDeduplication,
     copy_deduplication_cutoff,
 )
-from ch_backup.backup.copy_index import CopyEntries, CopyIndex, EntryIndex
+from ch_backup.backup.copy_index import CopyEntries, EntryIndex
 from ch_backup.backup.copy_report import BackupCopyResult, CopyReport
 from ch_backup.backup.deduplication import StoredFiles, _part_data_exists
 from ch_backup.backup.layout import (
@@ -106,6 +106,7 @@ from ch_backup.storage.object_copy import (
     server_side_copy_possible,
     storage_id,
 )
+from ch_backup.storage.temporary_disk_index import TemporaryDiskIndex
 from ch_backup.util import now, utcnow
 
 
@@ -198,7 +199,7 @@ class BackupCopier:
         self._target_backups: dict[str, BackupMetadata | None] = {}
         self._target_table_files: StoredFiles = {}
         # Files of backups in source storage used to resolve deduplication links.
-        self._source_backup_files: dict[str, CopyIndex] = {}
+        self._source_backup_files: dict[str, TemporaryDiskIndex] = {}
         # Original part identity -> successfully materialized target owner and name.
         self._materialized_parts: dict[tuple, tuple[str, str]] = {}
         self._target_deduplication: CopyDeduplication | None = None
@@ -1144,7 +1145,7 @@ class BackupCopier:
                     f'Copy destination "{path}" is outside the target backup prefixes'
                 )
 
-        destinations = CopyIndex() if self._reencrypt else None
+        destinations = TemporaryDiskIndex() if self._reencrypt else None
         if self._reencrypt:
             if len(prefixes) == 3 and any(
                 _locations_overlap(*prefixes[-1], storage, path)
@@ -1183,7 +1184,7 @@ class BackupCopier:
 
     @staticmethod
     def _validate_export_entry(
-        entry: CopyEntry, prefixes: Sequence[tuple[dict, str]], destinations: CopyIndex
+        entry: CopyEntry, prefixes: Sequence[tuple[dict, str]], destinations: TemporaryDiskIndex
     ) -> None:
         """Reject overwrites of source data and duplicate destination paths."""
         for storage, prefix in prefixes:
@@ -1269,12 +1270,12 @@ class BackupCopier:
                     )
 
     def _validate_staged_disk_archives(
-        self, backup: BackupMetadata, name: str, files: CopyIndex
+        self, backup: BackupMetadata, name: str, files: TemporaryDiskIndex
     ) -> None:
         """Check the disk metadata needed after releasing the source backup and key."""
         root = _key(self._layout.get_backup_path(name)).rstrip("/") + "/"
         for disk in backup.cloud_storage.disks:
-            members = CopyIndex()
+            members = TemporaryDiskIndex()
             for path in self._layout.get_cloud_storage_metadata_remote_paths(
                 name, disk, backup.cloud_storage.compressed, "all"
             ):
@@ -1318,7 +1319,7 @@ class BackupCopier:
         files = self._get_source_backup_files(backup.name)
         source = self._layout.get_backup_path(backup.name).rstrip("/")
 
-        required = CopyIndex()
+        required = TemporaryDiskIndex()
 
         def require(path: str) -> int:
             """Return the size of a required source object."""
@@ -1407,7 +1408,7 @@ class BackupCopier:
 
     @staticmethod
     def _export_definition_paths(
-        backup: BackupMetadata, files: CopyIndex
+        backup: BackupMetadata, files: TemporaryDiskIndex
     ) -> Iterator[str]:
         """Resolve schema and private definition files in their restore layout."""
         databases = backup.get_databases()
@@ -1783,7 +1784,7 @@ class BackupCopier:
         backup_name: str,
         layout: BackupLayout | None = None,
         storage: dict | None = None,
-    ) -> CopyIndex:
+    ) -> TemporaryDiskIndex:
         """
         Return sizes of files of the backup in source storage keyed by path relative to backup directory.
 
@@ -1793,7 +1794,7 @@ class BackupCopier:
         if backup_name not in self._source_backup_files:
             layout = layout or self._layout
             backup_dir = _key(layout.get_backup_path(backup_name)).rstrip("/")
-            files = CopyIndex()
+            files = TemporaryDiskIndex()
             continuation = None
             while True:
                 page, continuation = self._engine(
@@ -1925,7 +1926,7 @@ class BackupCopier:
                     )
                     names = {part.deduplicated_part_name: part for part in source_parts}
                     found = set()
-                    planned_members = CopyIndex() if self._reencrypt else None
+                    planned_members = TemporaryDiskIndex() if self._reencrypt else None
                     table_paths = cloud_table_paths(table)
                     for (
                         remote_path
@@ -2123,7 +2124,7 @@ class BackupCopier:
                 paths = layout.get_cloud_storage_metadata_remote_paths(
                     name, disk_name, backup.cloud_storage.compressed, "all"
                 )
-                planned_members = CopyIndex() if self._reencrypt else None
+                planned_members = TemporaryDiskIndex() if self._reencrypt else None
                 for remote_path in paths:
                     with self._planning_step(result, remote_path):
                         errors = len(result.errors)
@@ -2188,7 +2189,7 @@ class BackupCopier:
 
     @staticmethod
     def _validate_cloud_members(
-        backup: BackupMetadata, disk: str, files: CopyIndex
+        backup: BackupMetadata, disk: str, files: TemporaryDiskIndex
     ) -> None:
         """Require disk metadata for every backed-up part file."""
         for table in backup.get_tables():
@@ -2352,7 +2353,7 @@ class BackupCopier:
             return
         listing = self._list_target_objects(backup, plan)
 
-        def pending(entry: CopyEntry, sizes: CopyIndex = listing) -> bool:
+        def pending(entry: CopyEntry, sizes: TemporaryDiskIndex = listing) -> bool:
             """Keep objects unless both their target size and journal record match."""
             blob = sizes.get(
                 json.dumps([storage_id(entry.dst_storage), _key(entry.dst_path)])
@@ -2691,13 +2692,13 @@ class BackupCopier:
 
     def _list_target_objects(
         self, backup: BackupMetadata, plan: _CopyPlan
-    ) -> CopyIndex:
+    ) -> TemporaryDiskIndex:
         """
         Return sizes of objects of the copied backup in target storages.
 
         On failure nothing is returned, so all objects are copied again.
         """
-        listing: CopyIndex = CopyIndex()
+        listing: TemporaryDiskIndex = TemporaryDiskIndex()
         listed = set()
         try:
             for storage, prefix in self._target_prefixes(backup, plan):
@@ -2727,9 +2728,9 @@ class BackupCopier:
             listing.clear()
         return listing
 
-    def _list(self, storage: dict, prefix: str) -> CopyIndex:
+    def _list(self, storage: dict, prefix: str) -> TemporaryDiskIndex:
         """Index a listing without retaining all keys in RAM."""
-        listing: CopyIndex = CopyIndex()
+        listing: TemporaryDiskIndex = TemporaryDiskIndex()
         continuation = None
         while True:
             page, continuation = self._engine(storage).read_listing_page(
@@ -2878,7 +2879,7 @@ def _locations_overlap(
     )
 
 
-def _reserve_copy_destination(index: CopyIndex, storage: dict, path: str) -> None:
+def _reserve_copy_destination(index: TemporaryDiskIndex, storage: dict, path: str) -> None:
     """Require a single writer for each exported object."""
     key = json.dumps([storage_id(storage), _key(path)])
     if index.put_if_absent(key, b"") is not None:
@@ -2944,7 +2945,7 @@ def _key(path: str | None) -> str:
     return (path or "").lstrip("/")
 
 
-def _listed_size(index: CopyIndex, key: str) -> int | None:
+def _listed_size(index: TemporaryDiskIndex, key: str) -> int | None:
     """Decode a listed size while preserving absent objects."""
     blob = index.get(key)
     return None if blob is None else int(blob)
