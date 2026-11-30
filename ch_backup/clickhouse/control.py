@@ -19,7 +19,7 @@ from ch_backup.backup.metadata import DetachedPartMetadata, TableMetadata
 from ch_backup.backup.metadata.table_metadata import split_part_name
 from ch_backup.backup.restore_context import RestoreContext
 from ch_backup.calculators import calc_aligned_files_size
-from ch_backup.clickhouse.client import ClickhouseClient
+from ch_backup.clickhouse.client import ClickhouseClient, ClickhouseError
 from ch_backup.clickhouse.models import (
     DETACH_REASONS,
     Database,
@@ -1227,16 +1227,42 @@ class ClickhouseCTL:
         A UNIQUE KEY table needs the experimental setting, which ClickHouse checks
         for CREATE but not for ATTACH. The setting goes per query rather than into
         the session, because builds without the clause do not have it.
+
+        Materialized views relax SELECT validation only after a missing dependency
+        error, so valid views work with profiles that prohibit changing the setting.
         """
-        settings = {}
-        if table.has_unique_key():
-            settings["allow_experimental_unique_key"] = 1
-        if table.is_materialized_view() and self.ch_version_ge("24.9"):
-            # Restore views whose source tables were dropped before the backup.
-            settings["allow_materialized_view_with_bad_select"] = 1
-        self._ch_client.query(
-            table.create_statement, settings=settings or None, sensitive=True
+        settings = (
+            {"allow_experimental_unique_key": 1} if table.has_unique_key() else None
         )
+        try:
+            self._ch_client.query(
+                table.create_statement, settings=settings, sensitive=True
+            )
+        except ClickhouseError as error:
+            if not (
+                table.is_materialized_view()
+                and self.ch_version_ge("24.9")
+                # UNKNOWN_IDENTIFIER or UNKNOWN_TABLE in the view's SELECT.
+                and error.server_message.startswith(("Code: 47.", "Code: 60."))
+            ):
+                raise
+            # Valid views must not require permission to relax SELECT validation.
+            try:
+                self._ch_client.query(
+                    table.create_statement,
+                    settings={"allow_materialized_view_with_bad_select": 1},
+                    sensitive=True,
+                )
+            except ClickhouseError as setting_error:
+                if setting_error.server_message.startswith("Code: 452."):
+                    message = (
+                        "Restoring a materialized view with missing source tables or "
+                        "columns requires allow_materialized_view_with_bad_select=1, "
+                        "which is prohibited by ClickHouse settings constraints"
+                    )
+                    logging.error(message)
+                    raise ClickhouseBackupError(message) from setting_error
+                raise
 
     def restore_replica(self, table: Table) -> None:
         """

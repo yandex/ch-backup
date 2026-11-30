@@ -1,3 +1,5 @@
+# pylint: disable=too-many-lines
+
 import errno
 from hashlib import md5
 from pathlib import Path
@@ -8,6 +10,7 @@ from unittest import mock
 import pytest
 
 from ch_backup.backup.metadata import DetachedPartMetadata
+from ch_backup.clickhouse.client import ClickhouseError
 from ch_backup.clickhouse.control import (
     ClickhouseCTL,
     _format_string_array,
@@ -368,6 +371,7 @@ class TestCreateTable:
         )
 
     @pytest.mark.parametrize("method", ["CREATE", "ATTACH"])
+    @pytest.mark.parametrize("source_missing", [False, True])
     @pytest.mark.parametrize(
         "version,settings",
         [
@@ -379,7 +383,7 @@ class TestCreateTable:
         ],
     )
     def test_restore_materialized_view_with_missing_source(
-        self, method: str, version: str, settings: dict | None
+        self, method: str, source_missing: bool, version: str, settings: dict | None
     ) -> None:
         """Allow missing sources only on versions that support the setting."""
         ch_ctl, client = self._make_ctl(version)
@@ -387,12 +391,72 @@ class TestCreateTable:
             f"{method} MATERIALIZED VIEW db1.table1 (id UInt64) "
             "ENGINE = MergeTree ORDER BY id AS SELECT id FROM db1.missing"
         )
+        error = ClickhouseError("Code: 60. UNKNOWN_TABLE")
+        if source_missing:
+            client.query.side_effect = [error, None]
 
-        ch_ctl.create_table(self._table(statement, "MaterializedView"))
+        if source_missing and settings is None:
+            with pytest.raises(ClickhouseError) as raised:
+                ch_ctl.create_table(self._table(statement, "MaterializedView"))
+            assert raised.value is error
+        else:
+            ch_ctl.create_table(self._table(statement, "MaterializedView"))
 
-        client.query.assert_called_once_with(
-            statement, settings=settings, sensitive=True
-        )
+        expected = [mock.call(statement, settings=None, sensitive=True)]
+        if source_missing and settings:
+            expected.append(mock.call(statement, settings=settings, sensitive=True))
+        assert client.query.call_args_list == expected
+
+    @pytest.mark.parametrize(
+        "source_code,setting_code,expected_error",
+        [
+            (47, None, None),
+            (60, None, None),
+            (47, 452, "prohibited"),
+            (60, 452, "prohibited"),
+            (241, None, "Code: 241"),
+            (452, None, "Code: 452"),
+            (60, 241, "Code: 241"),
+        ],
+    )
+    @pytest.mark.parametrize("engine", ["MaterializedView", "MergeTree"])
+    @mock.patch("ch_backup.clickhouse.control.logging.error")
+    def test_materialized_view_fallback_errors(
+        self,
+        log_error: mock.Mock,
+        engine: str,
+        source_code: int,
+        setting_code: int | None,
+        expected_error: str | None,
+    ) -> None:
+        """Only missing dependencies trigger fallback; policy errors stay explicit."""
+        ch_ctl, client = self._make_ctl()
+        statement = "ATTACH MATERIALIZED VIEW db1.table1"
+        client.query.side_effect = [
+            ClickhouseError(f"Code: {source_code}."),
+            (
+                ClickhouseError(f"Code: {setting_code}. Sensitive constraint details")
+                if setting_code
+                else None
+            ),
+        ]
+        fallback = engine == "MaterializedView" and source_code in (47, 60)
+        if not fallback:
+            expected_error = f"Code: {source_code}"
+        if expected_error:
+            with pytest.raises(
+                (ClickhouseError, ClickhouseBackupError), match=expected_error
+            ) as raised:
+                ch_ctl.create_table(self._table(statement, engine))
+            if fallback and setting_code == 452:
+                assert "allow_materialized_view_with_bad_select=1" in str(raised.value)
+                assert "Sensitive" not in str(raised.value)
+                log_error.assert_called_once_with(str(raised.value))
+        else:
+            ch_ctl.create_table(self._table(statement, engine))
+        if not (fallback and setting_code == 452):
+            log_error.assert_not_called()
+        assert client.query.call_count == (2 if fallback else 1)
 
 
 def _make_clickhouse_ctl(version: str = "23.12.1") -> ClickhouseCTL:
