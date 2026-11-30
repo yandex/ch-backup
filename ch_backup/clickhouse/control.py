@@ -1228,10 +1228,15 @@ class ClickhouseCTL:
         for CREATE but not for ATTACH. The setting goes per query rather than into
         the session, because builds without the clause do not have it.
         """
-        settings = (
-            {"allow_experimental_unique_key": 1} if table.has_unique_key() else None
+        settings = {}
+        if table.has_unique_key():
+            settings["allow_experimental_unique_key"] = 1
+        if table.is_materialized_view() and self.ch_version_ge("24.9"):
+            # Restore views whose source tables were dropped before the backup.
+            settings["allow_materialized_view_with_bad_select"] = 1
+        self._ch_client.query(
+            table.create_statement, settings=settings or None, sensitive=True
         )
-        self._ch_client.query(table.create_statement, settings=settings, sensitive=True)
 
     def restore_replica(self, table: Table) -> None:
         """

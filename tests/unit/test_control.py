@@ -316,7 +316,7 @@ class TestCreateTable:
     )
 
     @staticmethod
-    def _make_ctl() -> tuple[ClickhouseCTL, mock.Mock]:
+    def _make_ctl(version: str = "26.5.1.1") -> tuple[ClickhouseCTL, mock.Mock]:
         """Helper: build a control object with ClickHouse mocked."""
         config = {
             "data_path": "/tmp",
@@ -332,15 +332,15 @@ class TestCreateTable:
             mock.patch.object(ClickhouseCTL, "get_disks", return_value={}),
         ):
             client = client_cls.return_value
-            client.query.return_value = "26.5.1.1"
+            client.query.return_value = version
             ch_ctl = ClickhouseCTL(config, {}, {})
 
         client.query.reset_mock()
         return ch_ctl, client
 
     @staticmethod
-    def _table(create_statement: str) -> Table:
-        return Table("db1", "table1", "MergeTree", [], [], "", create_statement, None)
+    def _table(create_statement: str, engine: str = "MergeTree") -> Table:
+        return Table("db1", "table1", engine, [], [], "", create_statement, None)
 
     @pytest.mark.parametrize(
         "clause,settings",
@@ -362,6 +362,33 @@ class TestCreateTable:
         statement = f"{self._PLAIN_STATEMENT}{clause}"
 
         ch_ctl.create_table(self._table(statement))
+
+        client.query.assert_called_once_with(
+            statement, settings=settings, sensitive=True
+        )
+
+    @pytest.mark.parametrize("method", ["CREATE", "ATTACH"])
+    @pytest.mark.parametrize(
+        "version,settings",
+        [
+            ("23.3.22.3", None),
+            ("24.8.14.39", None),
+            ("24.9.1.3278", {"allow_materialized_view_with_bad_select": 1}),
+            ("26.3.72.8", {"allow_materialized_view_with_bad_select": 1}),
+            ("26.11.5.8", {"allow_materialized_view_with_bad_select": 1}),
+        ],
+    )
+    def test_restore_materialized_view_with_missing_source(
+        self, method: str, version: str, settings: dict | None
+    ) -> None:
+        """Allow missing sources only on versions that support the setting."""
+        ch_ctl, client = self._make_ctl(version)
+        statement = (
+            f"{method} MATERIALIZED VIEW db1.table1 (id UInt64) "
+            "ENGINE = MergeTree ORDER BY id AS SELECT id FROM db1.missing"
+        )
+
+        ch_ctl.create_table(self._table(statement, "MaterializedView"))
 
         client.query.assert_called_once_with(
             statement, settings=settings, sensitive=True
