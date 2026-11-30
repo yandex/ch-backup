@@ -37,13 +37,13 @@ from ch_backup.backup.layout import (
     _db_metadata_path,
     _db_metadata_path_tar,
     _detached_part_path,
-    _disk_metadata_path,
     _http_handlers_data_path,
     _named_collections_data_path,
     _table_metadata_path,
     _table_metadata_path_tar,
     _udf_data_path,
     _workload_entities_data_path,
+    cloud_storage_metadata_archive_path,
     get_data_part_file_names,
     get_data_part_relative_dirs,
     read_metadata_in_batches,
@@ -105,6 +105,8 @@ from ch_backup.storage.object_copy import (
     parse_server_side_copy_mode,
     physical_storage_id,
     server_side_copy_possible,
+    prefixes_overlap,
+    same_storage,
     storage_id,
 )
 from ch_backup.storage.temporary_disk_index import TemporaryDiskIndex
@@ -300,15 +302,36 @@ class BackupCopier:
                         f"Backup with name {backup.name} conflicts with backup {existing} "
                         "in target storage: their sanitized names are equal"
                     )
-                if (
-                    backup.cloud_storage.requires_source_bucket
-                    and CopyScope.CLOUD_STORAGE in self._scopes
-                ):
-                    self._get_target_cloud_storage()
+                try:
+                    self._validate_cloud_destination(backup)
+                except ConfigurationError:
+                    # A completed target needs no external destination for this invocation.
+                    existing_target = self._target_layout.get_backup(backup.name)
+                    if (
+                        existing_target is None
+                        or existing_target.state != BackupState.CREATED
+                    ):
+                        raise
             except Exception as e:
                 results[backup.name].add_error(e, "validation")
                 if not self._keep_going or is_broken_executor(e):
                     raise
+
+    def _validate_cloud_destination(self, backup: BackupMetadata) -> None:
+        """Check that backup deletion cannot reach the external copy destination."""
+        if (
+            backup.cloud_storage.requires_source_bucket
+            and CopyScope.CLOUD_STORAGE in self._scopes
+        ):
+            storage, prefix = self._get_target_cloud_storage()
+            backup_root = _key(self._target_config["backup"]["path_root"]).rstrip("/")
+            if same_storage(storage, self._target_storage) and prefixes_overlap(
+                prefix, backup_root
+            ):
+                raise ConfigurationError(
+                    "External cloud storage path must not overlap backup.path_root "
+                    "in the target backup bucket"
+                )
 
     def _get_target_backup_names(
         self, results: dict[str, BackupCopyResult]
@@ -1277,7 +1300,7 @@ class BackupCopier:
         root = _key(self._layout.get_backup_path(name)).rstrip("/") + "/"
         for disk in backup.cloud_storage.disks:
             members = TemporaryDiskIndex()
-            for path in self._layout.get_cloud_storage_metadata_remote_paths(
+            for path in self._layout.list_cloud_storage_metadata_archives(
                 name, disk, backup.cloud_storage.compressed, "all"
             ):
                 if not files.contains(_key(path).removeprefix(root)):
@@ -1847,7 +1870,7 @@ class BackupCopier:
                         result,
                     )
                     if files.count_files():
-                        remote_path = _disk_metadata_path(
+                        remote_path = cloud_storage_metadata_archive_path(
                             self._target_layout.get_cloud_storage_path(backup.name),
                             table.database,
                             table.name,
@@ -1931,7 +1954,7 @@ class BackupCopier:
                     table_paths = cloud_table_paths(table)
                     for (
                         remote_path
-                    ) in self._layout.get_cloud_storage_metadata_remote_paths(
+                    ) in self._layout.list_cloud_storage_metadata_archives(
                         source.get_sanitized_name(),
                         disk_name,
                         source.cloud_storage.compressed,
@@ -2122,7 +2145,7 @@ class BackupCopier:
                     raise ClickhouseBackupError(
                         "Target cloud prefix overlaps the source disk"
                     )
-                paths = layout.get_cloud_storage_metadata_remote_paths(
+                paths = layout.list_cloud_storage_metadata_archives(
                     name, disk_name, backup.cloud_storage.compressed, "all"
                 )
                 planned_members = TemporaryDiskIndex() if self._reencrypt else None
