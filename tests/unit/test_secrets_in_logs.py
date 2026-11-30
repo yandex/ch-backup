@@ -34,7 +34,7 @@ from ch_backup.clickhouse.metadata_cleaner import (
     _is_table_was_not_dropped_error,
 )
 from ch_backup.clickhouse.models import Database, Table
-from ch_backup.clickhouse.schema import rewrite_table_schema
+from ch_backup.clickhouse.schema import rewrite_database_schema, rewrite_table_schema
 from ch_backup.clickhouse.storage_schema import (
     StoragePolicy,
     StorageSchemaError,
@@ -396,8 +396,22 @@ def test_restore_sends_original_sql_without_logging_it(
         table = Table("db", "t", "MergeTree", [], [], "", statement, None)
         rewrite_table_schema(table)
         ctl.create_table(table)
-        expected = table.create_statement
-        assert "hunter2" in expected
+        expected = statement.replace(
+            " t ", " {restore_db_name:Identifier}.{restore_table_name:Identifier} ", 1
+        )
+        assert session.post.call_args.kwargs["params"] == {
+            "param_restore_db_name": "db",
+            "param_restore_table_name": "t",
+        }
+    elif method == "restore_database":
+        db = Database("db", None, None, None, None)
+        ctl.restore_database(db, rewrite_database_schema(db, statement))
+        expected = statement.replace(
+            "DATABASE db ", "DATABASE {restore_db_name:Identifier} ", 1
+        )
+        assert session.post.call_args.kwargs["params"] == {
+            "param_restore_db_name": "db"
+        }
     else:
         result = getattr(ctl, method)(statement)
         expected = statement

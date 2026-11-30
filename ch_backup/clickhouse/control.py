@@ -1224,7 +1224,9 @@ class ClickhouseCTL:
             settings = (settings or {}) | {
                 f"param_restore_{key}": value for key, value in names.items()
             }
-        self._ch_client.query(query, settings=settings, should_retry=False, sensitive=True)
+        self._ch_client.query(
+            query, settings=settings, should_retry=False, sensitive=True
+        )
 
     def create_table(self, table: Table) -> None:
         """
