@@ -23,7 +23,7 @@ from ch_backup.backup.metadata.table_metadata import DataSkippedReason
 from ch_backup.backup.restore_context import PartState, RestoreContext
 from ch_backup.backup_context import BackupContext
 from ch_backup.calculators import calc_aligned_files_size, calc_tarball_size
-from ch_backup.clickhouse.client import ClickhouseError
+from ch_backup.clickhouse.client import ClickhouseError, ClickhouseMissingDependency
 from ch_backup.clickhouse.disks import ClickHouseDisksException
 from ch_backup.clickhouse.models import Database, DetachedPart, Disk, FrozenPart, Table
 from ch_backup.clickhouse.storage_schema import StoragePolicy
@@ -1349,6 +1349,35 @@ class TestDownloadPartsOfOtherReplicas:
         with patch("ch_backup.logic.table.check_part_files", calls.check_part_files):
             TableBackup._restore_table_object(context, DATABASE, table)
         return calls
+
+    @pytest.mark.parametrize("step", ["create_table", "restore_replica"])
+    def test_lost_response_preserves_table(self, tmp_path, step):
+        calls, context, table = self._setup(None, tmp_path)
+        getattr(calls.ch_ctl, step).side_effect = TimeoutError(step)
+        with pytest.raises(ClickhouseBackupError, match=step):
+            TableBackup()._restore_table_objects(
+                context, {table.database: DATABASE}, [table]
+            )
+        calls.ch_ctl.create_table.assert_called_once_with(table)
+        calls.ch_ctl.drop_table_if_exists.assert_not_called()
+
+    def test_missing_dependency_retries_only_create(self, tmp_path):
+        calls, context, table = self._setup(None, tmp_path)
+        other = Table(
+            table.database, "other", "Memory", [], [], "", "CREATE TABLE _", None
+        )
+        missing = ClickhouseMissingDependency("missing table")
+        calls.ch_ctl.create_table.side_effect = [missing, None, None]
+        calls.ch_ctl.restore_replica.side_effect = missing
+        failed = TableBackup()._restore_table_objects(
+            context, {table.database: DATABASE}, [table, other], True
+        )
+        assert failed == [table]
+        assert calls.ch_ctl.create_table.call_args_list == [
+            call(table),
+            call(other),
+            call(table),
+        ]
 
     def test_only_parts_of_other_replicas_on_local_disks_are_downloaded_before_restore_replica(
         self, tmp_path: Path

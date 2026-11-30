@@ -174,7 +174,11 @@ class ReplicaLayout(BackupLayout):
             statement = self._source_ctl.get_database_schema(db.name)
             self._check(
                 db.name,
-                rewrite_database_schema(db, statement, override_replica_name=override),
+                str(
+                    rewrite_database_schema(
+                        db, statement, override_replica_name=override
+                    )
+                ),
             )
             self._database_statements[db.name] = statement
             backup.add_database(db)

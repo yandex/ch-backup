@@ -8,16 +8,9 @@ blanked out; replacements use the corresponding spans of the original SQL.
 import re
 from dataclasses import dataclass
 
+from ch_backup.clickhouse.ddl import SQL_QUOTED_OR_COMMENT, SQL_STRING
 from ch_backup.exceptions import ClickhouseBackupError
 
-# Keep literals available for reading policy/destination names, but hide quoted
-# text and comments when searching for SQL keywords and separators.
-_STRING = re.compile(r"'(?:\\.|''|[^'\\])*'", re.DOTALL)
-_QUOTED_OR_COMMENT = re.compile(
-    r"""'(?:\\.|''|[^'\\])*'|"(?:\\.|""|[^"\\])*"|`(?:\\.|``|[^`\\])*`
-        |--[^\n]*|\#[^\n]*|/\*.*?\*/""",
-    re.VERBOSE | re.DOTALL,
-)
 _INNER_BRACKETS = re.compile(r"\([^()[\]]*\)|\[[^()[\]]*\]")
 # Engine and clause boundaries are searched in masked ClickHouse-generated DDL,
 # so a keyword inside an expression cannot be mistaken for a clause boundary.
@@ -164,7 +157,7 @@ def _remove_disk_setting(storage: str) -> tuple[str, str | None]:
         if disk is None:
             kept.append(fragment)
             continue
-        value = _STRING.fullmatch(setting[disk.end() :].strip())
+        value = SQL_STRING.fullmatch(setting[disk.end() :].strip())
         if value is None:
             raise StorageSchemaError("disk must be a string literal")
         removed = _unquote_sql_string(value.group())
@@ -198,7 +191,7 @@ def _replace_missing_policy(
             # Ignore text resembling an assignment inside a string or expression.
             if surface[setting.start("equals")] != "=":
                 continue
-            value = _STRING.match(storage, setting.end())
+            value = SQL_STRING.match(storage, setting.end())
             if value is None:
                 raise StorageSchemaError("storage_policy must be a string literal")
 
@@ -320,7 +313,7 @@ def remove_unavailable_move_ttls(
             # The destination must be a literal. Reject unfamiliar syntax rather
             # than silently removing a fragment whose meaning is uncertain.
             destination = _without_comments(ttl[move.end() : end]).strip()
-            if _STRING.fullmatch(destination) is None:
+            if SQL_STRING.fullmatch(destination) is None:
                 raise StorageSchemaError("Cannot parse TTL MOVE rule")
             allowed = policy.disks if move["kind"].upper() == "DISK" else policy.volumes
             if _unquote_sql_string(destination) not in allowed:
@@ -374,7 +367,7 @@ def _blank(match: re.Match[str]) -> str:
 def _without_comments(sql: str) -> str:
     # Match strings before comments so '--' or '/*' inside a literal stays intact.
     # Spaces keep match offsets usable against the original SQL.
-    return _QUOTED_OR_COMMENT.sub(
+    return SQL_QUOTED_OR_COMMENT.sub(
         lambda match: match.group() if match.group()[0] in "'\"`" else _blank(match),
         sql,
     )
@@ -391,7 +384,7 @@ def _top_level_sql(sql: str, keep_atoms: bool = False) -> str:
     def blank_atom(match: re.Match[str]) -> str:
         return _ATOM + " " * (len(match.group()) - 1) if keep_atoms else _blank(match)
 
-    surface = _QUOTED_OR_COMMENT.sub(
+    surface = SQL_QUOTED_OR_COMMENT.sub(
         lambda match: (
             blank_atom(match) if match.group()[0] in "'\"`" else _blank(match)
         ),

@@ -29,6 +29,13 @@ class ClickhouseErrorNotRetriable(ClickhouseError):
     """
 
 
+class ClickhouseMissingDependency(ClickhouseErrorNotRetriable):
+    """ClickHouse could not resolve an object used by the query."""
+
+    # UNKNOWN_FUNCTION, UNKNOWN_TABLE, UNKNOWN_DATABASE, DICTIONARIES_WAS_NOT_LOADED
+    codes = {"46", "60", "81", "156"}
+
+
 class ClickhouseErrorRetriable(ClickhouseError):
     """
     ClickHouse interaction error.
@@ -112,6 +119,13 @@ class ClickhouseClient:
             message += "ClickHouse query failed; server response hidden"
             if should_retry:
                 raise ClickhouseErrorRetriable(
+                    message, server_message=error_text
+                ) from None
+            if (
+                e.response.headers.get("X-ClickHouse-Exception-Code")
+                in ClickhouseMissingDependency.codes
+            ):
+                raise ClickhouseMissingDependency(
                     message, server_message=error_text
                 ) from None
             raise ClickhouseErrorNotRetriable(

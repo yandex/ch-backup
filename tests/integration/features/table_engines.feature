@@ -598,3 +598,71 @@ Feature: Backup of tables with different engines and configurations
     Examples:
       | loading | settings                      |
       | lazy    | SETTINGS lazy_load_tables=1   |
+
+  @restore_identifiers
+  Scenario: Restore quoted identifiers and invoke a parameterized view
+    Given we have executed queries on clickhouse01
+    """
+    CREATE DATABASE `db\\name\`1`;
+    CREATE TABLE `db\\name\`1`.`table\\name\`2` (n UInt32) ENGINE = MergeTree ORDER BY n;
+    INSERT INTO `db\\name\`1`.`table\\name\`2` VALUES (41);
+    CREATE VIEW `db\\name\`1`.`view\\name\`3` AS
+      SELECT n + {restore_db_name:UInt32} AS result FROM `db\\name\`1`.`table\\name\`2`;
+    """
+    When we create clickhouse01 clickhouse backup
+    And we restore clickhouse backup #0 to clickhouse02
+    And we execute query on clickhouse02
+    """
+    SELECT result FROM `db\\name\`1`.`view\\name\`3`(restore_db_name=1)
+    """
+    Then we get response
+    """
+    42
+    """
+
+  @restore_identifiers
+  Scenario Outline: A failed view restore preserves a previously restored MergeTree row <mode>
+    Given we have executed queries on clickhouse01
+    """
+    CREATE DATABASE restore_db;
+    CREATE TABLE restore_db.saved (n UInt32) ENGINE = MergeTree ORDER BY n;
+    INSERT INTO restore_db.saved VALUES (731);
+    CREATE VIEW restore_db.v AS SELECT n FROM restore_db.saved;
+    """
+    When we create clickhouse01 clickhouse backup
+    And we execute command on clickhouse02
+    """
+    ch-backup -c /etc/yandex/ch-backup/ch-backup.conf restore LAST --table-included-patterns restore_db.saved
+    """
+    Given ch-backup configuration on clickhouse02
+    """
+    clickhouse:
+        settings:
+            log_queries: 1
+            allow_ddl: 0
+            log_comment: failed_view_restore
+    """
+    When we try to execute command on clickhouse02
+    """
+    ch-backup -c /etc/yandex/ch-backup/ch-backup.conf restore LAST --schema --table-included-patterns restore_db.v <flag>
+    """
+    When we execute query on clickhouse02
+    """
+    SYSTEM FLUSH LOGS
+    """
+    And we execute query on clickhouse02
+    """
+    SELECT (SELECT n FROM restore_db.saved),
+           countIf(startsWith(query, 'CREATE VIEW') AND exception_code = 392) > 0,
+           countIf(startsWith(query, 'DROP TABLE'))
+    FROM system.query_log WHERE log_comment = 'failed_view_restore'
+    """
+    Then we get response
+    """
+    731	1	0
+    """
+
+    Examples:
+      | mode       | flag         |
+      | normal     |              |
+      | keep-going | --keep-going |

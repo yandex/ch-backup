@@ -339,8 +339,8 @@ class TestCreateTable:
         return ch_ctl, client
 
     @staticmethod
-    def _table(create_statement: str) -> Table:
-        return Table("db1", "table1", "MergeTree", [], [], "", create_statement, None)
+    def _table(create_statement: str, engine: str = "MergeTree") -> Table:
+        return Table("db1", "table1", engine, [], [], "", create_statement, None)
 
     @pytest.mark.parametrize(
         "clause,settings",
@@ -364,8 +364,50 @@ class TestCreateTable:
         ch_ctl.create_table(self._table(statement))
 
         client.query.assert_called_once_with(
-            statement, settings=settings, sensitive=True
+            statement.replace(
+                "db1.table1",
+                "{restore_db_name:Identifier}.{restore_table_name:Identifier}",
+            ),
+            settings={
+                "param_restore_db_name": "db1",
+                "param_restore_table_name": "table1",
+                **(settings or {}),
+            },
+            should_retry=False,
+            sensitive=True,
         )
+
+    @pytest.mark.parametrize(
+        "version,kind,body,bind",
+        [
+            ("23.3", "WINDOW VIEW", " AS SELECT 1", False),
+            ("23.8", "WINDOW VIEW", " AS SELECT 1", True),
+            ("25.8", "VIEW", " AS SELECT '{literal}' /* {comment} */", True),
+            ("25.8", "VIEW", " AS SELECT {restore_db_name:UInt32} AS n", False),
+            ("26.6", "VIEW", " AS SELECT {restore_db_name:UInt32} AS n", True),
+        ],
+    )
+    def test_view_identifiers(self, version, kind, body, bind):
+        ctl, client = self._make_ctl()
+        ctl._ch_version = version  # pylint: disable=protected-access
+        engine = "WindowView" if kind == "WINDOW VIEW" else "View"
+        table = self._table(f"CREATE {kind} _" + body, engine)
+        ctl.create_table(table)
+        query = client.query.call_args
+        assert query.args[0].endswith(body)
+        assert ("{restore_table_name:Identifier}" in query.args[0]) == bind
+        assert bool(query.kwargs["settings"]) == bind
+
+    def test_rename_binds_names(self):
+        ctl, client = self._make_ctl()
+        table = self._table(self._PLAIN_STATEMENT)
+        table.name = r"old\name"
+        ctl.rename_table(table, "new`name")
+        assert client.query.call_args.kwargs["settings"] == {
+            "param_restore_db_name": table.database,
+            "param_restore_old_table_name": table.name,
+            "param_restore_new_table_name": "new`name",
+        }
 
 
 def _make_clickhouse_ctl(version: str = "23.12.1") -> ClickhouseCTL:

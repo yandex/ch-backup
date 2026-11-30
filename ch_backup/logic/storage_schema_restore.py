@@ -3,6 +3,7 @@
 import posixpath
 import re
 from contextlib import ExitStack
+from dataclasses import replace
 from hashlib import sha256
 
 from kazoo.exceptions import LockTimeout, NoNodeError
@@ -44,7 +45,8 @@ class StorageSchemaRestore:
         if table.is_replicated():
             defaults.update(self.ch_config.get("replicated_merge_tree") or {})
         default = defaults.get("storage_policy", "default")
-        change = adapt_storage_schema(table.create_statement, self.policies, default)
+        schema = table.restore_schema
+        change = adapt_storage_schema(schema.body, self.policies, default)
         if change is None:
             return
         if change.removed_disk is not None:
@@ -61,8 +63,8 @@ class StorageSchemaRestore:
         # Modify the table prepared for restore, keeping the selected policy even
         # for unchanged DDL: the target policy may use different physical disks.
         key = (table.database, table.name)
-        self.changes[key] = change
-        table.create_statement = change.statement
+        schema.body = change.statement
+        self.changes[key] = replace(change, statement=str(schema))
         if change.removed_disk is not None:
             logging.warning(
                 "Removing {}.{} disk setting: {}; using target storage policy {}",

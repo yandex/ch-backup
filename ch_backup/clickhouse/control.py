@@ -20,6 +20,7 @@ from ch_backup.backup.metadata.table_metadata import split_part_name
 from ch_backup.backup.restore_context import RestoreContext
 from ch_backup.calculators import calc_aligned_files_size
 from ch_backup.clickhouse.client import ClickhouseClient
+from ch_backup.clickhouse.ddl import CreateQuery
 from ch_backup.clickhouse.models import (
     DETACH_REASONS,
     Database,
@@ -227,20 +228,20 @@ SYSTEM_START_VIEW_SQL = strip_query(
 
 DATABASE_ATTACH_SQL = strip_query(
     """
-    ATTACH DATABASE `{db_name}`
+    ATTACH DATABASE {restore_db_name:Identifier}
 """
 )
 
 PART_ATTACH_SQL = strip_query(
     """
-    ALTER TABLE `{db_name}`.`{table_name}`
-    ATTACH PART '{part_name}'
+    ALTER TABLE {restore_db_name:Identifier}.{restore_table_name:Identifier}
+    ATTACH PART
 """
 )
 
 TABLE_ATTACH_SQL = strip_query(
     """
-    ATTACH TABLE `{db_name}`.`{table_name}`
+    ATTACH TABLE {restore_db_name:Identifier}.{restore_table_name:Identifier}
 """
 )
 
@@ -272,19 +273,19 @@ KILL_RUNNING_FREEZE_SQL = strip_query(
 
 DROP_TABLE_IF_EXISTS_SQL = strip_query(
     """
-    DROP TABLE IF EXISTS `{db_name}`.`{table_name}` NO DELAY
+    DROP TABLE IF EXISTS {restore_db_name:Identifier}.{restore_table_name:Identifier} NO DELAY
 """
 )
 
 DROP_DICTIONARY_IF_EXISTS_SQL = strip_query(
     """
-    DROP DICTIONARY IF EXISTS `{db_name}`.`{table_name}` NO DELAY
+    DROP DICTIONARY IF EXISTS {restore_db_name:Identifier}.{restore_table_name:Identifier} NO DELAY
 """
 )
 
 DROP_DATABASE_IF_EXISTS_SQL = strip_query(
     """
-    DROP DATABASE IF EXISTS `{db_name}` NO DELAY
+    DROP DATABASE IF EXISTS {restore_db_name:Identifier} NO DELAY
 """
 )
 
@@ -585,7 +586,7 @@ RELOAD_USERS_SQL = strip_query(
 
 RENAME_TABLE_SQL = strip_query(
     """
-    RENAME TABLE `{db_name}`.`{old_table_name}` TO `{db_name}`.`{new_table_name}`
+    RENAME TABLE {restore_db_name:Identifier}.{restore_old_table_name:Identifier} TO {restore_db_name:Identifier}.{restore_new_table_name:Identifier}
 """
 )
 
@@ -750,23 +751,17 @@ class ClickhouseCTL:
         """
         Attach data part to the specified table.
         """
-        query_sql = PART_ATTACH_SQL.format(
-            db_name=escape(table.database),
-            table_name=escape(table.name),
-            part_name=part_name,
+        self._query_restore_ddl(
+            PART_ATTACH_SQL + " " + sql_string_literal(part_name),
+            db_name=table.database,
+            table_name=table.name,
         )
-
-        self._ch_client.query(query_sql)
 
     def attach_table(self, table: TableMetadata | Table) -> None:
-        """
-        Attach data part to the specified table.
-        """
-        query_sql = TABLE_ATTACH_SQL.format(
-            db_name=escape(table.database), table_name=escape(table.name)
+        """Attach a detached table."""
+        self._query_restore_ddl(
+            TABLE_ATTACH_SQL, db_name=table.database, table_name=table.name
         )
-
-        self._ch_client.query(query_sql)
 
     def kill_old_freeze_queries(self):
         """
@@ -1102,13 +1097,15 @@ class ClickhouseCTL:
         """
         Restore database.
         """
-        self._ch_client.query(DATABASE_ATTACH_SQL.format(db_name=escape(db.name)))
+        self._query_restore_ddl(DATABASE_ATTACH_SQL, db_name=db.name)
 
-    def restore_database(self, database_schema: str) -> None:
+    def restore_database(self, db: Database, database_schema: CreateQuery) -> None:
         """
         Restore database.
         """
-        self._ch_client.query(database_schema, sensitive=True)
+        self._query_restore_ddl(
+            database_schema.sql("{restore_db_name:Identifier}"), db_name=db.name
+        )
 
     def restore_udf(self, udf_statement):
         """
@@ -1128,7 +1125,7 @@ class ClickhouseCTL:
 
     def drop_http_handler(self, name: str) -> None:
         """Drop an existing SQL-defined HTTP handler."""
-        escaped_name = escape(name.replace("\\", "\\\\"))
+        escaped_name = escape(name)
         self._ch_client.query(
             f"DROP HANDLER `{escaped_name}`", sensitive=True, should_retry=False
         )
@@ -1220,6 +1217,15 @@ class ClickhouseCTL:
         """
         self._ch_client.query(entity_statement, sensitive=True)
 
+    def _query_restore_ddl(
+        self, query: str, *, settings: dict | None = None, **names: str
+    ) -> None:
+        if names:
+            settings = (settings or {}) | {
+                f"param_restore_{key}": value for key, value in names.items()
+            }
+        self._ch_client.query(query, settings=settings, should_retry=False, sensitive=True)
+
     def create_table(self, table: Table) -> None:
         """
         Restore table.
@@ -1231,7 +1237,23 @@ class ClickhouseCTL:
         settings = (
             {"allow_experimental_unique_key": 1} if table.has_unique_key() else None
         )
-        self._ch_client.query(table.create_statement, settings=settings, sensitive=True)
+        schema = table.restore_schema
+        # Before 26.6 a view parameter disables substitution in the whole CREATE.
+        if (
+            table.engine == "View"
+            and schema.has_query_parameters()
+            and not self.ch_version_ge("26.6")
+        ) or (table.engine == "WindowView" and not self.ch_version_ge("23.8")):
+            self._query_restore_ddl(schema.sql(table.qualified_name), settings=settings)
+        else:
+            self._query_restore_ddl(
+                schema.sql(
+                    "{restore_db_name:Identifier}.{restore_table_name:Identifier}"
+                ),
+                db_name=table.database,
+                table_name=table.name,
+                settings=settings,
+            )
 
     def restore_replica(self, table: Table) -> None:
         """
@@ -1243,6 +1265,7 @@ class ClickhouseCTL:
                 db_name=escape(table.database), table_name=escape(table.name)
             ),
             timeout=self._restore_replica_timeout,
+            should_retry=False,
         )
 
     def _get_refreshable_materialized_views(
@@ -1330,20 +1353,16 @@ class ClickhouseCTL:
         Drop table. If the specified table doesn't exist, do nothing.
         """
         with self._force_drop_table():
-            self._ch_client.query(
-                DROP_TABLE_IF_EXISTS_SQL.format(
-                    db_name=escape(table.database), table_name=escape(table.name)
-                )
+            self._query_restore_ddl(
+                DROP_TABLE_IF_EXISTS_SQL, db_name=table.database, table_name=table.name
             )
 
     def drop_dictionary_if_exists(self, table: Table) -> None:
         """
         Drop dictionary. If the specified dictionary doesn't exist, do nothing.
         """
-        self._ch_client.query(
-            DROP_DICTIONARY_IF_EXISTS_SQL.format(
-                db_name=escape(table.database), table_name=escape(table.name)
-            )
+        self._query_restore_ddl(
+            DROP_DICTIONARY_IF_EXISTS_SQL, db_name=table.database, table_name=table.name
         )
 
     def drop_database_if_exists(self, db_name: str) -> None:
@@ -1351,9 +1370,7 @@ class ClickhouseCTL:
         Drop database. If the specified database doesn't exist, do nothing.
         """
         with self._force_drop_table():
-            self._ch_client.query(
-                DROP_DATABASE_IF_EXISTS_SQL.format(db_name=escape(db_name))
-            )
+            self._query_restore_ddl(DROP_DATABASE_IF_EXISTS_SQL, db_name=db_name)
 
     def drop_udf(self, udf_name: str) -> None:
         """
@@ -2020,10 +2037,11 @@ class ClickhouseCTL:
             )
         )
         self._ch_client.query(
-            DROP_TABLE_IF_EXISTS_SQL.format(
-                db_name=escape(self._backup_config["system_database"]),
-                table_name="_deduplication_info",
-            )
+            DROP_TABLE_IF_EXISTS_SQL,
+            settings={
+                "param_restore_db_name": self._backup_config["system_database"],
+                "param_restore_table_name": "_deduplication_info",
+            },
         )
         self._ch_client.query(
             CREATE_IF_NOT_EXISTS_DEDUP_TABLE_SQL.format(
@@ -2105,12 +2123,11 @@ class ClickhouseCTL:
         """
         Rename clickhouse table.
         """
-        self._ch_client.query(
-            RENAME_TABLE_SQL.format(
-                db_name=table.database,
-                old_table_name=table.name,
-                new_table_name=new_table_name,
-            ),
+        self._query_restore_ddl(
+            RENAME_TABLE_SQL,
+            db_name=table.database,
+            old_table_name=table.name,
+            new_table_name=new_table_name,
         )
 
 
