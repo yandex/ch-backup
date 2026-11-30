@@ -108,6 +108,13 @@ class FakeEngine:
     def download_data(self, remote_path: str) -> bytes:
         return self._store.data[(self._id, remote_path)]
 
+    def path_exists(self, remote_path: str) -> bool:
+        return remote_path in self._objects
+
+    def delete_files(self, remote_paths):
+        for path in remote_paths:
+            self.delete_file(path)
+
     def delete_file(self, remote_path: str) -> None:
         self._objects.pop(remote_path, None)
         self._store.data.pop((self._id, remote_path), None)
@@ -185,6 +192,7 @@ class FakeLayout:
     def get_backup_names(self):
         return list(dict.fromkeys([*self.backups, *sorted(self.pending)]))
 
+    read_cloud_copy_manifest = BackupLayout.read_cloud_copy_manifest
     get_table_data_files = BackupLayout.get_table_data_files
     check_data_part_files = BackupLayout.check_data_part_files
     # Reuse the production tar/encryption size check with the in-memory storage.
@@ -203,13 +211,23 @@ class FakeLayout:
             self.get_cloud_storage_path(backup_name), "cloud_storage", disk_name
         )
 
-    def get_backup(self, backup_name, use_light_meta=False, *, allow_pending=False):
+    def get_backup(
+        self,
+        backup_name,
+        use_light_meta=False,
+        *,
+        allow_pending=False,
+    ):
         if backup_name in self.pending and not allow_pending:
             raise StorageError(f"Backup {backup_name} is pending deletion")
         backup = self.backups.get(backup_name)
         return copy.deepcopy(backup) if backup else None
 
-    def get_backups(self, use_light_meta=False):
+    def get_backups(
+        self, use_light_meta=False, *, strict_inventory=False, pending=None
+    ):
+        if pending is not None:
+            pending.update({name: {"backup_name": name} for name in self.pending})
         return sorted(
             (copy.deepcopy(b) for b in self.backups.values()),
             key=lambda b: b.start_time,
@@ -283,7 +301,14 @@ class FakeLayout:
         callback: Callable[[], None] | None = None,
         on_error: Callable[[Exception], None] | None = None,
     ) -> None:
-        error = self.metadata_errors.get(remote_path)
+        error = next(
+            (
+                error
+                for suffix, error in self.metadata_errors.items()
+                if remote_path.endswith(suffix)
+            ),
+            None,
+        )
         if error:
             if on_error:
                 on_error(error)
@@ -3652,8 +3677,8 @@ def test_incomplete_cloud_storage_planning_keeps_failed_objects() -> None:
     # pylint: disable-next=protected-access
     plan_objects = BackupCopier._plan_cloud_storage_objects
 
-    def incomplete(self, backup, plan, result):
-        plan_objects(self, backup, plan, result)
+    def incomplete(self, backup, target, plan, result):
+        plan_objects(self, backup, target, plan, result)
         result.add_error(StorageError("SlowDown"), "planning")
 
     with patch.object(BackupCopier, "_plan_cloud_storage_objects", incomplete):

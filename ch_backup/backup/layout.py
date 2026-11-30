@@ -7,8 +7,8 @@ Management of backup data layout.
 import json
 import os
 from concurrent.futures import Future
-from contextlib import contextmanager
-from functools import partial
+from contextlib import closing, contextmanager
+from functools import lru_cache, partial
 from io import IOBase
 from itertools import islice
 from pathlib import Path, PurePosixPath
@@ -28,13 +28,18 @@ from urllib.parse import quote
 from nacl.exceptions import CryptoError
 
 from ch_backup import logging
-from ch_backup.backup.cloud_cleanup import CloudObjectDeletionIndex
+from ch_backup.backup.cloud_cleanup import (
+    CloudCleanupManifests,
+    CloudObjectDeletionIndex,
+    CloudPruneJournal,
+)
 from ch_backup.backup.metadata import (
     BackupMetadata,
     BackupState,
     DetachedPartMetadata,
     PartMetadata,
     sanitize_backup_name,
+    split_part_name,
 )
 from ch_backup.backup.metadata.cloud_storage_metadata import (
     CloudStorageBackup,
@@ -60,6 +65,7 @@ from ch_backup.storage import StorageLoader
 from ch_backup.storage.async_pipeline.base_pipeline.exec_pool import ThreadExecPool
 from ch_backup.storage.engine.s3 import S3RetryingError
 from ch_backup.storage.metadata_archive import (
+    MetadataArchiveWriter,
     MetadataFiles,
     TemporaryMetadataArchive,
     spool_metadata,
@@ -904,6 +910,7 @@ class BackupLayout:
             and cloud.cloud_storage.dump() == backup.cloud_storage.dump()
         )
 
+    # pylint: disable=too-many-locals,too-many-branches
     def get_backups(
         self,
         use_light_meta: bool = False,
@@ -914,7 +921,8 @@ class BackupLayout:
         excluded_backup_names: frozenset[str] = frozenset(),
     ) -> list[BackupMetadata]:
         """
-        Return list of existing backups sorted by start_time in descent order.
+        Return existing backups, newest first.
+
         If unreadable is provided, collect per-backup read errors there.
         Skip names in excluded_backup_names without reading their metadata.
         """
@@ -935,7 +943,7 @@ class BackupLayout:
             try:
                 marker = self.get_delete_pending(name)
             except StorageError as marker_error:
-                if strict_inventory or unreadable is None:
+                if (strict_inventory and pending is None) or unreadable is None:
                     raise
                 unreadable[name] = str(marker_error)
                 logging.warning("{}", marker_error)
@@ -1475,6 +1483,8 @@ class BackupLayout:
         disk_name: str,
         compression: bool,
         desired_tables: Sequence[TableMetadata] | Literal["all"],
+        *,
+        mixed_format: Literal["prefer_disk", "reject", "include"] = "prefer_disk",
     ) -> Sequence[str]:
         """
         Return remote paths of tarballs with cloud storage metadata of the specified disk.
@@ -1488,7 +1498,8 @@ class BackupLayout:
         legacy_archive_path = self.get_legacy_disk_metadata_path(
             backup_name, disk_name, compression
         )
-        if self._storage_loader.path_exists(legacy_archive_path):
+        disk_wide = self._storage_loader.path_exists(legacy_archive_path)
+        if disk_wide and mixed_format == "prefer_disk":
             return [legacy_archive_path]
 
         metadata_directory = os.path.join(
@@ -1497,8 +1508,8 @@ class BackupLayout:
         existing_archive_paths = self._storage_loader.list_dir(
             metadata_directory, recursive=True, absolute=True
         )
-        # Cleanup can rewrite these archives. A listing must not redirect it
-        # outside the requested disk, even if no table filter was requested.
+        # Cleanup reads the keys in these archives. Reject listings outside
+        # the requested disk before they can authorize payload deletion.
         for archive_path in existing_archive_paths:
             try:
                 relative_path = PurePosixPath(archive_path).relative_to(
@@ -1512,26 +1523,63 @@ class BackupLayout:
                 raise ConfigurationError(
                     "Cloud metadata archive is outside its disk directory"
                 )
-        if desired_tables == "all":
-            return existing_archive_paths
-
-        available = set(existing_archive_paths)
-        needed_paths = set()
-        for table in desired_tables:
-            path = cloud_storage_metadata_archive_path(
-                backup_path, table.database, table.name, disk_name, compression
-            )
-            if path not in available:
-                suffix = path.removeprefix(metadata_directory + "/")
-                legacy_path = os.path.join(
-                    metadata_directory, suffix.replace("%2D", "-").replace("%2E", ".")
+        if desired_tables != "all":
+            available = set(existing_archive_paths)
+            selected = set()
+            for table in desired_tables:
+                path = cloud_storage_metadata_archive_path(
+                    backup_path, table.database, table.name, disk_name, compression
                 )
-                if legacy_path not in available:
-                    logging.warning(f"Missing path {path} on remote")
-                    continue
-                path = legacy_path
-            needed_paths.add(path)
-        return list(needed_paths)
+                if path not in available:
+                    suffix = path.removeprefix(metadata_directory + "/")
+                    legacy = os.path.join(
+                        metadata_directory,
+                        suffix.replace("%2D", "-").replace("%2E", "."),
+                    )
+                    if legacy not in available:
+                        if not disk_wide:
+                            logging.warning(f"Missing path {path} on remote")
+                        continue
+                    path = legacy
+                selected.add(path)
+            existing_archive_paths = list(selected)
+
+        if disk_wide:
+            if mixed_format == "include":
+                return [legacy_archive_path, *existing_archive_paths]
+            # A copied disk can contain both disk-wide and per-table archives.
+            # Selecting the disk-wide archive alone would silently omit those parts.
+            if any(
+                path.endswith((".tar", ".tar.gz")) for path in existing_archive_paths
+            ):
+                raise StorageError(
+                    f'Cloud metadata for "{backup_name}" on disk "{disk_name}" contains '
+                    "both disk-wide and per-table archives. Restore cannot select all parts safely."
+                )
+            return [legacy_archive_path]
+        return existing_archive_paths
+
+    def list_restore_metadata_archives(
+        self,
+        backup: BackupMetadata | CloudStorageBackup,
+        disk_name: str,
+        desired_tables: Sequence[TableMetadata] | Literal["all"],
+    ) -> Sequence[str]:
+        """Select archives for restore, including owners with only a restore descriptor."""
+        return self.list_cloud_storage_metadata_archives(
+            backup.get_sanitized_name(),
+            disk_name,
+            backup.cloud_storage.compressed,
+            desired_tables,
+            mixed_format=(
+                "reject"
+                if (
+                    backup.cloud_storage.source
+                    or (isinstance(backup, BackupMetadata) and backup.copied_from)
+                )
+                else "prefer_disk"
+            ),
+        )
 
     def get_legacy_disk_metadata_path(
         self, backup_name: str, disk_name: str, compressed: bool
@@ -1612,6 +1660,14 @@ class BackupLayout:
             msg = f'Failed to download tarball file "{remote_path}"'
             raise StorageError(msg) from e
 
+    def read_cloud_copy_manifest(
+        self, backup_name: str
+    ) -> list[tuple[dict, CloudObjectDeletionIndex]]:
+        """Read planned external keys grouped by the destination of each attempt."""
+        return CloudCleanupManifests(
+            self._storage_loader, self.get_backup_path(backup_name)
+        ).keys()
+
     def collect_cloud_object_keys_for_deletion(
         self, backup_meta: BackupMetadata, object_prefix: str
     ) -> CloudObjectDeletionIndex:
@@ -1622,41 +1678,120 @@ class BackupLayout:
         reads and key storage use the same disk-backed primitives as copy.
         """
         object_keys_to_delete = CloudObjectDeletionIndex()
-        # Partial deletion can remove part records while their archives and
-        # objects remain. Scan existing archives even on disks with only links.
-        required_disks = set(backup_meta.select_cloud_disks_for_cleanup())
+        if backup_meta.cloud_storage.source:
+            object_keys_to_delete.update(self._prune_journal(backup_meta).keys())
+        linked = {
+            part.logical_identity for part in backup_meta.get_parts() if part.link
+        }
+        tables = CloudArchiveTables.from_backup(backup_meta) if linked else None
+        for disk, path, archive in self._cloud_cleanup_archives(backup_meta):
+            identify = tables.for_disk(disk) if tables else None
+            for entry_path, metadata_contents in archive.iter_files():
+                if identify and identify(path, entry_path) in linked:
+                    continue
+                if os.path.basename(entry_path) not in CLOUD_STORAGE_EXCLUDE_FILE_NAMES:
+                    object_keys_to_delete.update(
+                        _resolve_cloud_object_keys_within_prefix(
+                            metadata_contents, object_prefix
+                        )
+                    )
+        return object_keys_to_delete
+
+    def _prune_journal(self, backup: BackupMetadata) -> CloudPruneJournal:
+        assert backup.cloud_storage.source
+        return CloudPruneJournal(
+            self._storage_loader,
+            self.get_backup_path(backup.name),
+            dict(backup.cloud_storage.source),
+        )
+
+    def _cloud_cleanup_archives(
+        self, backup_meta: BackupMetadata
+    ) -> Iterator[tuple[str, str, TemporaryMetadataArchive]]:
+        # A partial delete can remove an owned part from logical metadata while
+        # its archive and objects remain. Read each existing archive, even when
+        # the remaining parts on that disk are all links.
+        required_disks = set(backup_meta.select_disks_with_stored_cloud_parts())
         for disk_name in backup_meta.cloud_storage.disks:
             archive_paths = self.list_cloud_storage_metadata_archives(
                 backup_meta.get_sanitized_name(),
                 disk_name,
                 backup_meta.cloud_storage.compressed,
                 "all",
+                mixed_format="include",
             )
             if not archive_paths and disk_name in required_disks:
                 raise InvalidBackupStruct(
                     f'Cannot identify copied cloud objects: disk metadata for "{disk_name}" is missing'
                 )
             for archive_path in archive_paths:
-                archive = self.download_cloud_storage_metadata_archive(
+                yield disk_name, archive_path, self.download_cloud_storage_metadata_archive(
                     backup_meta, archive_path
                 )
-                continuation = None
-                while True:
-                    batch, continuation = archive.read_batch(continuation)
-                    for entry_path, metadata_contents in batch:
-                        if (
-                            os.path.basename(entry_path)
-                            in CLOUD_STORAGE_EXCLUDE_FILE_NAMES
-                        ):
+
+    def prepare_partial_cloud_cleanup(
+        self,
+        backup: BackupMetadata,
+        retained: set[tuple[str, str, str]],
+        prefix: str,
+        delete_keys: Callable[[CloudObjectDeletionIndex], None],
+    ) -> Callable[[], None]:
+        """Scan all archives before deciding which objects the surviving parts can release."""
+        journal = self._prune_journal(backup)
+        candidates = CloudObjectDeletionIndex()
+        candidates.update(journal.keys())
+        had_pending = bool(candidates)
+        missing = set(retained)
+        linked = {part.logical_identity for part in backup.get_parts() if part.link}
+        replacements = {}
+        tables = CloudArchiveTables.from_backup(backup)
+        for disk, path, archive in self._cloud_cleanup_archives(backup):
+            identify = tables.for_disk(disk)
+            changed = False
+            with closing(MetadataArchiveWriter()) as writer:
+                for member, data in archive.iter_files(include_empty=True):
+                    identity = identify(path, member)
+                    keep = identity is None or identity in retained
+                    if keep:
+                        writer.append((member, data))
+                    else:
+                        changed = True
+                        # Older archives can contain members of outgoing links. Their
+                        # relative keys describe the other owner's storage.
+                        if identity in linked:
                             continue
-                        object_keys_to_delete.update(
-                            _resolve_cloud_object_keys_within_prefix(
-                                metadata_contents, object_prefix
-                            )
-                        )
-                    if continuation is None:
-                        break
-        return object_keys_to_delete
+                    if (
+                        not data
+                        or os.path.basename(member) in CLOUD_STORAGE_EXCLUDE_FILE_NAMES
+                    ):
+                        continue
+                    keys = _resolve_cloud_object_keys_within_prefix(data, prefix)
+                    if keep:
+                        candidates.protect(keys)
+                        if identity:
+                            missing.discard(identity)
+                    else:
+                        candidates.update(keys)
+                if changed:
+                    replacements[path] = writer.finish()
+        if missing:
+            raise InvalidBackupStruct(
+                f"Disk metadata of retained cloud parts is missing: {sorted(missing)}"
+            )
+
+        def prune():
+            # After a TAR is replaced, only the journal can identify its removed keys.
+            if candidates:
+                journal.save(candidates)
+            for path, replacement in replacements.items():
+                self.upload_cloud_storage_metadata_files(backup, path, replacement)
+                self.wait()
+            if candidates:
+                delete_keys(candidates)
+            if had_pending or candidates:
+                journal.clear()
+
+        return prune
 
     def upload_cloud_storage_metadata_files(
         self,
@@ -1773,14 +1908,10 @@ class BackupLayout:
         Download files packed in tarball and unpacks them into specified directory.
         It is also possible to download all files to a single tar.
         """
-        backup_name = backup_meta.get_sanitized_name()
         compression = backup_meta.cloud_storage.compressed
         encryption = backup_meta.cloud_storage.encrypted
-        metadata_remote_paths = self.list_cloud_storage_metadata_archives(
-            backup_name,
-            source_disk_name,
-            compression,
-            desired_tables,
+        metadata_remote_paths = self.list_restore_metadata_archives(
+            backup_meta, source_disk_name, desired_tables
         )
 
         with self._get_cloud_storage_metadata_dst(backup_meta, disk, file_path) as dst:
@@ -2372,6 +2503,7 @@ def _resolve_cloud_object_keys_within_prefix(
     }
     if any(
         not object_key.startswith(object_prefix + "/")
+        or object_key == object_prefix + "/"
         or any(component in (".", "..") for component in object_key.split("/"))
         for object_key in object_keys
     ):
@@ -2379,3 +2511,76 @@ def _resolve_cloud_object_keys_within_prefix(
             "Cloud object in disk metadata is outside the copied backup prefix"
         )
     return object_keys
+
+
+class CloudArchiveTables:
+    """Resolve table TARs by name and disk-wide TAR members by their stored paths."""
+
+    def __init__(
+        self,
+        tables: Iterable[tuple[str, str, str | None]],
+        backup: BackupMetadata | None = None,
+    ) -> None:
+        self._backup = backup
+        self._archives: dict[tuple[str, str], tuple[str, str]] = {}
+        self._paths: dict[tuple[str, str], tuple[str, str]] = {}
+        self._uuids: dict[str, tuple[str, str] | None] = {}
+        for database, name, uuid in tables:
+            table = (database, name)
+            self._archives[_quote(database), _quote(name)] = table
+            self._archives[quote(database, safe=""), quote(name, safe="")] = table
+            self._paths[
+                escape_metadata_file_name(database), escape_metadata_file_name(name)
+            ] = table
+            if uuid:
+                self._uuids[uuid] = table if uuid not in self._uuids else None
+
+    @classmethod
+    def from_backup(cls, backup: BackupMetadata) -> "CloudArchiveTables":
+        """Use part metadata to exclude candidates known to belong to another disk."""
+        return cls(((t.database, t.name, t.uuid) for t in backup.get_tables()), backup)
+
+    def for_disk(self, disk: str) -> Callable[[str, str], tuple[str, str, str] | None]:
+        """Resolve members while reading consecutive entries of the same archive."""
+
+        @lru_cache(maxsize=1)
+        def archive_table(path: str) -> tuple[bool, tuple[str, str] | None]:
+            tar = path.removesuffix(".gz")
+            if not tar.endswith(".tar"):
+                return False, None
+            stem = "/" + tar.removesuffix(".tar")
+            parent, _, name = stem.rpartition("/")
+            directory, _, db = parent.rpartition("/")
+            disk_dir = f"/{CLOUD_STORAGE_METADATA_DIR}/{disk}"
+            if directory.endswith(disk_dir):
+                return False, self._archives.get((db, name))
+            return stem.endswith(disk_dir), None
+
+        def identify(archive: str, entry: str) -> tuple[str, str, str] | None:
+            directories = entry.removeprefix("./").split("/")[:-1]
+            disk_wide, table = archive_table(archive)
+            if disk_wide:
+                if len(directories) < 4:
+                    return None
+                layout, first, second = directories[:3]
+                if layout == "store":
+                    table = self._uuids.get(second)
+                elif layout == "data":
+                    table = self._paths.get((first, second))
+                directories = directories[3:]
+            if table is None:
+                return None
+            for part_name in reversed(directories):
+                try:
+                    split_part_name(part_name)
+                except ValueError:
+                    continue
+                identity = (*table, part_name)
+                if self._backup is not None:
+                    part = self._backup.find_part(*identity)
+                    if part is not None and part.disk_name != disk:
+                        return None
+                return identity
+            return None
+
+        return identify
