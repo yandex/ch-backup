@@ -511,6 +511,14 @@ class TestRestorePreprocessing:
         ]
         context.ch_ctl.get_tables.return_value = []
         context.ch_ctl.get_replicas.return_value = []
+        attached_table = (
+            uuid_matched_table
+            if expected_detached_name == "detached_by_uuid"
+            else name_matched_table
+        )
+        attached_table.create_statement = "CREATE TABLE"
+        context.ch_ctl.get_table.return_value = attached_table
+        context.config_root = {"restore": {"max_table_name": 255}}
         backup_table = Table("db1", "table1", "MergeTree", [], [], "", "", backup_uuid)
         databases = {"db1": Database("db1", "Atomic", None, None, None)}
 
@@ -530,9 +538,16 @@ class TestRestorePreprocessing:
                 metadata_cleaner=None,
             )
 
-        attached_table = context.ch_ctl.attach_table.call_args.args[0]
-        assert attached_table.name == expected_detached_name
-        assert result == [backup_table]
+        context.ch_ctl.attach_table.assert_called_once_with(attached_table)
+        context.ch_ctl.get_table.assert_called_once_with(
+            "db1", expected_detached_name, short_query=True
+        )
+        if expected_detached_name == backup_table.name:
+            assert not result
+            context.ch_ctl.drop_table_if_exists.assert_not_called()
+        else:
+            assert result == [backup_table]
+            context.ch_ctl.drop_table_if_exists.assert_called_once_with(attached_table)
         assert not failed_tables
 
 

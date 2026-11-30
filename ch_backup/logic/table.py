@@ -1374,10 +1374,14 @@ class TableBackup(BackupManager):
         # Filter out already restored tables.
         existing_tables_by_name = {}
         existing_tables_by_uuid = {}
-        for table in context.ch_ctl.get_tables(short_query=True):
+
+        def remember_existing(table: Table) -> None:
             existing_tables_by_name[(table.database, table.name)] = table
             if table.uuid:
                 existing_tables_by_uuid[table.uuid] = table
+
+        for table in context.ch_ctl.get_tables(short_query=True):
+            remember_existing(table)
 
         # In-place replica repair reuses the old local schema. Tables with adapted
         # DDL must instead go through drop and CREATE.
@@ -1437,6 +1441,20 @@ class TableBackup(BackupManager):
                             self._try_fix_broken_detached_table(context, detached_table)
                         else:
                             raise
+                    else:
+                        # The initial system.tables snapshot excludes detached tables.
+                        attached = context.ch_ctl.get_table(
+                            detached_table.database,
+                            detached_table.name,
+                            short_query=True,
+                        )
+                        if attached is not None:
+                            remember_existing(attached)
+                    detached_tables_by_name.pop(
+                        (detached_table.database, detached_table.name), None
+                    )
+                    if detached_table.uuid:
+                        detached_tables_by_uuid.pop(detached_table.uuid, None)
 
                 existing_table: Table | None = None
                 drop_reason = "schema mismatches the schema from backup"
@@ -1487,6 +1505,11 @@ class TableBackup(BackupManager):
                         drop_reason,
                     )
                     self._drop_existing_table(context, table, existing_table)
+                    existing_tables_by_name.pop(
+                        (existing_table.database, existing_table.name), None
+                    )
+                    if existing_table.uuid:
+                        existing_tables_by_uuid.pop(existing_table.uuid, None)
                     drop_performed = True
                     result.append(table)
 

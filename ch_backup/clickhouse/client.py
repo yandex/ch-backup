@@ -32,8 +32,21 @@ class ClickhouseErrorNotRetriable(ClickhouseError):
 class ClickhouseMissingDependency(ClickhouseErrorNotRetriable):
     """ClickHouse could not resolve an object used by the query."""
 
-    # UNKNOWN_FUNCTION, UNKNOWN_TABLE, UNKNOWN_DATABASE, DICTIONARIES_WAS_NOT_LOADED
-    codes = {"46", "60", "81", "156"}
+    @staticmethod
+    def matches(code: str | None, message: str) -> bool:
+        """Older servers report a missing dictGet dictionary as BAD_ARGUMENTS."""
+        # UNKNOWN_FUNCTION, UNKNOWN_TABLE, UNKNOWN_DATABASE, DICTIONARIES_WAS_NOT_LOADED
+        if code in {"46", "60", "81", "156"}:
+            return True
+        return (
+            code == "36"
+            and re.match(
+                r"Code: 36\. DB::Exception: Dictionary \(.+?\) not found\b",
+                message,
+                re.DOTALL,
+            )
+            is not None
+        )
 
 
 class ClickhouseErrorRetriable(ClickhouseError):
@@ -121,9 +134,8 @@ class ClickhouseClient:
                 raise ClickhouseErrorRetriable(
                     message, server_message=error_text
                 ) from None
-            if (
-                e.response.headers.get("X-ClickHouse-Exception-Code")
-                in ClickhouseMissingDependency.codes
+            if ClickhouseMissingDependency.matches(
+                e.response.headers.get("X-ClickHouse-Exception-Code"), error_text
             ):
                 raise ClickhouseMissingDependency(
                     message, server_message=error_text
