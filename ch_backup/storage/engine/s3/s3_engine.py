@@ -372,20 +372,6 @@ class S3StorageEngine(PipeLineCompatibleStorageEngine, metaclass=S3RetryMeta):
             Bucket=self._s3_bucket_name, Key=remote_path
         )["ContentLength"]
 
-    def get_object_revision(self, remote_path: str, size: int) -> str:
-        """Read the S3 version, or the ETag and write time of an unversioned object."""
-        head = self._s3_client.head_object(
-            Bucket=self._s3_bucket_name, Key=remote_path.lstrip("/")
-        )
-        if head["ContentLength"] != size:
-            raise StorageError(f'Copy destination "{remote_path}" changed size')
-        version = head.get("VersionId")
-        if version and version != "null":
-            return f"version:{version}"
-        if not head.get("ETag"):
-            raise StorageError(f'Missing ETag for copy destination "{remote_path}"')
-        return f'{head["LastModified"].isoformat()}:{head["ETag"]}'
-
     def get_client(self):
         """
         Return S3 raw client.

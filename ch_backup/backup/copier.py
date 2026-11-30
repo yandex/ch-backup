@@ -679,14 +679,8 @@ class BackupCopier:
             data_encryption=target_data_encryption,
             backup_encryption=target_meta.copy_encryption,
         )
-        writes_cold = (
-            backup.cloud_storage.requires_source_bucket
-            and CopyScope.CLOUD_STORAGE in self._scopes
-        )
         if target_backup and (
-            self._copy_config["resume"]
-            or set(CopyScope) - set(self._scopes)
-            or writes_cold
+            self._copy_config["resume"] or set(CopyScope) - set(self._scopes)
         ):
             self._copy_context.load()
 
@@ -719,7 +713,17 @@ class BackupCopier:
                     f"Cannot export incomplete plan for backup {backup.name}"
                 )
             target_meta.mark_export_encrypted()
-        self._validate_copy_prefixes(backup, target_backup, plan)
+            if target_backup is None:
+                self._require_empty_prefix(
+                    self._target_storage,
+                    self._target_layout.get_backup_path(backup.name),
+                )
+                if (
+                    backup.cloud_storage.requires_source_bucket
+                    and plan[CopyScope.CLOUD_STORAGE].entries
+                ):
+                    storage, path = self._get_target_cloud_storage()
+                    self._require_empty_prefix(storage, os.path.join(path, backup.name))
         self._transfer_backup(
             backup, target_meta, target_data_encryption, plan, previous, result
         )
@@ -810,55 +814,13 @@ class BackupCopier:
             self._target_layout.upload_backup_metadata(full, light_only=True)
         return True
 
-    def _validate_copy_prefixes(
-        self, backup: BackupMetadata, previous: BackupMetadata | None, plan: _CopyPlan
-    ) -> None:
-        """Protect existing data under the configured writer locks before starting transfers."""
-        if self._reencrypt and previous is None:
-            prefix = self._target_layout.get_backup_path(backup.name)
-            page, continuation = self._engine(self._target_storage).read_listing_page(
-                _key(prefix)
+    def _require_empty_prefix(self, storage: dict, prefix: str) -> None:
+        """Refuse an occupied destination before starting a new export."""
+        page, continuation = self._engine(storage).read_listing_page(_key(prefix))
+        if page or continuation:
+            raise ClickhouseBackupError(
+                f'Target prefix "{prefix}" already contains data'
             )
-            if page or continuation:
-                raise ClickhouseBackupError(
-                    f'Target prefix "{prefix}" already contains data'
-                )
-        cloud = plan[CopyScope.CLOUD_STORAGE]
-        if not backup.cloud_storage.requires_source_bucket or not cloud.entries:
-            return
-        writing = CopyScope.CLOUD_STORAGE in self._scopes
-        try:
-            self._confirm_cold_objects(backup.name, writing)
-        except Exception as error:
-            if writing or is_broken_executor(error):
-                raise
-            cloud.planned = False
-            logging.warning(
-                "Failed to confirm cold objects of backup {}: {}", backup.name, error
-            )
-
-    def _confirm_cold_objects(self, backup_name: str, writing: bool) -> None:
-        """Validate current revisions before reusing or overwriting external data."""
-        storage, path = self._get_target_cloud_storage()
-        prefix = os.path.join(path, backup_name)
-        context = self._copy_context
-        assert context is not None
-        engine = self._engine(storage)
-        recorded = context.has_records()
-        continuation = None
-        while True:
-            page, continuation = engine.read_listing_page(prefix, continuation)
-            for key, size in page:
-                if recorded:
-                    revision = engine.get_object_revision(key, size)
-                    if context.confirm_revision(storage, key, size, revision):
-                        continue
-                if writing:
-                    raise ClickhouseBackupError(
-                        f'Target prefix "{prefix}" already contains data unconfirmed by this copy; use an empty cold prefix'
-                    )
-            if continuation is None:
-                break
 
     @staticmethod
     def _cloud_location(storage: dict, path: str) -> dict:
@@ -2071,7 +2033,6 @@ class BackupCopier:
         entries: EntryIndex,
         result: BackupCopyResult,
         *,
-        external: bool = False,
         source_data_encryption: dict | None = None,
         src_path_override: str | None = None,
     ) -> bytes:
@@ -2099,9 +2060,7 @@ class BackupCopier:
                     ),
                     src_path_override=src_path_override,
                 )
-                _add_cloud_storage_copy_entry(
-                    entries, entry._replace(external=external)
-                )
+                _add_cloud_storage_copy_entry(entries, entry)
                 dst_keys.append(entry.dst_path)
         # An incomplete file must not be rewritten with a shortened object list.
         # Collected planning errors keep the backup FAILED until a successful retry.
@@ -2197,7 +2156,6 @@ class BackupCopier:
                                         dst_prefix,
                                         entries,
                                         result,
-                                        external=True,
                                         source_data_encryption=backup.cloud_storage.data_encryption,
                                         src_path_override=src_path_override,
                                     )
@@ -2499,6 +2457,12 @@ class BackupCopier:
                 break
         logging.info("Copying {} objects ({} bytes)", len(plan.entries), total_size)
 
+        def completed(entry: CopyEntry) -> None:
+            """Count the copied object and record it in the copy context."""
+            result.completed(entry.size)
+            context.record(entry)
+            context.flush()
+
         def failed(entry: CopyEntry, error: BaseException) -> None:
             """Report the object that failed to copy."""
             result.add_error(
@@ -2510,16 +2474,6 @@ class BackupCopier:
             )
             failures.append(entry, f"{type(error).__name__}: {error}")
 
-        def completed(entry: CopyEntry) -> None:
-            """Record confirmed writes and collect errors while other jobs drain."""
-            try:
-                self._record_transfer(entry)
-                context.flush()
-            except Exception as error:
-                failed(entry, error)
-                return
-            result.completed(entry.size)
-
         uploaded_archives: list[_RewrittenTarball] = []
 
         def uploaded(remote_path: str, files: MetadataFiles) -> None:
@@ -2529,7 +2483,7 @@ class BackupCopier:
 
         try:
             self._target_layout.copy_objects(
-                self._resolve_copy_mode(plan.entries, completed, on_error=failed),
+                self._resolve_copy_mode(plan.entries, result, on_error=failed),
                 keep_going=self._keep_going,
                 source_encryption=self._source_encryption,
                 callback=completed,
@@ -2642,22 +2596,10 @@ class BackupCopier:
             if size is not None:
                 context.record_archive(self._target_storage, path, files, size)
 
-    def _record_transfer(self, entry: CopyEntry) -> None:
-        """Bind each completed cold write to its S3 revision under the writer lock."""
-        assert self._copy_context is not None
-        revision = (
-            self._engine(entry.dst_storage).get_object_revision(
-                entry.dst_path, entry.dst_size
-            )
-            if entry.external
-            else None
-        )
-        self._copy_context.record(entry, revision)
-
     def _resolve_copy_mode(
         self,
         entries: CopyEntries,
-        on_complete: Callable[[CopyEntry], None] | None = None,
+        copy_result: BackupCopyResult | None = None,
         on_error: Callable[[CopyEntry, BaseException], None] | None = None,
     ) -> Iterator[CopyEntry]:
         """
@@ -2674,7 +2616,7 @@ class BackupCopier:
                     yield entry
                     continue
                 try:
-                    resolved = self._resolve_object_copy_mode(entry, on_complete)
+                    resolved = self._resolve_object_copy_mode(entry, copy_result)
                 except Exception as e:
                     if (
                         self._server_side_copy_mode != ServerSideCopyMode.STRICT
@@ -2692,7 +2634,7 @@ class BackupCopier:
                 break
 
     def _resolve_object_copy_mode(
-        self, entry: CopyEntry, on_complete: Callable[[CopyEntry], None] | None
+        self, entry: CopyEntry, copy_result: BackupCopyResult | None
     ) -> CopyEntry | None:
         """Resolve one object's mode, returning None when the probe already copied it."""
         if entry.encrypt or entry.decrypt:
@@ -2730,8 +2672,10 @@ class BackupCopier:
                     return entry._replace(server_side=False)
             self._server_side_copy[cache_key] = available
             if available:
-                if on_complete is not None:
-                    on_complete(entry)
+                if copy_result is not None:
+                    copy_result.completed(entry.size)
+                if self._copy_context is not None:
+                    self._copy_context.record(entry)
                 logging.info(
                     "Objects are copied on the server side from {} to {}",
                     *pair,

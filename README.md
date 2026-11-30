@@ -383,9 +383,12 @@ Behavior and limitations:
   Export requires an encrypted source backup and encrypted local, linked and detached parts.
   Disk metadata archives retain their own source encryption flag. Cold data objects are
   encrypted with the target key. Already encrypted cold objects and detached parts on
-  object-storage disks are unsupported.
+  object-storage disks are unsupported. Before creating target backup metadata, the export
+  checks that the backup prefix and any external cold prefix used in that run are empty.
 - For a staged export, run `--scope files` first. After it succeeds, the original
-  backup files and source backup key are no longer needed by this export.
+  backup files and source backup key are no longer needed by this export. The subsequent
+  `--scope cloud_storage` run resumes the export and can overwrite matching keys. Choose
+  an empty cold prefix for this stage and keep it dedicated to the export on retries.
   Keep the original disk objects and their read credentials until
   `--scope cloud_storage` succeeds and the destination backup reaches `created`.
   Restore uses the target key. Exported cold objects are encrypted, so restore
@@ -411,11 +414,12 @@ Behavior and limitations:
   a signal. The next run skips an object only if the context records it with the
   same source, target and size and the target storage still holds it with that size: size alone does not
   establish that the contents are correct, and a failed or partial delete may have removed recorded
-  objects. Other primary backup objects are copied again. Reusing a nonempty external cold prefix
-  requires a readable journal and listing to verify its contents. `objects_skipped` in the report counts skipped objects. Before
+  objects. Other objects are overwritten. If the target listing or a context file cannot be read, the
+  affected objects are copied again. `objects_skipped` in the report counts skipped objects. Before
   copying, resuming holds the listing of the target backup in memory, comparable to the object plan.
-  `--no-resume` (or `copy.resume: false`) transfers every planned object in the selected scopes.
-  The check for an occupied cold prefix still applies, and successful transfers are journaled.
+  `--no-resume` (or `copy.resume: false`) ignores records of previous runs and overwrites all objects;
+  the run still records confirmed copies, so an interrupted run should be repeated with `--no-resume`
+  to overwrite every object.
   The context is not copied with the backup and is deleted together with it.
   Completed backups are skipped.
   When a linked part has already been materialized in a successfully copied backup, subsequent
@@ -474,10 +478,7 @@ Behavior and limitations:
 - Copy acquires the configured source and target locks through completion, including retries and
   failure cleanup. To coordinate copy with delete and purge across processes, enable `lock.zk_flock`
   and use the same ZooKeeper ensemble and lock path for every operation on the respective storage.
-  Serialize writers that share a destination, including cold buckets shared by multiple backup
-  repositories. A new copy requires an empty cold prefix. When retrying, each existing cold
-  object must match its journaled location, size and S3 version (or ETag and last-modified
-  time in an unversioned bucket). Choose an empty cold prefix if a revision is missing or differs.
+  Locking remains optional for ordinary operations; local file locks are exclusive.
 - Set `multiprocessing.metadata_read_threads` in the target configuration to control parallel
   source and target light-metadata reads at copy startup (default: `4`, positive integer).
   Each batch holds at most this many reads; set `1` for sequential reading.

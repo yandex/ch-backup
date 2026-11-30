@@ -129,10 +129,6 @@ class PipeLineCompatibleStorageEngine(StorageEngine):
         """
         pass
 
-    @abstractmethod
-    def get_object_revision(self, remote_path: str, size: int) -> str:
-        """Identify the current object and verify its stored size."""
-
     def list_dir_with_sizes(self, remote_path: str) -> dict[str, int]:
         """Collect recursive object sizes through the shared page API."""
         result: dict[str, int] = {}
