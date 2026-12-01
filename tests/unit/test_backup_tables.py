@@ -14,6 +14,7 @@ from typing import Callable, Sequence
 from unittest.mock import ANY, MagicMock, Mock, call, patch
 
 import pytest
+import requests
 from loguru import logger
 
 from ch_backup.backup.layout import BackupLayout
@@ -23,7 +24,12 @@ from ch_backup.backup.metadata.table_metadata import DataSkippedReason
 from ch_backup.backup.restore_context import PartState, RestoreContext
 from ch_backup.backup_context import BackupContext
 from ch_backup.calculators import calc_aligned_files_size, calc_tarball_size
-from ch_backup.clickhouse.client import ClickhouseError, ClickhouseMissingDependency
+from ch_backup.clickhouse.client import (
+    ClickhouseClient,
+    ClickhouseError,
+    ClickhouseMissingDependency,
+)
+from ch_backup.clickhouse.control import ClickhouseCTL
 from ch_backup.clickhouse.disks import ClickHouseDisksException
 from ch_backup.clickhouse.models import Database, DetachedPart, Disk, FrozenPart, Table
 from ch_backup.clickhouse.storage_schema import StoragePolicy
@@ -135,6 +141,41 @@ def test_restore_attaches_parts_in_source_order(tmp_path, newest_source):
 
     assert [call.args[1] for call in ch_ctl.attach_part.call_args_list] == names
     assert all(context.restore_context.part_restored(part) for part in parts)
+
+
+@pytest.mark.parametrize(
+    "error,restored",
+    [
+        (requests.ConnectTimeout(), True),
+        (requests.ConnectionError("response lost"), False),
+        (requests.ReadTimeout(), False),
+    ],
+)
+# pylint: disable=protected-access
+def test_attach_part_retries_only_before_send(tmp_path, error, restored):
+    context = _make_backup_context()
+    context.config["restore_context_path"] = str(tmp_path / "restore.json")
+    table = TableMetadata("db1", "tbl", "MergeTree", None)
+    part = PartMetadata("db1", "tbl", "all_1_1_0", "", 0, [], True, disk_name="cloud")
+    table.add_part(part)
+    context.backup_meta.cloud_storage.add_disk("cloud")
+    context.restore_context.change_part_state(PartState.DOWNLOADED, part)
+    ctl = ClickhouseCTL.__new__(ClickhouseCTL)
+    ctl._ch_client = ClickhouseClient(context.ch_ctl_conf)
+    context.ch_ctl = Mock(
+        get_table=Mock(
+            return_value=Table("db1", "tbl", "MergeTree", [], [], "", "", None)
+        ),
+        attach_part=ctl.attach_part,
+    )
+    with patch("requests.Session.post", side_effect=[error, Mock()]) as post:
+        TableBackup._restore_data(context, [table], Mock(), False, False)
+
+    assert post.call_count == (2 if restored else 1)
+    assert context.restore_context.part_restored(part) is restored
+    assert context.restore_context.has_failed_parts() is not restored
+    if not restored:
+        assert "query outcome is unknown" in (tmp_path / "restore.json").read_text()
 
 
 @pytest.mark.parametrize(

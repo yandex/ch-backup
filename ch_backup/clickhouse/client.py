@@ -29,6 +29,10 @@ class ClickhouseErrorNotRetriable(ClickhouseError):
     """
 
 
+class ClickhouseConnectTimeout(ClickhouseError):
+    """The connection timed out before the client could send the query."""
+
+
 class ClickhouseMissingDependency(ClickhouseErrorNotRetriable):
     """ClickHouse could not resolve an object used by the query."""
 
@@ -119,12 +123,16 @@ class ClickhouseClient:
                 )
 
             response.raise_for_status()
-        except requests.exceptions.ConnectionError as e:
+        except (requests.ConnectionError, requests.ReadTimeout) as e:
             if should_retry:
                 raise
+            if isinstance(e, requests.ConnectTimeout):
+                raise ClickhouseConnectTimeout(
+                    "Connection to ClickHouse timed out"
+                ) from None
             raise ClickhouseErrorNotRetriable(
-                "ClickHouse connection failed; query was not retried"
-            ) from e
+                "ClickHouse connection failed. The query outcome is unknown."
+            ) from None
         except requests.exceptions.HTTPError as e:
             error_text = e.response.text.strip()
             code = re.match(r"Code: [0-9]{1,6}\.", error_text)

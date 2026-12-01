@@ -19,7 +19,7 @@ from ch_backup.backup.metadata import DetachedPartMetadata, TableMetadata
 from ch_backup.backup.metadata.table_metadata import split_part_name
 from ch_backup.backup.restore_context import RestoreContext
 from ch_backup.calculators import calc_aligned_files_size
-from ch_backup.clickhouse.client import ClickhouseClient
+from ch_backup.clickhouse.client import ClickhouseClient, ClickhouseConnectTimeout
 from ch_backup.clickhouse.ddl import CreateQuery
 from ch_backup.clickhouse.models import (
     DETACH_REASONS,
@@ -747,6 +747,7 @@ class ClickhouseCTL:
                 )
                 context.add_failed_chown(table.database, table.name, detached_path)
 
+    @retry(ClickhouseConnectTimeout)
     def attach_part(self, table: Table, part_name: str) -> None:
         """
         Attach data part to the specified table.
