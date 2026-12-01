@@ -31,6 +31,7 @@ from ch_backup import logging
 from ch_backup.backup.metadata import (
     BackupMetadata,
     BackupState,
+    BackupStorageFormat,
     DetachedPartMetadata,
     PartMetadata,
     sanitize_backup_name,
@@ -1503,10 +1504,7 @@ class BackupLayout:
                 backup_path, table.database, table.name, source_disk_name, compression
             )
             if path not in available:
-                suffix = path.removeprefix(disk_path + "/")
-                legacy_path = os.path.join(
-                    disk_path, suffix.replace("%2D", "-").replace("%2E", ".")
-                )
+                legacy_path = _legacy_table_archive_path(disk_path, path)
                 if legacy_path not in available:
                     logging.warning(f"Missing path {path} on remote")
                     continue
@@ -1748,6 +1746,14 @@ class BackupLayout:
         data = f"{root}/{CLOUD_STORAGE_DATA_DIR}/"
         archives = {key for key in keys if key.startswith(disks)}
         blobs = {key for key in keys if key.startswith(data)}
+        if backup is not None and backup.cloud_storage.enabled:
+            prefix = self.get_backup_path(backup_name).lstrip("/") + "/"
+            ordinary = {
+                key.removeprefix(prefix)
+                for key in keys
+                if key not in archives and key not in blobs
+            }
+            _validate_legacy_backup_files(backup, ordinary)
         if not archives and not blobs:
             return set()
 
@@ -1775,7 +1781,11 @@ class BackupLayout:
             with closing(
                 self.download_cloud_storage_metadata_archive(backup, path)
             ) as archive:
-                members = (raw for _, raw in archive.iter_files())
+                members = (
+                    raw
+                    for name, raw in archive.iter_files()
+                    if os.path.basename(name) not in CLOUD_STORAGE_EXCLUDE_FILE_NAMES
+                )
                 for key, _ in iter_stored_objects(members, prefix):
                     if key.startswith(prefix + "/"):
                         blobs.discard(key)
@@ -1875,18 +1885,21 @@ class BackupLayout:
             for part in parts
             for escape_names in (True, False)
         }
-        cloud_files = self._list_cloud_storage_files(backup_name)
-        if (
-            not referenced_by
-            and cloud_files
-            and not self.cloud_storage_owned(backup_name)
-        ):
-            raise StorageError(
-                f"Cloud storage ownership of backup {backup_name} is unknown; keeping deletion pending"
-            )
+        full_backup = None
+        if not referenced_by and not self.cloud_storage_owned(backup_name):
+            cloud_files = self._list_cloud_storage_files(backup_name)
+            try:
+                full_backup = self.get_backup(backup_name, allow_pending=True)
+            except (StorageError, S3RetryingError):
+                if cloud_files:
+                    raise
+            if cloud_files and full_backup is None:
+                raise StorageError(
+                    f"Cloud storage ownership of backup {backup_name} is unknown; keeping deletion pending"
+                )
         self.save_delete_pending(backup_name, "retry", sorted(referenced_by))
         if not referenced_by:
-            self.delete_backup(backup_name, lambda: None)
+            self.delete_backup(backup_name, lambda: None, full_backup=full_backup)
             return True
         data_path = os.path.join(backup_path, "data")
         files = self._storage_loader.list_dir(data_path, recursive=True, absolute=True)
@@ -2173,6 +2186,49 @@ def _validate_part_file_paths(path: str, filenames: Sequence[str]) -> None:
             raise StorageError(f'Invalid part filename: "{filename}"')
 
 
+def get_backup_definition_paths(
+    backup: BackupMetadata, contains: Callable[[str], bool]
+) -> Iterator[str]:
+    """Resolve schema and private definition files in their restore layout."""
+    databases = backup.get_databases()
+    archive = _db_metadata_path_tar("")
+    if contains(archive):
+        yield archive
+    else:
+        for db in databases:
+            if not backup.get_database(db).has_embedded_metadata():
+                yield _db_metadata_path("", db)
+    for db in databases:
+        if backup.get_database(db).is_external_db_engine():
+            continue
+        archive = _table_metadata_path_tar("", db)
+        if contains(archive):
+            yield archive
+        else:
+            for table in backup.get_tables(db):
+                yield _table_metadata_path("", db, table.name)
+    if backup.access_control.acl_ids:
+        acl_files = (
+            [ACCESS_CONTROL_FNAME]
+            if backup.access_control.backup_format == BackupStorageFormat.TAR
+            else [f"{acl}.sql" for acl in backup.access_control.acl_ids]
+        )
+        for name in acl_files:
+            yield f"access_control/{name}"
+    definitions: Sequence[tuple[Sequence[str], Callable[[str, str], str]]] = (
+        (backup.get_udf(), _udf_data_path),
+        (backup.get_named_collections(), _named_collections_data_path),
+        (backup.get_workload_entities(), _workload_entities_data_path),
+        (backup.get_http_handlers(), _http_handlers_data_path),
+    )
+    for names, make_path in definitions:
+        for name in names:
+            path = make_path("", name)
+            if make_path is _udf_data_path and not contains(path):
+                path = _udf_data_path("", name, escape_names=False)
+            yield path
+
+
 def get_data_part_relative_dirs(part: PartMetadata) -> list[str]:
     """
     Return possible paths of the directory with data part files relative to the backup directory.
@@ -2305,6 +2361,52 @@ def _detached_part_path(
     )
 
 
+def _validate_legacy_backup_files(backup: BackupMetadata, remaining: set[str]) -> None:
+    """Refuse unrelated objects before deleting an unclaimed legacy backup prefix."""
+    remaining.difference_update(
+        (
+            BACKUP_META_FNAME,
+            BACKUP_LIGHT_META_FNAME,
+            DELETE_PENDING_FNAME,
+            CLOUD_STORAGE_INFO_FNAME,
+        )
+    )
+    if backup.access_control.backup_format == BackupStorageFormat.TAR:
+        remaining.discard(_access_control_data_path("", ACCESS_CONTROL_FNAME))
+    if remaining:
+        remaining.difference_update(
+            tuple(get_backup_definition_paths(backup, remaining.__contains__))
+        )
+    for table in backup.get_tables():
+        if not remaining:
+            return
+        for part in table.get_parts():
+            if part.disk_name in backup.cloud_storage.disks or part.link not in (
+                None,
+                backup.name,
+            ):
+                continue
+            for directory in get_data_part_relative_dirs(part):
+                remaining.difference_update(
+                    f"{directory}/{name}" for name in get_data_part_file_names(part)
+                )
+        for detached in table.get_detached_parts():
+            for escape in (True, False):
+                directory = _detached_part_path(
+                    "",
+                    table.database,
+                    table.name,
+                    detached.disk_name,
+                    detached.name,
+                    escape,
+                )
+                remaining.discard(f"{directory}/{detached.name}.tar")
+    if remaining:
+        raise StorageError(
+            f"Unrecognized object in backup {backup.name}: {min(remaining)}"
+        )
+
+
 def _legacy_archive_disks(backup: BackupMetadata, root: str) -> dict[str, str]:
     """Map table archives to disks declared by an original backup manifest."""
     cloud = backup.cloud_storage
@@ -2317,13 +2419,23 @@ def _legacy_archive_disks(backup: BackupMetadata, root: str) -> dict[str, str]:
         for d in cloud.disks
     ):
         return {}
-    return {
-        _disk_metadata_path(
-            root, table.database, table.name, disk, cloud.compressed
-        ): disk
-        for table in backup.get_tables()
-        for disk in cloud.disks
-    }
+    paths = {}
+    tables = backup.get_tables()
+    for disk in cloud.disks:
+        paths[_disk_metadata_path(root, None, None, disk, cloud.compressed)] = disk
+        disk_path = os.path.join(root, CLOUD_STORAGE_METADATA_DIR, disk)
+        for table in tables:
+            path = _disk_metadata_path(
+                root, table.database, table.name, disk, cloud.compressed
+            )
+            paths[path] = paths[_legacy_table_archive_path(disk_path, path)] = disk
+    return paths
+
+
+def _legacy_table_archive_path(disk_path: str, path: str) -> str:
+    """Return the old spelling where dots and hyphens in table and database names were literal."""
+    suffix = path.removeprefix(disk_path + "/")
+    return os.path.join(disk_path, suffix.replace("%2D", "-").replace("%2E", "."))
 
 
 def _disk_metadata_path(
