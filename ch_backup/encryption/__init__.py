@@ -66,6 +66,46 @@ def get_cloud_storage_data_encryption_metadata(config: dict) -> dict[str, Any]:
     }
 
 
+def _encryption_mismatch(config: dict, metadata: Mapping[str, Any]) -> str | None:
+    """Return the first encryption setting that differs from the recorded identity."""
+    expected = get_cloud_storage_data_encryption_metadata(config)
+    for field in ("version", "type", "chunk_size"):
+        if metadata.get(field) != expected[field]:
+            return field
+    key_id = metadata.get("key_id")
+    if (
+        not isinstance(key_id, str)
+        or not key_id.isascii()
+        or not hmac.compare_digest(key_id, expected["key_id"])
+    ):
+        return "key"
+    return None
+
+
+def validate_export_encryption(
+    config: Config | dict, metadata: Mapping[str, Any]
+) -> None:
+    """Check the export key and format before mutating the restore destination."""
+    encryption = config["encryption"]
+    if encryption["type"] != "nacl" or not isinstance(encryption.get("key"), str):
+        raise ConfigurationError(
+            "A NaCl encryption key is required to restore this export"
+        )
+    try:
+        get_encryption("nacl", encryption)
+    except (UnicodeError, ValueError):
+        raise ConfigurationError(
+            "Invalid NaCl encryption key for export restore"
+        ) from None
+    target = metadata.get("target")
+    if metadata.get("version") != 1 or not isinstance(target, dict):
+        raise ConfigurationError("Invalid backup export encryption metadata")
+    if field := _encryption_mismatch(encryption, target):
+        raise ConfigurationError(
+            f"encryption.{field} does not match the exported backup"
+        )
+
+
 def validate_cloud_storage_data_encryption_config(
     config: Config | dict, metadata: Mapping[str, Any]
 ) -> dict:
@@ -78,19 +118,9 @@ def validate_cloud_storage_data_encryption_config(
         )
 
     get_encryption(encryption_config["type"], encryption_config)
-    expected = get_cloud_storage_data_encryption_metadata(encryption_config)
-    for field in ("version", "type", "chunk_size"):
-        if metadata.get(field) != expected[field]:
-            raise ConfigurationError(
-                f"cloud_storage.data_encryption.{field} does not match backup metadata"
-            )
-
-    key_id = metadata.get("key_id")
-    if not isinstance(key_id, str) or not hmac.compare_digest(
-        key_id, expected["key_id"]
-    ):
+    if field := _encryption_mismatch(encryption_config, metadata):
         raise ConfigurationError(
-            "cloud_storage.data_encryption.key does not match backup metadata"
+            f"cloud_storage.data_encryption.{field} does not match backup metadata"
         )
     return encryption_config
 

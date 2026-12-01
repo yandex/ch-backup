@@ -19,7 +19,11 @@ from ch_backup.backup.metadata import DetachedPartMetadata, TableMetadata
 from ch_backup.backup.metadata.table_metadata import split_part_name
 from ch_backup.backup.restore_context import RestoreContext
 from ch_backup.calculators import calc_aligned_files_size
-from ch_backup.clickhouse.client import ClickhouseClient, ClickhouseConnectTimeout
+from ch_backup.clickhouse.client import (
+    ClickhouseClient,
+    ClickhouseConnectTimeout,
+    ClickhouseError,
+)
 from ch_backup.clickhouse.ddl import CreateQuery
 from ch_backup.clickhouse.models import (
     DETACH_REASONS,
@@ -1236,9 +1240,12 @@ class ClickhouseCTL:
         A UNIQUE KEY table needs the experimental setting, which ClickHouse checks
         for CREATE but not for ATTACH. The setting goes per query rather than into
         the session, because builds without the clause do not have it.
+
+        Materialized views relax SELECT validation only after a missing dependency
+        error, so valid views work with profiles that prohibit changing the setting.
         """
         settings = (
-            {"allow_experimental_unique_key": 1} if table.has_unique_key() else None
+            {"allow_experimental_unique_key": 1} if table.has_unique_key() else {}
         )
         schema = table.restore_schema
         # Before 26.6 a view parameter disables substitution in the whole CREATE.
@@ -1248,15 +1255,40 @@ class ClickhouseCTL:
             and not self.ch_version_ge("26.6")
         ) or (table.engine == "WindowView" and not self.ch_version_ge("23.8")):
             self._query_restore_ddl(schema.sql(table.qualified_name), settings=settings)
-        else:
+            return
+
+        query = schema.sql(
+            "{restore_db_name:Identifier}.{restore_table_name:Identifier}"
+        )
+        names = {"db_name": table.database, "table_name": table.name}
+        try:
+            self._query_restore_ddl(query, settings=settings, **names)
+            return
+        except ClickhouseError as error:
+            if not (
+                table.is_materialized_view()
+                and self.ch_version_ge("24.9")
+                and error.has_error_name("UNKNOWN_TABLE", "UNKNOWN_IDENTIFIER")
+            ):
+                raise
+
+        # Valid views must not require permission to relax SELECT validation.
+        try:
             self._query_restore_ddl(
-                schema.sql(
-                    "{restore_db_name:Identifier}.{restore_table_name:Identifier}"
-                ),
-                db_name=table.database,
-                table_name=table.name,
-                settings=settings,
+                query,
+                settings={**settings, "allow_materialized_view_with_bad_select": 1},
+                **names,
             )
+        except ClickhouseError as error:
+            if not error.has_error_name("SETTING_CONSTRAINT_VIOLATION"):
+                raise
+            message = (
+                "Restoring a materialized view with missing source tables or "
+                "columns requires allow_materialized_view_with_bad_select=1, "
+                "which is prohibited by ClickHouse settings constraints"
+            )
+            logging.error(message)
+            raise ClickhouseBackupError(message) from error
 
     def restore_replica(self, table: Table) -> None:
         """
