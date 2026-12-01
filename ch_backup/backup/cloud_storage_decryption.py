@@ -27,7 +27,7 @@ from ch_backup.storage.object_copy import (
     CopyEntry,
     get_s3_disk_location,
     make_storage_config,
-    storage_id,
+    physical_storage_id,
 )
 from ch_backup.util import chunked
 
@@ -57,8 +57,11 @@ class CloudStorageDecryption:
         """Decrypt objects referenced by disk metadata into staging."""
         source_path = _normalize_prefix(source_path)
         staging_path = _normalize_prefix(staging_path)
+        validate_staging_sources(
+            staging_storage, staging_path, [(source_storage, source_path)]
+        )
         staging = self._staging_prefixes.setdefault(
-            storage_id(staging_storage), (staging_storage, set())
+            physical_storage_id(staging_storage), (staging_storage, set())
         )
         if staging_path not in staging[1]:
             self._cleanup_prefix(staging_storage, staging_path)
@@ -104,11 +107,11 @@ class CloudStorageDecryption:
                     )
                     previous = entries.setdefault(entry.dst_path, entry)
                     if (
-                        storage_id(previous.src_storage),
+                        physical_storage_id(previous.src_storage),
                         previous.src_path,
                         previous.size,
                     ) != (
-                        storage_id(entry.src_storage),
+                        physical_storage_id(entry.src_storage),
                         entry.src_path,
                         entry.size,
                     ):
@@ -287,30 +290,30 @@ def resolve_decryption_staging(
     configured_path = staging_config.get("path")
     if configured_path is None:
         staging_path = source_path
-        if _same_storage(source_storage, storage):
+        if physical_storage_id(source_storage) == physical_storage_id(storage):
             staging_path = f"{source_path}{DEFAULT_DECRYPTED_SUFFIX}"
     else:
         staging_path = _normalize_prefix(configured_path)
 
-    if not staging_path:
-        raise ConfigurationError("Decryption staging path must not be the bucket root")
-    if _same_storage(source_storage, storage) and _prefixes_overlap(
-        source_path, staging_path
-    ):
-        raise ConfigurationError(
-            "Decryption staging path must not overlap encrypted cloud storage path"
-        )
+    validate_staging_sources(storage, staging_path, [(source_storage, source_path)])
     return storage, staging_path
 
 
-def _same_storage(first: dict, second: dict) -> bool:
-    first_id = storage_id(first)
-    second_id = storage_id(second)
-    return (
-        first_id[0] == second_id[0]
-        and str(first_id[1]).rstrip("/") == str(second_id[1]).rstrip("/")
-        and first_id[2] == second_id[2]
-    )
+def validate_staging_sources(
+    staging: dict, path: str, sources: Sequence[tuple[dict, str]]
+) -> None:
+    """Reject staging that overlaps any protected data on the same S3 service."""
+    path = _normalize_prefix(path)
+    if not path:
+        raise ConfigurationError("Decryption staging path must not be the bucket root")
+    if any(
+        physical_storage_id(storage) == physical_storage_id(staging)
+        and _prefixes_overlap(_normalize_prefix(source), path)
+        for storage, source in sources
+    ):
+        raise ConfigurationError(
+            "Decryption staging path must not overlap cloud storage source paths"
+        )
 
 
 def _normalize_prefix(path: str) -> str:

@@ -365,7 +365,7 @@ Behavior and limitations:
   encryption of data and schema. DDL, access control, named collections and UDF definitions
   retain their encryption. The public JSON exposes names, paths, sizes, checksums, deduplication
   links, labels and failure messages; do not put secrets in labels.
-- Backup data is copied as is, without decryption. New backups can be copied with
+- By default, backup data is copied as is, without decryption. New backups can be copied with
   `encryption.type=nacl` and no `encryption.key` configured on either side. Encryption settings
   (`encryption.type`, `encryption.chunk_size`, and keys when provided) and `compression.type`
   must match between the copy configs. Restore still needs the original encryption key.
@@ -376,6 +376,25 @@ Behavior and limitations:
   the file list in the selected backup without reading the owner's metadata.
   To start an independent series of keyless-copyable backups,
   set `backup.deduplication_start_time` to the beginning of the series when enabling the new format.
+- To export a backup under a new key, set `copy.reencrypt: true` in the target config
+  or pass `--target-config-parameter copy.reencrypt true`. Use NaCl on both sides
+  with different keys, the same chunk size and the same compression type. The
+  target's cloud data encryption must use the target backup key, type and chunk size.
+  Export requires an encrypted source backup and encrypted local, linked and detached parts.
+  Disk metadata archives retain their own source encryption flag. Cold data objects are
+  encrypted with the target key. Already encrypted cold objects and detached parts on
+  object-storage disks are unsupported. Before creating target backup metadata, the export
+  checks that the backup prefix and any external cold prefix used in that run are empty.
+- For a staged export, run `--scope files` first. After it succeeds, the original
+  backup files and source backup key are no longer needed by this export. The subsequent
+  `--scope cloud_storage` run resumes the export and can overwrite matching keys. Choose
+  an empty cold prefix for this stage and keep it dedicated to the export on retries.
+  Keep the original disk objects and their read credentials until
+  `--scope cloud_storage` succeeds and the destination backup reaches `created`.
+  Restore uses the target key. Exported cold objects are encrypted, so restore
+  uses `restore.cloud_storage.decryption_staging`; in-place cloud restore is unavailable.
+  A subsequent ordinary copy preserves the export's encryption metadata and key
+  and materializes its dependencies without deduplicating against target backups.
 - `copy.server_side_copy_mode` selects `strict`, `auto` (the default) or `disabled`. In `auto`, objects are copied
   on the server side if both buckets belong to the same S3 service and are accessible with the same
   credentials; otherwise, data is streamed through ch-backup. `disabled` always streams objects.
@@ -385,7 +404,7 @@ Behavior and limitations:
 - `copy.server_side_copy_mode: strict` forbids streaming objects through ch-backup. If an object cannot
   be copied on the server side, it is reported as failed; `--keep-going` continues independent
   objects and backups, but the command still exits with an error. The mode is incompatible with
-  `copy.cloud_storage.encrypt_data=true`. Already encrypted objects can be copied unchanged.
+  both `copy.cloud_storage.encrypt_data=true` and `copy.reencrypt=true`. Already encrypted objects can be copied unchanged.
   Reading, rewriting and publishing backup metadata still uses ch-backup.
 - The copy becomes valid (gets the state `created`) only after all its data is copied. If copying is
   interrupted, the copy remains in the state `creating` or `failed`, and the next run of the command
