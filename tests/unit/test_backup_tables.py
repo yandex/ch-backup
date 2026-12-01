@@ -525,6 +525,51 @@ class TestValidateUploadedParts:
 
 class TestRestorePreprocessing:
     @pytest.mark.parametrize(
+        "readonly,repair_error,writable",
+        [
+            (False, None, True),
+            (True, None, True),
+            (True, None, False),
+            (True, ClickhouseError("Keeper unavailable"), False),
+        ],
+    )
+    def test_reattached_replica_with_matching_schema(
+        self, readonly, repair_error, writable
+    ):
+        # pylint: disable=protected-access
+        context = _make_backup_context()
+        ctl = Mock()
+        context.ch_ctl = ctl
+        table = Table(
+            "db1", "t", "ReplicatedMergeTree", [], [], "", "CREATE TABLE db1.t", UUID
+        )
+        replica = {"database": table.database, "table": table.name}
+        ctl.get_tables.return_value = []
+        ctl.get_detached_tables.return_value = [table]
+        ctl.get_table.return_value = table
+        ctl.get_replicas.side_effect = [
+            [],
+            [replica] if readonly else [],
+            [replica] if writable else [],
+        ]
+        ctl.restore_replica.side_effect = repair_error
+        backup = TableBackup()
+        with patch.object(backup, "_rewrite_table_schema"):
+            result, _, failed = backup._preprocess_tables_to_restore(
+                context,
+                {"db1": DATABASE},
+                [table],
+                keep_going=True,
+                restore_tables_in_replicated_database=False,
+                metadata_cleaner=None,
+            )
+        ctl.attach_table.assert_called_once_with(table)
+        assert ctl.restore_replica.call_args_list == ([call(table)] if readonly else [])
+        assert failed == (set() if writable else {("db1", "t")})
+        assert not result
+        ctl.drop_table_if_exists.assert_not_called()
+
+    @pytest.mark.parametrize(
         ("backup_uuid", "expected_detached_name"),
         [
             (UUID, "detached_by_uuid"),

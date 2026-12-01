@@ -1414,6 +1414,7 @@ class TableBackup(BackupManager):
                         add_uuid_if_required=True,
                     )
 
+                attached = None
                 detached_table = None
                 if table.uuid:
                     detached_table = detached_tables_by_uuid.get(table.uuid)
@@ -1468,6 +1469,11 @@ class TableBackup(BackupManager):
                     if compare_schema(
                         existing_table.create_statement, table.create_statement
                     ):
+                        if (
+                            existing_table is attached
+                            and existing_table.is_replicated()
+                        ):
+                            self._check_reattached_replica(context, existing_table)
                         logging.debug(
                             f"Table {table_name_for_logs} already exists and its schema is the same as the schema from backup. Skipping it.",
                         )
@@ -2334,13 +2340,29 @@ class TableBackup(BackupManager):
         schema.prefix = convert(schema.prefix)
         context.ch_ctl.create_table(table)
         if attach and table.is_replicated():
-            try:
-                TableBackup._download_parts_of_other_replicas(context, table)
-                context.ch_ctl.restore_replica(table)
-            except Exception as error:
+            TableBackup._restore_attached_replica(context, table)
+
+    @staticmethod
+    def _restore_attached_replica(context: BackupContext, table: Table) -> None:
+        try:
+            TableBackup._download_parts_of_other_replicas(context, table)
+            context.ch_ctl.restore_replica(table)
+        except Exception as error:
+            raise ClickhouseBackupError(
+                f"Attached {table.database}.{table.name}, but replica restoration failed: {error}"
+            ) from error
+
+    @staticmethod
+    def _check_reattached_replica(context: BackupContext, table: Table) -> None:
+        # Detached replicas were absent from the initial system.replicas query.
+        if context.ch_ctl.get_replicas(table.database, [table.name], readonly=True):
+            TableBackup._restore_attached_replica(context, table)
+            if not context.ch_ctl.get_replicas(
+                table.database, [table.name], readonly=False
+            ):
                 raise ClickhouseBackupError(
-                    f"Attached {table.database}.{table.name}, but replica restoration failed: {error}"
-                ) from error
+                    f"{table.database}.{table.name} is not writable after SYSTEM RESTORE REPLICA"
+                )
 
     @staticmethod
     def _download_parts_of_other_replicas(context: BackupContext, table: Table) -> None:
