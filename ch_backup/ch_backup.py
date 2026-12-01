@@ -967,6 +967,7 @@ class ClickhouseBackup:
                 self._context.backup_layout.delete_backup(
                     backup.name,
                     lambda: self._system_unfreeze(backup),
+                    full_backup=None if light_only else backup,
                 )
                 return backup.name, None
 

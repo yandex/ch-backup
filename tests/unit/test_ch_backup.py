@@ -1114,7 +1114,9 @@ def test_delete_unfreezes_only_own_backups(
     meta = _backup_metadata(copied_from=copied_from)
     context = MagicMock()
     context.backup_layout.get_backup.return_value = meta
-    context.backup_layout.delete_backup.side_effect = lambda name, unfreeze: unfreeze()
+    context.backup_layout.delete_backup.side_effect = (
+        lambda name, unfreeze, **_: unfreeze()
+    )
     backup = ClickhouseBackup.__new__(ClickhouseBackup)
     backup.__dict__["_context"] = context
 

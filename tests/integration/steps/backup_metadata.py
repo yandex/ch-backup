@@ -19,6 +19,19 @@ def step_legacy_full_metadata(context, node, backup_name):
     BackupStorage(context, node).rewrite_legacy_metadata(backup_name)
 
 
+@when(
+    'the manifests of {node:w} backup "{backup_name}" record writer version "{version}"'
+)
+def step_backup_writer_version(context, node, backup_name, version):
+    """Set the original writer version in both stored manifests."""
+    storage = BackupStorage(context, node)
+    for filename in ("backup_struct.json", "backup_light_struct.json"):
+        key = f"{storage.layout.get_backup_path(backup_name)}/{filename}".lstrip("/")
+        manifest = json.loads(storage.engine.download_data(key))
+        manifest["meta"]["version"] = version
+        storage.engine.upload_data(json.dumps(manifest).encode(), key)
+
+
 @then('private definitions in {node:w} backup "{backup_name}" are encrypted')
 def step_private_definitions_encrypted(context, node, backup_name):
     options = get_step_data(context)

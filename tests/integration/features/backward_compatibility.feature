@@ -55,6 +55,60 @@ Feature: Backward compatibility support for old backups
     Then clickhouse02 has same schema as clickhouse01
     And we got same clickhouse data at clickhouse01 clickhouse02
 
+  @object_storage_copy
+  @require_version_24.1
+  Scenario Outline: Delete a legacy cloud backup without an owner marker (copy_data=<copy_data>)
+    Given ch-backup configuration on clickhouse01
+    """
+    backup:
+        delete_unreadable: true
+        deduplicate_parts: false
+    """
+    And we have executed queries on clickhouse01
+    """
+    CREATE DATABASE legacy_db;
+    CREATE TABLE legacy_db.events (id UInt32)
+    ENGINE = MergeTree ORDER BY id SETTINGS storage_policy = 's3';
+    INSERT INTO legacy_db.events VALUES (42);
+    """
+    And we have created clickhouse01 clickhouse backup
+    """
+    name: legacy
+    copy_cloud_storage_data: <copy_data>
+    """
+    And we have created clickhouse01 clickhouse backup
+    """
+    name: retained
+    """
+    When we delete objects with prefix "ch_backup/legacy/.cloud_storage_owner.json" in s3 bucket ch-backup
+    And we try to execute command on clickhouse01
+    """
+    ch-backup delete --purge-partial --force legacy
+    """
+    Then command exits with code 1
+    And we get response contains
+    """
+    Cloud prefix of legacy is not owned
+    """
+    And s3 bucket ch-backup contains objects with prefix "ch_backup/legacy/disks/s3/"
+    And s3 bucket ch-backup <objects> with prefix "ch_backup/legacy/cloud_storage/"
+    When the manifests of clickhouse01 backup "legacy" record writer version "2.803.137051576"
+    And we delete objects with prefix "ch_backup/legacy/cloud_storage_info.json" in s3 bucket ch-backup
+    When we execute command on clickhouse01
+    """
+    ch-backup delete --purge-partial --force legacy
+    """
+    Then s3 bucket ch-backup contains no objects with prefix "ch_backup/legacy/"
+    And s3 bucket ch-backup contains objects with prefix "ch_backup/retained/disks/s3/"
+    And we got the following backups on clickhouse01
+      | num | name     | state   |
+      | 0   | retained | created |
+
+    Examples:
+      | copy_data | objects             |
+      | false     | contains no objects |
+      | true      | contains objects    |
+
   Scenario: Restore with old metadata layout
     When we execute queries on clickhouse01
     """
