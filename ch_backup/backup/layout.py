@@ -31,7 +31,6 @@ from ch_backup import logging
 from ch_backup.backup.metadata import (
     BackupMetadata,
     BackupState,
-    BackupStorageFormat,
     DetachedPartMetadata,
     PartMetadata,
     sanitize_backup_name,
@@ -45,7 +44,6 @@ from ch_backup.calculators import calc_encrypted_size, calc_tarball_size
 from ch_backup.clickhouse.models import Database, DetachedPart, Disk, FrozenPart, Table
 from ch_backup.clickhouse.object_storage_metadata import (
     ObjectStorageMetadataError,
-    iter_stored_objects,
     parse_object_storage_metadata,
 )
 from ch_backup.config import Config
@@ -1746,14 +1744,6 @@ class BackupLayout:
         data = f"{root}/{CLOUD_STORAGE_DATA_DIR}/"
         archives = {key for key in keys if key.startswith(disks)}
         blobs = {key for key in keys if key.startswith(data)}
-        if backup is not None and backup.cloud_storage.enabled:
-            prefix = self.get_backup_path(backup_name).lstrip("/") + "/"
-            ordinary = {
-                key.removeprefix(prefix)
-                for key in keys
-                if key not in archives and key not in blobs
-            }
-            _validate_legacy_backup_files(backup, ordinary)
         if not archives and not blobs:
             return set()
 
@@ -1775,20 +1765,24 @@ class BackupLayout:
         if not blobs:
             return set()
         for path in archives:
-            prefix = self.get_cloud_storage_data_path(
-                backup_name, expected[path]
-            ).strip("/")
+            prefix = f"{data}{expected[path]}/"
             with closing(
                 self.download_cloud_storage_metadata_archive(backup, path)
             ) as archive:
-                members = (
-                    raw
-                    for name, raw in archive.iter_files()
-                    if os.path.basename(name) not in CLOUD_STORAGE_EXCLUDE_FILE_NAMES
-                )
-                for key, _ in iter_stored_objects(members, prefix):
-                    if key.startswith(prefix + "/"):
-                        blobs.discard(key)
+                for name, raw in archive.iter_files():
+                    if os.path.basename(name) in CLOUD_STORAGE_EXCLUDE_FILE_NAMES:
+                        continue
+                    metadata = parse_object_storage_metadata(raw)
+                    if metadata.full_object_keys:
+                        blobs.difference_update(
+                            obj.key
+                            for obj in metadata.objects
+                            if obj.key.startswith(prefix)
+                        )
+                    else:
+                        blobs.difference_update(
+                            prefix + obj.key for obj in metadata.objects
+                        )
         if blobs:
             raise error
         return archives
@@ -1886,14 +1880,13 @@ class BackupLayout:
             for escape_names in (True, False)
         }
         full_backup = None
-        if not referenced_by and not self.cloud_storage_owned(backup_name):
-            cloud_files = self._list_cloud_storage_files(backup_name)
-            try:
-                full_backup = self.get_backup(backup_name, allow_pending=True)
-            except (StorageError, S3RetryingError):
-                if cloud_files:
-                    raise
-            if cloud_files and full_backup is None:
+        if (
+            not referenced_by
+            and self._list_cloud_storage_files(backup_name)
+            and not self.cloud_storage_owned(backup_name)
+        ):
+            full_backup = self.get_backup(backup_name, allow_pending=True)
+            if full_backup is None:
                 raise StorageError(
                     f"Cloud storage ownership of backup {backup_name} is unknown; keeping deletion pending"
                 )
@@ -2186,49 +2179,6 @@ def _validate_part_file_paths(path: str, filenames: Sequence[str]) -> None:
             raise StorageError(f'Invalid part filename: "{filename}"')
 
 
-def get_backup_definition_paths(
-    backup: BackupMetadata, contains: Callable[[str], bool]
-) -> Iterator[str]:
-    """Resolve schema and private definition files in their restore layout."""
-    databases = backup.get_databases()
-    archive = _db_metadata_path_tar("")
-    if contains(archive):
-        yield archive
-    else:
-        for db in databases:
-            if not backup.get_database(db).has_embedded_metadata():
-                yield _db_metadata_path("", db)
-    for db in databases:
-        if backup.get_database(db).is_external_db_engine():
-            continue
-        archive = _table_metadata_path_tar("", db)
-        if contains(archive):
-            yield archive
-        else:
-            for table in backup.get_tables(db):
-                yield _table_metadata_path("", db, table.name)
-    if backup.access_control.acl_ids:
-        acl_files = (
-            [ACCESS_CONTROL_FNAME]
-            if backup.access_control.backup_format == BackupStorageFormat.TAR
-            else [f"{acl}.sql" for acl in backup.access_control.acl_ids]
-        )
-        for name in acl_files:
-            yield f"access_control/{name}"
-    definitions: Sequence[tuple[Sequence[str], Callable[[str, str], str]]] = (
-        (backup.get_udf(), _udf_data_path),
-        (backup.get_named_collections(), _named_collections_data_path),
-        (backup.get_workload_entities(), _workload_entities_data_path),
-        (backup.get_http_handlers(), _http_handlers_data_path),
-    )
-    for names, make_path in definitions:
-        for name in names:
-            path = make_path("", name)
-            if make_path is _udf_data_path and not contains(path):
-                path = _udf_data_path("", name, escape_names=False)
-            yield path
-
-
 def get_data_part_relative_dirs(part: PartMetadata) -> list[str]:
     """
     Return possible paths of the directory with data part files relative to the backup directory.
@@ -2359,52 +2309,6 @@ def _detached_part_path(
     return os.path.join(
         backup_path, "detached", db_name, table_name, disk_name, part_name
     )
-
-
-def _validate_legacy_backup_files(backup: BackupMetadata, remaining: set[str]) -> None:
-    """Refuse unrelated objects before deleting an unclaimed legacy backup prefix."""
-    remaining.difference_update(
-        (
-            BACKUP_META_FNAME,
-            BACKUP_LIGHT_META_FNAME,
-            DELETE_PENDING_FNAME,
-            CLOUD_STORAGE_INFO_FNAME,
-        )
-    )
-    if backup.access_control.backup_format == BackupStorageFormat.TAR:
-        remaining.discard(_access_control_data_path("", ACCESS_CONTROL_FNAME))
-    if remaining:
-        remaining.difference_update(
-            tuple(get_backup_definition_paths(backup, remaining.__contains__))
-        )
-    for table in backup.get_tables():
-        if not remaining:
-            return
-        for part in table.get_parts():
-            if part.disk_name in backup.cloud_storage.disks or part.link not in (
-                None,
-                backup.name,
-            ):
-                continue
-            for directory in get_data_part_relative_dirs(part):
-                remaining.difference_update(
-                    f"{directory}/{name}" for name in get_data_part_file_names(part)
-                )
-        for detached in table.get_detached_parts():
-            for escape in (True, False):
-                directory = _detached_part_path(
-                    "",
-                    table.database,
-                    table.name,
-                    detached.disk_name,
-                    detached.name,
-                    escape,
-                )
-                remaining.discard(f"{directory}/{detached.name}.tar")
-    if remaining:
-        raise StorageError(
-            f"Unrecognized object in backup {backup.name}: {min(remaining)}"
-        )
 
 
 def _legacy_archive_disks(backup: BackupMetadata, root: str) -> dict[str, str]:

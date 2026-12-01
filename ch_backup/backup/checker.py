@@ -42,7 +42,7 @@ from ch_backup.backup.metadata import (
 from ch_backup.backup.metadata.cloud_storage_metadata import CloudStorageBackup
 from ch_backup.calculators import calc_aligned_files_size
 from ch_backup.clickhouse.control import ClickhouseCTL
-from ch_backup.clickhouse.object_storage_metadata import iter_stored_objects
+from ch_backup.clickhouse.object_storage_metadata import parse_object_storage_metadata
 from ch_backup.config import Config
 from ch_backup.encryption import calc_encrypted_size_from_config
 from ch_backup.exceptions import (
@@ -875,7 +875,7 @@ def _difference(expected: set[str], actual: set[str]) -> str:
 def _cloud_file(data: bytes, prefix: str) -> CloudFile:
     """Parse a disk metadata file without retaining its bytes."""
     try:
-        return CloudFile(set(iter_stored_objects([data], prefix)))
+        return CloudFile(_stored_objects([data], prefix))
     except Exception as error:
         return CloudFile(set(), describe(error))
 
@@ -893,6 +893,26 @@ def _cloud_part_results(
         else:
             stored[part] = set().union(*(item.objects for item in members.values()))
     return stored, unreadable
+
+
+def _stored_objects(files: Iterable[bytes], prefix: str) -> set[tuple[str, int]]:
+    """
+    Return full keys and sizes of objects referenced from disk metadata files.
+
+    A relative key is relative to the key prefix of the disk, for copied data the data path
+    of the backup.
+    """
+    stored = set()
+    for data in files:
+        metadata = parse_object_storage_metadata(data)
+        stored |= {
+            (
+                item.key if metadata.full_object_keys else f"{prefix}/{item.key}",
+                item.size,
+            )
+            for item in metadata.objects
+        }
+    return stored
 
 
 def _objects_of_parts(

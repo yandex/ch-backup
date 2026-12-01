@@ -30,12 +30,20 @@ from ch_backup.backup.copy_index import CopyEntries, CopyIndex, EntryIndex
 from ch_backup.backup.copy_report import BackupCopyResult, CopyReport
 from ch_backup.backup.deduplication import StoredFiles, _part_data_exists
 from ch_backup.backup.layout import (
+    ACCESS_CONTROL_FNAME,
     BACKUP_LIGHT_META_FNAME,
     BACKUP_META_FNAME,
     BackupLayout,
+    _db_metadata_path,
+    _db_metadata_path_tar,
     _detached_part_path,
     _disk_metadata_path,
-    get_backup_definition_paths,
+    _http_handlers_data_path,
+    _named_collections_data_path,
+    _table_metadata_path,
+    _table_metadata_path_tar,
+    _udf_data_path,
+    _workload_entities_data_path,
     get_data_part_file_names,
     get_data_part_relative_dirs,
     read_metadata_in_batches,
@@ -52,6 +60,7 @@ from ch_backup.backup.metadata import (
     sanitize_backup_name,
 )
 from ch_backup.backup.metadata.cloud_storage_metadata import CloudStorageBackup
+from ch_backup.backup.metadata.common import BackupStorageFormat
 from ch_backup.calculators import calc_tarball_size
 from ch_backup.clickhouse.config import ClickhouseConfig
 from ch_backup.clickhouse.object_storage_metadata import (
@@ -1366,7 +1375,7 @@ class BackupCopier:
             ]
             check_part(detached, directories, [detached.name + ".tar"])
 
-        for path in get_backup_definition_paths(backup, files.contains):
+        for path in self._export_definition_paths(backup, files):
             require(path)
 
     def _check_export_part_size(
@@ -1395,6 +1404,49 @@ class BackupCopier:
             ):
                 return
         raise ClickhouseBackupError(f'Wrong size of backup part "{directory}"')
+
+    @staticmethod
+    def _export_definition_paths(
+        backup: BackupMetadata, files: CopyIndex
+    ) -> Iterator[str]:
+        """Resolve schema and private definition files in their restore layout."""
+        databases = backup.get_databases()
+        archive = _db_metadata_path_tar("")
+        if files.contains(archive):
+            yield archive
+        else:
+            for db in databases:
+                if not backup.get_database(db).has_embedded_metadata():
+                    yield _db_metadata_path("", db)
+        for db in databases:
+            if backup.get_database(db).is_external_db_engine():
+                continue
+            archive = _table_metadata_path_tar("", db)
+            if files.contains(archive):
+                yield archive
+            else:
+                for table in backup.get_tables(db):
+                    yield _table_metadata_path("", db, table.name)
+        if backup.access_control.acl_ids:
+            acl_files = (
+                [ACCESS_CONTROL_FNAME]
+                if backup.access_control.backup_format == BackupStorageFormat.TAR
+                else [f"{acl}.sql" for acl in backup.access_control.acl_ids]
+            )
+            for name in acl_files:
+                yield f"access_control/{name}"
+        definitions: Sequence[tuple[Sequence[str], Callable[[str, str], str]]] = (
+            (backup.get_udf(), _udf_data_path),
+            (backup.get_named_collections(), _named_collections_data_path),
+            (backup.get_workload_entities(), _workload_entities_data_path),
+            (backup.get_http_handlers(), _http_handlers_data_path),
+        )
+        for names, make_path in definitions:
+            for name in names:
+                path = make_path("", name)
+                if make_path is _udf_data_path and not files.contains(path):
+                    path = _udf_data_path("", name, escape_names=False)
+                yield path
 
     def _plan_directory(
         self,
