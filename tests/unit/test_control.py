@@ -349,12 +349,12 @@ class TestCreateTable:
         "clause,settings",
         [
             (" UNIQUE KEY id", {"allow_experimental_unique_key": 1}),
-            ("", None),
+            ("", {}),
         ],
         ids=["unique key table", "plain table"],
     )
     def test_experimental_setting_is_sent_only_for_a_unique_key_table(
-        self, clause: str, settings: dict | None
+        self, clause: str, settings: dict
     ) -> None:
         """
         ClickHouse gates the clause on CREATE, which is how tables of a replicated
@@ -391,7 +391,7 @@ class TestCreateTable:
             f"{method} MATERIALIZED VIEW db1.table1 (id UInt64) "
             "ENGINE = MergeTree ORDER BY id AS SELECT id FROM db1.missing"
         )
-        error = ClickhouseError("Code: 60. UNKNOWN_TABLE")
+        error = ClickhouseError("Code: 60. DB::Exception: ... (UNKNOWN_TABLE)")
         if source_missing:
             client.query.side_effect = [error, None]
 
@@ -402,21 +402,21 @@ class TestCreateTable:
         else:
             ch_ctl.create_table(self._table(statement, "MaterializedView"))
 
-        expected = [mock.call(statement, settings=None, sensitive=True)]
+        expected = [mock.call(statement, settings={}, sensitive=True)]
         if source_missing and settings:
             expected.append(mock.call(statement, settings=settings, sensitive=True))
         assert client.query.call_args_list == expected
 
     @pytest.mark.parametrize(
-        "source_code,setting_code,expected_error",
+        "source_error,setting_error,expected_error",
         [
-            (47, None, None),
-            (60, None, None),
-            (47, 452, "prohibited"),
-            (60, 452, "prohibited"),
-            (241, None, "Code: 241"),
-            (452, None, "Code: 452"),
-            (60, 241, "Code: 241"),
+            ("UNKNOWN_IDENTIFIER", None, None),
+            ("UNKNOWN_TABLE", None, None),
+            ("UNKNOWN_IDENTIFIER", "SETTING_CONSTRAINT_VIOLATION", "prohibited"),
+            ("UNKNOWN_TABLE", "SETTING_CONSTRAINT_VIOLATION", "prohibited"),
+            ("MEMORY_LIMIT_EXCEEDED", None, "MEMORY_LIMIT_EXCEEDED"),
+            ("SETTING_CONSTRAINT_VIOLATION", None, "SETTING_CONSTRAINT_VIOLATION"),
+            ("UNKNOWN_TABLE", "MEMORY_LIMIT_EXCEEDED", "MEMORY_LIMIT_EXCEEDED"),
         ],
     )
     @pytest.mark.parametrize("engine", ["MaterializedView", "MergeTree"])
@@ -425,36 +425,39 @@ class TestCreateTable:
         self,
         log_error: mock.Mock,
         engine: str,
-        source_code: int,
-        setting_code: int | None,
+        source_error: str,
+        setting_error: str | None,
         expected_error: str | None,
     ) -> None:
         """Only missing dependencies trigger fallback; policy errors stay explicit."""
         ch_ctl, client = self._make_ctl()
         statement = "ATTACH MATERIALIZED VIEW db1.table1"
         client.query.side_effect = [
-            ClickhouseError(f"Code: {source_code}."),
+            ClickhouseError(f"DB::Exception: ... ({source_error})"),
             (
-                ClickhouseError(f"Code: {setting_code}. Sensitive constraint details")
-                if setting_code
+                ClickhouseError(f"Sensitive constraint details ({setting_error})")
+                if setting_error
                 else None
             ),
         ]
-        fallback = engine == "MaterializedView" and source_code in (47, 60)
+        fallback = engine == "MaterializedView" and source_error in (
+            "UNKNOWN_TABLE",
+            "UNKNOWN_IDENTIFIER",
+        )
         if not fallback:
-            expected_error = f"Code: {source_code}"
+            expected_error = source_error
         if expected_error:
             with pytest.raises(
                 (ClickhouseError, ClickhouseBackupError), match=expected_error
             ) as raised:
                 ch_ctl.create_table(self._table(statement, engine))
-            if fallback and setting_code == 452:
+            if fallback and setting_error == "SETTING_CONSTRAINT_VIOLATION":
                 assert "allow_materialized_view_with_bad_select=1" in str(raised.value)
                 assert "Sensitive" not in str(raised.value)
                 log_error.assert_called_once_with(str(raised.value))
         else:
             ch_ctl.create_table(self._table(statement, engine))
-        if not (fallback and setting_code == 452):
+        if not (fallback and setting_error == "SETTING_CONSTRAINT_VIOLATION"):
             log_error.assert_not_called()
         assert client.query.call_count == (2 if fallback else 1)
 

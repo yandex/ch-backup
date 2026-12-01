@@ -1232,37 +1232,38 @@ class ClickhouseCTL:
         error, so valid views work with profiles that prohibit changing the setting.
         """
         settings = (
-            {"allow_experimental_unique_key": 1} if table.has_unique_key() else None
+            {"allow_experimental_unique_key": 1} if table.has_unique_key() else {}
         )
         try:
             self._ch_client.query(
                 table.create_statement, settings=settings, sensitive=True
             )
+            return
         except ClickhouseError as error:
             if not (
                 table.is_materialized_view()
                 and self.ch_version_ge("24.9")
-                # UNKNOWN_IDENTIFIER or UNKNOWN_TABLE in the view's SELECT.
-                and error.server_message.startswith(("Code: 47.", "Code: 60."))
+                and error.has_error_name("UNKNOWN_TABLE", "UNKNOWN_IDENTIFIER")
             ):
                 raise
-            # Valid views must not require permission to relax SELECT validation.
-            try:
-                self._ch_client.query(
-                    table.create_statement,
-                    settings={"allow_materialized_view_with_bad_select": 1},
-                    sensitive=True,
-                )
-            except ClickhouseError as setting_error:
-                if setting_error.server_message.startswith("Code: 452."):
-                    message = (
-                        "Restoring a materialized view with missing source tables or "
-                        "columns requires allow_materialized_view_with_bad_select=1, "
-                        "which is prohibited by ClickHouse settings constraints"
-                    )
-                    logging.error(message)
-                    raise ClickhouseBackupError(message) from setting_error
+
+        # Valid views must not require permission to relax SELECT validation.
+        try:
+            self._ch_client.query(
+                table.create_statement,
+                settings={**settings, "allow_materialized_view_with_bad_select": 1},
+                sensitive=True,
+            )
+        except ClickhouseError as error:
+            if not error.has_error_name("SETTING_CONSTRAINT_VIOLATION"):
                 raise
+            message = (
+                "Restoring a materialized view with missing source tables or "
+                "columns requires allow_materialized_view_with_bad_select=1, "
+                "which is prohibited by ClickHouse settings constraints"
+            )
+            logging.error(message)
+            raise ClickhouseBackupError(message) from error
 
     def restore_replica(self, table: Table) -> None:
         """
