@@ -6,10 +6,14 @@ import pytest
 from ch_backup.backup.cloud_storage_decryption import (
     CloudStorageDecryption,
     resolve_decryption_staging,
+    resolve_restore_decryption_locations,
 )
+from ch_backup.backup.metadata import BackupMetadata
 from ch_backup.config import DEFAULT_CONFIG
+from ch_backup.encryption import get_cloud_storage_data_encryption_metadata
 from ch_backup.exceptions import ConfigurationError
 from ch_backup.storage.object_copy import make_storage_config
+from tests.unit.test_backup_copy import _object_storage_metadata
 
 
 def test_decryption_keep_going_and_drain() -> None:
@@ -79,3 +83,96 @@ def test_decryption_staging_validates_credentials(staging: dict, message: str) -
 
     with pytest.raises(ConfigurationError, match=message):
         resolve_decryption_staging(config, source, "source", disk)
+
+
+def test_aws_default_endpoint_cannot_hide_staging_source_overlap():
+    config = copy.deepcopy(DEFAULT_CONFIG)
+    config["restore"]["cloud_storage"]["decryption_staging"]["path"] = "copies/backup"
+    source = make_storage_config(config["storage"], None, "bucket", "access", "secret")
+    disk = {
+        "endpoint": "https://s3.amazonaws.com/bucket/data/",
+        "access_key_id": "access",
+        "secret_access_key": "secret",
+    }
+    with pytest.raises(ConfigurationError, match="must not overlap"):
+        resolve_decryption_staging(config, source, "copies/backup", disk)
+
+
+@pytest.mark.parametrize("mode", ["unique", "shared", "configured"])
+def test_decryption_separates_owners_and_disks_and_cleans_only_allocations(mode):
+    """Equal relative keys must coexist; cleanup must leave the staging root's other data."""
+    config = copy.deepcopy(DEFAULT_CONFIG)
+    config["encryption"]["key"] = "a" * 32
+    root = "restore-temp" if mode == "configured" else None
+    config["restore"]["cloud_storage"]["decryption_staging"]["path"] = root
+    encryption = get_cloud_storage_data_encryption_metadata(config["encryption"])
+    sources = []
+    for name, disk_name in [
+        ("owner/a", "s3"),
+        ("owner_a", "s3"),
+        ("owner/a", "s3-other"),
+    ]:
+        owner = BackupMetadata(name, "2", "26.3", "%Y-%m-%d")
+        owner.cloud_storage.data_encryption = encryption
+        source_path = "same" if mode == "shared" else f"{name}/{disk_name}"
+        sources.append(
+            (
+                owner,
+                disk_name,
+                {"endpoint": f"https://s3.example/staging/{source_path}/"},
+                {"endpoint": "https://s3.example/staging/data/"},
+            )
+        )
+    locations = resolve_restore_decryption_locations(
+        config, MagicMock(), sources[0][0], sources
+    )
+    assert len({location.staging_path for location in locations.values()}) == 3
+    assert locations == resolve_restore_decryption_locations(
+        config, MagicMock(), sources[0][0], sources
+    )
+    for location in locations.values():
+        if mode == "unique":
+            assert location.staging_path == location.source_path + "_decrypted"
+        else:
+            assert location.staging_path.startswith((root or "same_decrypted") + "/")
+
+    objects = {f"{root or 'same_decrypted'}/unrelated": b"keep"}
+    untouched = dict(objects)
+    layout = MagicMock()
+    layout.list_restore_metadata_archives.return_value = ["archive"]
+    layout.read_cloud_storage_metadata_archive.return_value = [
+        ("all_1_1_0/data.bin", _object_storage_metadata(("object", 1)))
+    ]
+    engine = MagicMock()
+    engine.list_dir.side_effect = lambda prefix, **_: [
+        key for key in objects if key.startswith(prefix + "/")
+    ]
+    engine.delete_files.side_effect = lambda keys: [objects.pop(key) for key in keys]
+    with (
+        patch("ch_backup.backup.cloud_storage_decryption.StorageLoader") as loader,
+        patch(
+            "ch_backup.backup.cloud_storage_decryption.get_storage_engine",
+            return_value=engine,
+        ),
+    ):
+        loader.return_value.copy_object.side_effect = lambda entry, **_: objects.update(
+            {entry.dst_path: entry.src_path.encode()}
+        )
+        decryption = CloudStorageDecryption(config, layout)
+        expected = dict(untouched)
+        for owner, disk_name, _, _ in sources:
+            location = locations[owner.name, disk_name]
+            expected[f"{location.staging_path}/object"] = (
+                f"{location.source_path}/object".encode()
+            )
+            if mode == "unique":
+                objects[f"{location.staging_path}/old-plaintext"] = b"stale"
+            decryption.decrypt(
+                owner,
+                disk_name,
+                "all",
+                location,
+            )
+            assert objects == expected
+        decryption.cleanup()
+        assert objects == untouched
