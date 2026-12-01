@@ -92,8 +92,7 @@ Feature: Backward compatibility support for old backups
     """
     And s3 bucket ch-backup contains objects with prefix "ch_backup/legacy/disks/s3/"
     And s3 bucket ch-backup <objects> with prefix "ch_backup/legacy/cloud_storage/"
-    When the manifests of clickhouse01 backup "legacy" record writer version "2.803.137051576"
-    And we delete objects with prefix "ch_backup/legacy/cloud_storage_info.json" in s3 bucket ch-backup
+    When we delete objects with prefix "ch_backup/legacy/cloud_storage_info.json" in s3 bucket ch-backup
     When we execute command on clickhouse01
     """
     ch-backup delete --purge-partial --force legacy

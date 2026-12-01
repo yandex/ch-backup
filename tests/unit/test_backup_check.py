@@ -20,12 +20,12 @@ from ch_backup.backup.checker import (
     _DiskCheckResult,
     _ObjectCheckResult,
     _skipped_data,
-    _stored_objects,
 )
 from ch_backup.backup.checker_archive import cloud_table_paths, files_of_parts
 from ch_backup.backup.metadata import BackupMetadata, TableMetadata
 from ch_backup.backup.metadata.table_metadata import DataSkippedReason
 from ch_backup.clickhouse.models import Database
+from ch_backup.clickhouse.object_storage_metadata import iter_stored_objects
 from ch_backup.exceptions import BackupNotFound
 from tests.unit.backup_check_storage import (
     DISK,
@@ -655,7 +655,7 @@ def test_keys_of_stored_objects() -> None:
     relative = object_metadata("abc/obj1", 10)
     full = b"5\n1\t5\n5\tother/abc/obj2\n0\n0\n\n"
 
-    assert _stored_objects([relative, full], "prefix") == {
+    assert set(iter_stored_objects([relative, full], "prefix")) == {
         ("prefix/abc/obj1", 10),
         ("other/abc/obj2", 5),
     }

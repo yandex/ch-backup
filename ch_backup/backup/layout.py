@@ -6,7 +6,6 @@ Management of backup data layout.
 
 import json
 import os
-import re
 from concurrent.futures import Future
 from contextlib import closing, contextmanager
 from functools import partial
@@ -45,6 +44,7 @@ from ch_backup.calculators import calc_encrypted_size, calc_tarball_size
 from ch_backup.clickhouse.models import Database, DetachedPart, Disk, FrozenPart, Table
 from ch_backup.clickhouse.object_storage_metadata import (
     ObjectStorageMetadataError,
+    iter_stored_objects,
     parse_object_storage_metadata,
 )
 from ch_backup.config import Config
@@ -76,7 +76,6 @@ BACKUP_LIGHT_META_FNAME = "backup_light_struct.json"
 DELETE_PENDING_FNAME = "delete_pending.json"
 CLOUD_STORAGE_INFO_FNAME = "cloud_storage_info.json"
 CLOUD_STORAGE_OWNER_FNAME = ".cloud_storage_owner.json"
-FIRST_CLOUD_STORAGE_OWNER_BUILD = 807
 ACCESS_CONTROL_FNAME = "access_control.tar"
 DATABASES_FNAME = "databases.tar"
 COMPRESSED_EXTENSION = ".gz"
@@ -1770,16 +1769,16 @@ class BackupLayout:
         if not blobs:
             return set()
         for path in archives:
-            prefix = f"{data}{expected[path]}/"
+            prefix = self.get_cloud_storage_data_path(
+                backup_name, expected[path]
+            ).strip("/")
             with closing(
                 self.download_cloud_storage_metadata_archive(backup, path)
             ) as archive:
-                for _, raw in archive.iter_files():
-                    metadata = parse_object_storage_metadata(raw)
-                    for obj in metadata.objects:
-                        key = obj.key if metadata.full_object_keys else prefix + obj.key
-                        if key.startswith(prefix):
-                            blobs.discard(key)
+                members = (raw for _, raw in archive.iter_files())
+                for key, _ in iter_stored_objects(members, prefix):
+                    if key.startswith(prefix + "/"):
+                        blobs.discard(key)
         if blobs:
             raise error
         return archives
@@ -2307,10 +2306,7 @@ def _detached_part_path(
 
 
 def _legacy_archive_disks(backup: BackupMetadata, root: str) -> dict[str, str]:
-    """Map table archives to disks for native backups created before ownership markers."""
-    version = re.fullmatch(r"2\.([0-9]{1,3})\.[0-9]+", str(backup.version))
-    if not version or int(version[1]) >= FIRST_CLOUD_STORAGE_OWNER_BUILD:
-        return {}
+    """Map table archives to disks declared by an original backup manifest."""
     cloud = backup.cloud_storage
     if backup.copied_from is not None or backup.copy_scopes or cloud.source is not None:
         return {}

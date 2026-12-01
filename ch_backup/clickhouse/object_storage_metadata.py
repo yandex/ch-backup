@@ -16,7 +16,7 @@ In versions 2-4 object keys are relative to the key prefix of the disk (path par
 the disk endpoint), in version 5 object keys are full keys of objects in the bucket.
 """
 
-from typing import NamedTuple, Sequence
+from typing import Iterable, Iterator, NamedTuple, Sequence
 
 from ch_backup.exceptions import ClickhouseBackupError
 
@@ -132,6 +132,17 @@ def parse_object_storage_metadata(data: bytes) -> ObjectStorageMetadata:
         read_only=read_only,
         inline_data=inline_data,
     )
+
+
+def iter_stored_objects(
+    files: Iterable[bytes], prefix: str
+) -> Iterator[tuple[str, int]]:
+    """Yield full S3 keys and sizes referenced by disk metadata files."""
+    for data in files:
+        metadata = parse_object_storage_metadata(data)
+        for obj in metadata.objects:
+            key = obj.key if metadata.full_object_keys else f"{prefix}/{obj.key}"
+            yield key, obj.size
 
 
 def replace_object_keys(data: bytes, keys: Sequence[str]) -> bytes:
