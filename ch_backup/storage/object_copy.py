@@ -6,7 +6,7 @@ import copy
 import re
 from enum import Enum
 from typing import Any, NamedTuple
-from urllib.parse import urlparse, urlsplit
+from urllib.parse import ParseResult, urlparse, urlsplit
 
 from botocore.configloader import load_config
 from botocore.exceptions import ConfigNotFound, ConfigParseError
@@ -79,6 +79,17 @@ def physical_storage_id(storage: dict) -> tuple:
 def normalize_s3_endpoint(endpoint: str | None) -> str:
     """Resolve the default S3 endpoint and ignore a trailing slash."""
     return (endpoint or DEFAULT_S3_ENDPOINT).rstrip("/")
+
+
+def s3_origin(url: ParseResult) -> tuple:
+    """Compare S3 origins by scheme, hostname and effective port."""
+    userinfo, separator, host = url.netloc.rpartition("@")
+    port = url.port
+    if port is not None:
+        host = host.rsplit(":", 1)[0]
+    if port == {"http": 80, "https": 443}.get(url.scheme):
+        port = None
+    return url.scheme, userinfo + separator + host.lower(), port
 
 
 def same_storage(first: dict, second: dict) -> bool:

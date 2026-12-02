@@ -209,6 +209,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
                 "access_key_id": None,
                 "secret_access_key": None,
             },
+            "allowed_backup_prefix": None,
         },
         # Max table name length. Actually it is just a result of the getMaxTableNameLengthForDatabase(<atomic_db>) ch function.
         "max_table_name": 206,

@@ -605,7 +605,10 @@ Behavior and limitations:
   For version-5 metadata containing full object keys, a source path override replaces the original
   prefix from stored source metadata or disk configuration. Copy fails before writing if that prefix
   is unknown or a key is outside it. Without a path override, full keys are read as stored.
-  Restore of the copy uses its recorded objects with credentials from the destination host's object storage disk.
+  Restore reads encrypted external objects in the backup bucket with backup-storage credentials.
+  Other external reads use the destination disk credentials. To restrict backup-credential reads,
+  set `restore.cloud_storage.allowed_backup_prefix` to a nonempty prefix such as `cloud-data/shard1`.
+  Restore rejects sources outside that directory before staging. The default `null` allows any prefix.
   A recorded endpoint must match a configured disk or backup-storage endpoint. To use another endpoint,
   set `--cloud-storage-source-endpoint` explicitly. A null endpoint selects the AWS default.
   Restore preserves the selected endpoint's scheme. The override accepts an HTTP(S) URL
