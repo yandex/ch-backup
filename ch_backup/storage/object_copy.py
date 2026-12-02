@@ -13,6 +13,8 @@ from botocore.exceptions import ConfigNotFound, ConfigParseError
 
 from ch_backup.exceptions import ConfigurationError
 
+DEFAULT_S3_ENDPOINT = "https://s3.amazonaws.com"
+
 
 class ServerSideCopyMode(str, Enum):
     """Policy for server-side copying and fallback through ch-backup."""
@@ -69,9 +71,30 @@ def storage_id(storage: dict) -> tuple:
 def physical_storage_id(storage: dict) -> tuple:
     """Compare S3 endpoints without cosmetic URL differences."""
     kind, endpoint, bucket = storage_id(storage)
-    url = urlsplit(endpoint or "")
+    url = urlsplit(normalize_s3_endpoint(endpoint))
     port = url.port or {"http": 80, "https": 443}.get(url.scheme)
     return kind, (url.hostname, port, url.path.rstrip("/")), bucket
+
+
+def normalize_s3_endpoint(endpoint: str | None) -> str:
+    """Resolve the default S3 endpoint and ignore a trailing slash."""
+    return (endpoint or DEFAULT_S3_ENDPOINT).rstrip("/")
+
+
+def same_storage(first: dict, second: dict) -> bool:
+    """Compare buckets using the default S3 endpoint when none is configured."""
+    return physical_storage_id(first) == physical_storage_id(second)
+
+
+def prefixes_overlap(first: str, second: str) -> bool:
+    """Check two slash-trimmed key prefixes at directory boundaries."""
+    return (
+        not first
+        or not second
+        or first == second
+        or first.startswith(f"{second}/")
+        or second.startswith(f"{first}/")
+    )
 
 
 def server_side_copy_possible(src_storage: dict, dst_storage: dict) -> bool:
@@ -164,7 +187,7 @@ def validate_aws_config(storage: dict, snapshot: dict | None = None) -> None:
 
 def make_storage_config(
     base: dict,
-    endpoint_url: str,
+    endpoint_url: str | None,
     bucket: str,
     access_key_id: str | None,
     secret_access_key: str | None,
