@@ -97,7 +97,7 @@ def test_external_cleanup_checkpoint_survives_interrupted_archive_removal(
     c.records[c.meta.name] = c.meta.dump_json()
     interrupted = BaseException("archive removal interrupted")
 
-    def remove_archives_and_interrupt(*_):
+    def remove_archives_and_interrupt(*_, **_kwargs):
         c.archives.clear()
         raise interrupted
 
