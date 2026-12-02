@@ -10,9 +10,12 @@ from unittest.mock import patch
 
 from botocore.exceptions import ClientError
 from click import Command
+from requests import Session
+from requests.exceptions import ConnectionError as HttpConnectionError
 
 from ch_backup.backup.layout import BackupLayout
 from ch_backup.backup.metadata import BackupState
+from ch_backup.backup.restore_context import PartState, RestoreContext
 from ch_backup.cli import cli
 from ch_backup.clickhouse.control import ClickhouseCTL
 from ch_backup.clickhouse.disks import (
@@ -124,6 +127,20 @@ def interrupt_inplace_copy(filename: str, arguments: list[str]) -> None:
         _run_patched_cli(arguments)
 
 
+def interrupt_before_attach(part_name: str, arguments: list[str]) -> None:
+    """Stop after publication, just before recording the selected ATTACH attempt."""
+    start = RestoreContext.start
+
+    def stop_before_attach(journal, part, previous, state):
+        """Pass download attempts through the real journal."""
+        if state == PartState.ATTACHING and part.name == part_name:
+            os._exit(86)
+        return start(journal, part, previous, state)
+
+    with patch.object(RestoreContext, "start", stop_before_attach):
+        _run_patched_cli(arguments)
+
+
 def interrupt_local_publication(part: str, arguments: list[str]) -> None:
     """Exit between removing the old detached part and publishing its replacement."""
     rmtree = shutil.rmtree
@@ -143,12 +160,49 @@ def fail_part_attach(database: str, table_name: str, arguments: list[str]) -> No
     """Let copying finish, then fail before ATTACH consumes the detached part."""
     attach = ClickhouseCTL.attach_part
 
-    def fail_attach(controller, table, part_name):
-        if (table.database, table.name) == (database, table_name):
-            raise RuntimeError("injected ATTACH failure after copying")
-        return attach(controller, table, part_name)
+    unsent = set()
+    resolve = ClickhouseCTL.attach_outcome
 
-    with patch.object(ClickhouseCTL, "attach_part", fail_attach):
+    def fail_attach(controller, table, part_name, query_id):
+        """Record which command the injected fault prevented from being sent."""
+        if (table.database, table.name) == (database, table_name):
+            unsent.add(query_id)
+            raise RuntimeError("injected ATTACH failure after copying")
+        return attach(controller, table, part_name, query_id)
+
+    def outcome(controller, table, part_name, query_id, node):
+        """Supply proof only for the command intercepted before dispatch."""
+        if query_id in unsent:
+            return "rejected"
+        return resolve(controller, table, part_name, query_id, node)
+
+    with (
+        patch.object(ClickhouseCTL, "attach_part", fail_attach),
+        patch.object(ClickhouseCTL, "attach_outcome", outcome),
+    ):
+        _run_patched_cli(arguments)
+
+
+def attach_response_fault(mode: str, arguments: list[str]) -> None:
+    """Lose a real ATTACH response or disconnect only recovery reads of query_log."""
+    send = Session.send
+
+    def send_with_fault(session, request, **kwargs):
+        """Let ClickHouse finish the ATTACH before its caller can see the response."""
+        body = request.body or b""
+        if isinstance(body, str):
+            body = body.encode()
+        if mode == "offline" and b"FROM system.query_log " in body:
+            raise HttpConnectionError("query_log unavailable during restore")
+        response = send(session, request, **kwargs)
+        if mode == "interrupt" and b" ATTACH PART " in body:
+            assert (
+                response.status_code == 200 and not response.content.strip()
+            ), response.content
+            os._exit(86)
+        return response
+
+    with patch.object(Session, "send", send_with_fault):
         _run_patched_cli(arguments)
 
 
@@ -171,6 +225,9 @@ if __name__ == "__main__":
     inplace = subparsers.add_parser("interrupt-inplace-copy")
     inplace.add_argument("filename")
     inplace.add_argument("arguments", nargs=argparse.REMAINDER)
+    before_attach = subparsers.add_parser("interrupt-before-attach")
+    before_attach.add_argument("part")
+    before_attach.add_argument("arguments", nargs=argparse.REMAINDER)
     local = subparsers.add_parser("interrupt-local-publication")
     local.add_argument("part")
     local.add_argument("arguments", nargs=argparse.REMAINDER)
@@ -178,6 +235,9 @@ if __name__ == "__main__":
     attach_part.add_argument("database")
     attach_part.add_argument("table")
     attach_part.add_argument("arguments", nargs=argparse.REMAINDER)
+    response_fault = subparsers.add_parser("attach-response")
+    response_fault.add_argument("mode", choices=("interrupt", "online", "offline"))
+    response_fault.add_argument("arguments", nargs=argparse.REMAINDER)
     options = parser.parse_args()
     if options.fault == "corrupt-file":
         corrupt_file(options.path, options.action)
@@ -189,7 +249,11 @@ if __name__ == "__main__":
         drop_frozen_table(options.database, options.table, options.arguments)
     elif options.fault == "interrupt-inplace-copy":
         interrupt_inplace_copy(options.filename, options.arguments)
+    elif options.fault == "interrupt-before-attach":
+        interrupt_before_attach(options.part, options.arguments)
     elif options.fault == "interrupt-local-publication":
         interrupt_local_publication(options.part, options.arguments)
+    elif options.fault == "attach-response":
+        attach_response_fault(options.mode, options.arguments)
     else:
         fail_part_attach(options.database, options.table, options.arguments)

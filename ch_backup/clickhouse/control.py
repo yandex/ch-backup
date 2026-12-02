@@ -234,8 +234,13 @@ DATABASE_ATTACH_SQL = strip_query(
 PART_ATTACH_SQL = strip_query(
     """
     ALTER TABLE `{db_name}`.`{table_name}`
-    ATTACH PART '{part_name}'
+    ATTACH PART {part_name}
 """
+)
+
+PART_ATTACH_LOG_SQL = (
+    "SELECT type, query, {node} AS node FROM system.query_log "
+    "WHERE query_id = {{attempt:String}} AND is_initial_query FORMAT JSON"
 )
 
 TABLE_ATTACH_SQL = strip_query(
@@ -746,17 +751,77 @@ class ClickhouseCTL:
                 )
                 context.add_failed_chown(table.database, table.name, detached_path)
 
-    def attach_part(self, table: Table, part_name: str) -> None:
-        """
-        Attach data part to the specified table.
-        """
-        query_sql = PART_ATTACH_SQL.format(
+    @staticmethod
+    def _attach_sql(table: Table, part_name: str) -> str:
+        """Build the exact command recorded by ClickHouse for this attempt."""
+        return PART_ATTACH_SQL.format(
             db_name=escape(table.database),
             table_name=escape(table.name),
-            part_name=part_name,
+            part_name=sql_string_literal(part_name),
         )
 
-        self._ch_client.query(query_sql)
+    def restore_node(self) -> str:
+        """Identify the ClickHouse node behind the configured HTTP endpoint."""
+        return self._ch_client.query(
+            "SELECT " + self._restore_node_sql() + " FORMAT TSVRaw"
+        )
+
+    def _restore_node_sql(self) -> str:
+        """ClickHouse 20.1 introduced the persistent server UUID."""
+        if self.ch_version_ge("20.1"):
+            return "concat(hostName(), '/', toString(serverUUID()))"
+        return "hostName()"
+
+    def attach_part(self, table: Table, part_name: str, query_id: str) -> None:
+        """Send ATTACH once and accept only its complete, empty success response."""
+        result = self._ch_client.query(
+            self._attach_sql(table, part_name),
+            settings={"query_id": query_id, "wait_end_of_query": 1},
+            should_retry=False,
+            allow_redirects=False,
+        )
+        if result != "":
+            raise ClickhouseBackupError("Unexpected response to ATTACH PART")
+
+    def attach_outcome(
+        self, table: Table, part_name: str, query_id: str, node: str
+    ) -> str:
+        """Wait for a terminal event on the issuing node, including the log flush delay."""
+        command = self._attach_sql(table, part_name)
+        settings = {"param_attempt": query_id}
+
+        deadline = time.monotonic() + self._timeout
+        while True:
+            running = self._ch_client.query(
+                "SELECT query FROM system.processes WHERE query_id = {attempt:String} AND is_initial_query FORMAT JSON",
+                settings=settings,
+                should_retry=False,
+            )["data"]
+            if not running:
+                break
+            if (
+                any(row["query"] != command for row in running)
+                or time.monotonic() >= deadline
+            ):
+                return "unknown"
+            time.sleep(0.25)
+        deadline = min(deadline, time.monotonic() + 10)
+        while True:
+            rows = self._ch_client.query(
+                PART_ATTACH_LOG_SQL.format(node=self._restore_node_sql()),
+                settings=settings,
+                should_retry=False,
+            )["data"]
+            if any(row["query"] != command or row["node"] != node for row in rows):
+                return "unknown"
+            events = sorted(row["type"] for row in rows)
+            if events in (["QueryFinish"], ["QueryFinish", "QueryStart"]):
+                return "restored"
+            if events == ["ExceptionBeforeStart"]:
+                return "rejected"
+            if events not in ([], ["QueryStart"]) or time.monotonic() >= deadline:
+                return "unknown"
+            time.sleep(0.25)
 
     def attach_table(self, table: TableMetadata | Table) -> None:
         """

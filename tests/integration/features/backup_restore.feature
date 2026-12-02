@@ -8,6 +8,8 @@ Feature: Backup & Restore
     And a working clickhouse on clickhouse01
     And a working clickhouse on clickhouse02
     And clickhouse on clickhouse01 has test schema
+    When we drop restore context at clickhouse01
+    And we drop restore context at clickhouse02
 
   Scenario: Create backup
     Given we have executed queries on clickhouse01
@@ -347,11 +349,10 @@ Feature: Backup & Restore
     When we execute command on clickhouse02
     """
     python3 - <<'PY'
-    import json
-    with open('/tmp/ch_backup_restore_state.json') as stream:
-        state = json.load(stream)
-    assert state['databases']['test_db']['test_table']['0_1_1_0'] == 'invalid', state
-    error = state['failed']['test_db']['test_table']['failed_parts']['0_1_1_0']
+    import sqlite3
+    db = sqlite3.connect('file:/tmp/ch_backup_restore_state.json?mode=ro', uri=True)
+    state, error = db.execute("SELECT state,error FROM parts WHERE db='test_db' AND tbl=? AND name=?", ('test_table', '0_1_1_0')).fetchone()
+    assert state == 'invalid', state
     assert 'ciphertext' in error.lower(), error
     assert 'NO_FILE_IN_DATA_PART' not in error, error
     PY
@@ -712,6 +713,7 @@ Feature: Backup & Restore
     8
     """
     When we drop all databases at clickhouse02
+    And we drop restore context at clickhouse02
     When we restore clickhouse backup #0 to clickhouse02
     """
     table_included_patterns: test_db1.table2,test_db2.*table*
@@ -727,6 +729,7 @@ Feature: Backup & Restore
     "test_db2","test_table2"
     """
     When we drop all databases at clickhouse02
+    And we drop restore context at clickhouse02
     When we restore clickhouse backup #0 to clickhouse02
     """
     table_excluded_patterns: test_db1.table1
@@ -749,6 +752,7 @@ Feature: Backup & Restore
     test_db1
     """
     When we drop all databases at clickhouse02
+    And we drop restore context at clickhouse02
     When we restore clickhouse backup #0 to clickhouse02
     """
     table_excluded_patterns: test_db1.table1,test_db2.*
@@ -875,6 +879,7 @@ Feature: Backup & Restore
     TO long_names.babacaba;
     """
 
+  @restore_journal
   Scenario: Interrupted replacement reads the backup again and keeps a truncated part private
     Given ch-backup configuration on clickhouse01
     """
@@ -900,11 +905,12 @@ Feature: Backup & Restore
     name: atomic_retry
     tables: [test_db.atomic_retry]
     """
-    And we try to execute ch-backup on clickhouse02 with ATTACH failing for test_db.atomic_retry
+    And we interrupt restore before attaching part "0_1_1_0" on clickhouse02
     """
-    -c /etc/yandex/ch-backup/ch-backup.conf restore atomic_retry --keep-going
+    -c /etc/yandex/ch-backup/ch-backup.conf restore atomic_retry
     """
-    Then command exits with code 0
+    Then command exits with code 86
+    And part "0_1_1_0" of test_db.atomic_retry has restore state "downloaded" on clickhouse02
     When we interrupt a local restore after removing part "0_1_1_0" on clickhouse02
     """
     -c /etc/yandex/ch-backup/ch-backup.conf restore atomic_retry
@@ -929,11 +935,11 @@ Feature: Backup & Restore
     And we restore clickhouse backup #0 to clickhouse02
     And we execute query on clickhouse02
     """
-    SELECT count(), sum(n) FROM test_db.atomic_retry FORMAT CSV
+    SELECT count(), uniqExact(n), sum(n) FROM test_db.atomic_retry FORMAT CSV
     """
     Then we get response
     """
-    100,4950
+    100,100,4950
     """
 
   Scenario Outline: Replace an existing local part after a complete <layout> download

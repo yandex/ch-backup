@@ -20,7 +20,7 @@ from ch_backup.backup.layout import BackupLayout
 from ch_backup.backup.metadata import BackupMetadata, PartMetadata, TableMetadata
 from ch_backup.backup.metadata.detached_part_metadata import DetachedPartMetadata
 from ch_backup.backup.metadata.table_metadata import DataSkippedReason
-from ch_backup.backup.restore_context import PartState, RestoreContext
+from ch_backup.backup.restore_context import PartState, Progress
 from ch_backup.backup_context import BackupContext
 from ch_backup.calculators import calc_aligned_files_size, calc_tarball_size
 from ch_backup.clickhouse.client import ClickhouseError
@@ -70,14 +70,20 @@ _EXISTS_ERROR = ClickhouseError("Cannot check table existence")
 
 
 @pytest.mark.parametrize("newest_source", ["download", "cloud", "downloaded"])
-# pylint: disable=protected-access
+# pylint: disable=protected-access,too-many-locals
 def test_restore_attaches_parts_in_source_order(tmp_path, newest_source):
-    # Unlike an integration run, force newer downloads to finish first.
+    """Attach in source order after fetching local payloads, including on resume."""
     context = _make_backup_context()
     context.config["restore_context_path"] = str(tmp_path / "restore.json")
     context.backup_layout = layout = Mock()
     context.ch_ctl = ch_ctl = Mock()
-    ch_ctl.get_table.return_value.paths_with_disks = []
+    journal = context.restore_context
+    journal.scope = "source"
+    metadata = tmp_path / "tbl.sql"
+    metadata.touch()
+    ch_ctl.get_table.return_value = Table(
+        "db1", "tbl", "ReplacingMergeTree", [], [], str(metadata), "", None
+    )
     ch_ctl.get_detached_part_path.side_effect = lambda _table, _disk, name: str(
         tmp_path / name
     )
@@ -91,8 +97,8 @@ def test_restore_attaches_parts_in_source_order(tmp_path, newest_source):
                 "tbl",
                 name,
                 md5(b"checksums").hexdigest(),
-                512,
-                ["checksums.txt"],
+                1024,
+                ["checksums.txt", "data.bin"],
                 True,
                 disk_name=disk,
             )
@@ -108,7 +114,17 @@ def test_restore_attaches_parts_in_source_order(tmp_path, newest_source):
             )
         )
     elif newest_source == "downloaded":
-        context.restore_context.change_part_state(PartState.DOWNLOADED, parts[-1])
+        with journal.open():
+            downloading = journal.start(parts[-1], None, PartState.NOT_DOWNLOADED)
+            journal.transition(
+                parts[-1],
+                downloading,
+                Progress(PartState.DOWNLOADED, downloading.attempt),
+            )
+        saved = tmp_path / names[-1]
+        saved.mkdir()
+        (saved / "checksums.txt").write_bytes(b"checksums")
+        (saved / "data.bin").write_bytes(b"stale")
         collected[names[-1]].set()
 
     def complete(callback, part):
@@ -125,16 +141,24 @@ def test_restore_attaches_parts_in_source_order(tmp_path, newest_source):
                 ), "newer part was not collected"
             Path(_path).mkdir()
             (Path(_path) / "checksums.txt").write_bytes(b"checksums")
+            (Path(_path) / "data.bin").write_bytes(b"fresh")
 
         pool.submit(part.name, task, callback=lambda: complete(callback, part))
 
-    with ThreadExecPool(3) as pool:
+    with journal.open(), ThreadExecPool(3) as pool:
         layout.download_data_part.side_effect = download
-        layout.wait.side_effect = pool.wait_all
+        layout.wait.side_effect = lambda keep_going, **_kwargs: pool.wait_all(
+            keep_going
+        )
         TableBackup._restore_data(context, [table], disks, False, False)
 
     assert [call.args[1] for call in ch_ctl.attach_part.call_args_list] == names
-    assert all(context.restore_context.part_restored(part) for part in parts)
+    if newest_source == "downloaded":
+        assert (tmp_path / names[-1] / "data.bin").read_bytes() == b"fresh"
+    with journal.open():
+        for part in parts:
+            progress = journal.progress(part)
+            assert progress and progress.state == PartState.RESTORED
 
 
 @pytest.mark.parametrize(
@@ -499,6 +523,7 @@ class TestRestorePreprocessing:
         table_backup = TableBackup()
         context = Mock(spec=BackupContext)
         context.ch_ctl = Mock()
+        context.restore_context.resuming = set()
         uuid_matched_table = Table(
             "db1", "detached_by_uuid", "MergeTree", [], [], "meta-uuid.sql", "", UUID
         )
@@ -2210,11 +2235,8 @@ def test_restore_skips_unreadable_database_schemas(
     tmp_path: Path,
 ) -> None:
     context = _make_backup_context()
-    context.restore_context = Mock(
-        spec=RestoreContext,
-        part_restored=Mock(return_value=False),
-        part_downloaded=Mock(return_value=False),
-    )
+    context.config["restore_context_path"] = str(tmp_path / "restore.json")
+    context.restore_context.scope = "source"
     other_db = Database("db2", "Atomic", "/metadata/db2.sql", None, None)
     context.backup_meta.add_database(other_db)
     broken = TableMetadata("db1", "existing", "MergeTree", None)
@@ -2268,9 +2290,15 @@ def test_restore_skips_unreadable_database_schemas(
     controller.get_table.side_effect = lambda db, name, **_kwargs: tables.get(
         (db, name)
     )
-    controller.create_table.side_effect = lambda table: tables.__setitem__(
-        (table.database, table.name), table
-    )
+
+    def create_table(table):
+        """Record the metadata file created by ClickHouse."""
+        metadata = tmp_path / f"{table.database}.{table.name}.sql"
+        metadata.write_text(table.create_statement)
+        table.metadata_path = str(metadata)
+        tables[table.database, table.name] = table
+
+    controller.create_table.side_effect = create_table
     controller.get_detached_part_path.side_effect = lambda table, disk, name: (
         str(tmp_path / table.database / table.name / "detached" / name)
     )
@@ -2329,7 +2357,10 @@ def test_restore_skips_unreadable_database_schemas(
                 restore_tables_in_replicated_database=False,
             )
 
-        with patch("ch_backup.logic.table.ClickHouseTemporaryDisks"):
+        with (
+            context.restore_context.open(),
+            patch("ch_backup.logic.table.ClickHouseTemporaryDisks"),
+        ):
             if keep_going:
                 restore()
             else:
@@ -2344,7 +2375,7 @@ def test_restore_skips_unreadable_database_schemas(
     if keep_going and not all_failed:
         restored = tables[(healthy_db, "healthy")]
         controller.create_table.assert_called_once_with(restored)
-        controller.attach_part.assert_called_once_with(restored, "all_1_1_0")
+        controller.attach_part.assert_called_once_with(restored, "all_1_1_0", ANY)
         layout.download_data_part.assert_called_once_with(
             context.backup_meta,
             healthy.get_parts()[0],

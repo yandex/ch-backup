@@ -26,11 +26,11 @@ With `--keep-going`, other parts continue restoring; without it, the command
 stops with the download or copy error. With `--keep-going`, set
 `backup.restore_fail_on_attach_error: true` to return a nonzero exit code if any
 part failed to download, copy, or attach. The default remains `false`.
-A new restore invocation retries invalid parts, attaches already downloaded
-parts, and skips restored parts.
+A new restore invocation retries invalid parts and skips restored parts. For
+`DOWNLOADED`, it downloads local parts again and reuses completed cloud copies.
 Successfully downloaded parts are attached in their original part order,
 regardless of download completion order. Saved failure details survive restores
-of other tables; a part's error is removed after that part is successfully attached.
+of other tables. A new attempt replaces the previous attempt's diagnostic.
 Only failures from the current invocation affect its exit code.
 
 Local parts are downloaded to `detached/.ch-backup-restore/<part>` on
@@ -57,6 +57,25 @@ Older releases used `.ch-backup-<uuid>` directories that cannot be matched to
 their destination automatically. After workers have stopped,
 inspect legacy `.ch-backup-<uuid>.previous` directories for old parts to recover
 before manually removing obsolete staging directories.
+
+
+## Resuming a restore
+
+Restore commits each part's status, attempt and diagnostic to the local SQLite
+journal at `backup.restore_context_path` (the historical default path ends in
+`.json`). Keep it on a durable local filesystem to resume after reboot. A legacy
+JSON file is imported once and preserved at `<path>.legacy.json`. Its entries
+lack source and target identity. Restore stops if the selection includes such
+entries. A different backup or a recreated table also requires a separate restore.
+Use a fresh target and a new journal path for a new restore. Retain the previous
+journal until its pending operations have been resolved.
+
+An unresolved `ATTACHING` entry identifies the backup, node, table, part and
+ClickHouse query ID. Resume checks the original command in `system.processes`
+and `system.query_log` on that node. If the outcome is unknown, retain the
+journal and restore access to the query log before retrying. A missing log
+record cannot establish that the part was never attached. Journal errors and
+unknown ATTACH outcomes stop the command even with `--keep-going`.
 
 ## Restore without cloud storage
 

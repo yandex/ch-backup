@@ -778,7 +778,7 @@ def fallback_context_fixture():
             {remote_path: Path(local_path).read_bytes()}
         )
     )
-    backup = ClickhouseBackup.__new__(ClickhouseBackup)
+    backup = ClickhouseBackup(DEFAULT_CONFIG)  # type: ignore[arg-type]
     context = MagicMock(backup_layout=layout)
     context.config = {"retain_count": 1, "retain_time": {}}
     backup.__dict__["_context"] = context

@@ -375,12 +375,28 @@ def step_get_ch_backup_version(context, node):
 
 @then('part "{part}" of {database:w}.{table:w} has restore state "{state}" on {node:w}')
 def step_part_restore_state(context, part, database, table, state, node):
+    """Read the committed row with a separate SQLite connection."""
     # pylint: disable=too-many-positional-arguments
     result = get_container(context, node).exec_run(
-        ["cat", "/tmp/ch_backup_restore_state.json"], user="root"
+        [
+            "python3",
+            "-c",
+            "import json,sqlite3,sys; "
+            "db=sqlite3.connect('file:/tmp/ch_backup_restore_state.json?mode=ro',uri=True); "
+            "print(json.dumps(db.execute('SELECT state,attempt,error FROM parts WHERE db=? AND tbl=? AND name=?',sys.argv[1:]).fetchone()))",
+            database,
+            table,
+            part,
+        ],
+        user="root",
     )
     assert result.exit_code == 0, result.output
-    saved = json.loads(result.output)
-    assert saved["databases"][database][table][part] == state, saved
-    failures = saved["failed"].get(database, {}).get(table, {}).get("failed_parts", {})
-    assert (part in failures) == (state == "invalid"), failures
+    saved_state, attempt, error = json.loads(result.output)
+    assert saved_state == state and attempt
+    if state == "attaching" and error:
+        assert (
+            f"table {database}.{table}, part {part}, query_id={attempt}"
+            in context.response
+        )
+    elif state != "attaching":
+        assert bool(error) == (state == "invalid"), error

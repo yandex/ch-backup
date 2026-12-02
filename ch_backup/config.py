@@ -127,7 +127,6 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "force_non_replicated": False,
         "backup_access_control": False,
         "restore_context_path": "/tmp/ch_backup_restore_state.json",  # nosec
-        "restore_context_sync_threshold_ops": 100,
         "validate_part_after_upload": False,
         "restore_fail_on_attach_error": False,
         "fail_on_unparsable_part_metadata": False,

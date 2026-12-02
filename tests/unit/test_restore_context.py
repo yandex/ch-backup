@@ -1,55 +1,755 @@
-"""Persist old diagnostics independently of the current command's exit status."""
+"""Check committed progress across crashes, stale callbacks and changes of ownership."""
+
+# pylint: disable=protected-access
 
 import json
+import os
+import shutil
+import sqlite3
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, nullcontext
+from fcntl import LOCK_EX, LOCK_NB, flock
+from hashlib import md5
+from multiprocessing import get_context
+from pathlib import Path
+from threading import Event
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+from urllib.parse import parse_qs, urlsplit
 
-from ch_backup.backup.metadata import PartMetadata
-from ch_backup.backup.restore_context import PartState, RestoreContext
+import pytest
+import requests
+
+from ch_backup.backup.metadata import PartMetadata, TableMetadata
+from ch_backup.backup.restore_context import PartState, Progress, RestoreContext
+from ch_backup.backup.sources import BackupSources
+from ch_backup.ch_backup import ClickhouseBackup
+from ch_backup.clickhouse.client import ClickhouseClient
+from ch_backup.clickhouse.control import ClickhouseCTL
+from ch_backup.clickhouse.models import Database, Table
+from ch_backup.clickhouse.storage_schema import StoragePolicy
+from ch_backup.command_context import (
+    restore_fds,
+    restore_lease,
+    restore_workers,
+    run_with_command_context,
+)
+from ch_backup.config import DEFAULT_CONFIG, Config
+from ch_backup.exceptions import ClickhouseBackupError
+from ch_backup.logic.database import DatabaseBackup
+from ch_backup.logic.restore_progress import prepare_progress, table_generation
+from ch_backup.logic.table import TableBackup
 
 
-def test_other_table_preserves_errors_until_successful_retry(tmp_path):
-    path = tmp_path / "restore.json"
-    config = {
-        "restore_context_path": str(path),
-        "restore_context_sync_threshold_ops": 1,
+def _part(table="tbl"):
+    """Return a part with the same name across different tables."""
+    return PartMetadata(
+        "db", table, "all_1_1_0", "checksum", 512, ["checksums.txt"], True
+    )
+
+
+def _row(path, name="tbl"):
+    """Read what a separate process would see after a commit."""
+    with closing(sqlite3.connect(path)) as db:
+        return db.execute(
+            "SELECT state,attempt,error FROM parts WHERE tbl=?", (name,)
+        ).fetchone()
+
+
+def _crash(path, after):
+    """Exit from SQLite's COMMIT hook or immediately after the transition returned."""
+    journal = RestoreContext({"restore_context_path": path})
+    with journal.open():
+        if not after:
+
+            def interrupt(sql):
+                """Stop before SQLite executes COMMIT."""
+                if sql == "COMMIT":
+                    os._exit(71)
+
+            journal._db.set_trace_callback(
+                interrupt
+            )  # pylint: disable=protected-access
+        journal.transition(
+            _part(),
+            Progress(PartState.NOT_DOWNLOADED, "one"),
+            Progress(PartState.INVALID, "one"),
+            "invalid ciphertext",
+        )
+        os._exit(72)
+
+
+@pytest.mark.parametrize("after", [False, True])
+def test_crash_at_commit(tmp_path, after):
+    """A second process sees the complete old or new transition."""
+    path = tmp_path / "progress"
+    with (journal := RestoreContext({"restore_context_path": path})).open():
+        journal.transition(_part(), None, Progress(PartState.NOT_DOWNLOADED, "one"))
+    process = get_context("spawn").Process(target=_crash, args=(path, after))
+    process.start()
+    process.join(15)
+    assert process.exitcode == (72 if after else 71)
+    assert _row(path) == (
+        ("invalid", "one", "invalid ciphertext")
+        if after
+        else ("not_downloaded", "one", None)
+    )
+
+
+def test_stale_and_duplicate_callbacks(tmp_path):
+    """Late errors cannot undo a published download or confirmed attach."""
+    journal = RestoreContext({"restore_context_path": tmp_path / "progress"})
+    part = _part()
+    with journal.open():
+        first = journal.start(part, None, PartState.NOT_DOWNLOADED)
+        second = journal.start(part, first, PartState.NOT_DOWNLOADED)
+        ready = Progress(PartState.DOWNLOADED, second.attempt)
+        assert journal.transition(part, second, ready)
+        assert not journal.transition(part, second, ready)
+        pending = journal.start(part, ready, PartState.ATTACHING)
+        assert journal.transition(
+            part, pending, Progress(PartState.RESTORED, pending.attempt)
+        )
+        assert not journal.transition(
+            part, first, Progress(PartState.INVALID, first.attempt), "late error"
+        )
+    assert _row(journal.path) == ("restored", pending.attempt, None)
+
+
+def _context(tmp_path):
+    """Use a real journal and metadata file with a read-only catalog fixture."""
+    context = Mock()
+    context.restore_context = RestoreContext(
+        {"restore_context_path": tmp_path / "state"}
+    )
+    context.config_root = {
+        "storage": {
+            "type": "s3",
+            "credentials": {"endpoint_url": "https://s3", "bucket": "backups"},
+        }
     }
-    failed = PartMetadata("db", "failed", "all_1_1_0", "", 1, [], True)
-    other = PartMetadata("db", "other", "all_1_1_0", "", 1, [], True)
-    context = RestoreContext(config)
-    context.add_failed_part(failed, OSError("original failure"))
-    context.change_part_state(PartState.INVALID, failed)
-    previous_errors = json.loads(path.read_text())["failed"]
-
-    context = RestoreContext(config)
-    context.change_part_state(PartState.RESTORED, other)
-    state = json.loads(path.read_text())
-    assert state["failed"] == previous_errors
-    assert state["databases"]["db"]["failed"][failed.name] == "invalid"
-    assert not context.has_failed_parts()
-
-    context = RestoreContext(config)
-    context.add_failed_chown(other.database, other.table, "/detached")
-    context.change_part_state(PartState.DOWNLOADED, failed)
-    assert (
-        json.loads(path.read_text())["failed"]["db"]["failed"]
-        == previous_errors["db"]["failed"]
+    context.config = {"path_root": "root"}
+    context.ch_ctl_conf = {"host": "target", "port": 8123}
+    context.backup_meta = Mock(
+        start_time_str="start", end_time_str="end", hostname="source"
     )
-    context.change_part_state(PartState.RESTORED, failed)
-    assert json.loads(path.read_text())["failed"] == {
-        "db": {"other": {"failed_paths": ["/detached"], "failed_parts": {}}}
+    context.backup_meta.name = "backup"
+    context.ch_ctl.restore_node.return_value = "node"
+    context.ch_ctl.get_tables.return_value = []
+    context.ch_ctl.get_detached_tables.return_value = []
+    context.ch_ctl.get_databases.return_value = []
+    context.ch_ctl.get_replicas.return_value = []
+    metadata = tmp_path / "table.sql"
+    metadata.write_text("CREATE TABLE db.tbl")
+    context.ch_ctl.get_table.return_value = Table.make_dummy(
+        "db", "tbl", "uuid", str(metadata)
+    )
+    meta = TableMetadata("db", "tbl", "MergeTree", "uuid")
+    meta.add_part(_part())
+    return context, meta
+
+
+@pytest.mark.parametrize(
+    "change", ["backup", "repository", "server", "checksum", "recreated"]
+)
+def test_preflight_rejects_foreign_progress(tmp_path, change):
+    """Refuse a matching name from a changed source, server or table incarnation."""
+    context, meta = _context(tmp_path)
+    journal = context.restore_context
+    with journal.open():
+        prepare_progress(context, [meta], ["db"], ())
+        journal.bind(
+            "db",
+            "tbl",
+            journal.scope,
+            table_generation(context.ch_ctl.get_table.return_value),
+        )
+        journal.transition(_part(), None, Progress(PartState.RESTORED, "one"))
+    if change == "backup":
+        context.backup_meta.name = "another"
+    elif change == "repository":
+        context.config_root["storage"]["credentials"]["bucket"] = "another"
+    elif change == "server":
+        context.ch_ctl.restore_node.return_value = "other"
+    elif change == "checksum":
+        meta.raw_metadata["parts"]["all_1_1_0"]["checksum"] = "other"
+    else:
+        replacement = tmp_path / "replacement"
+        replacement.touch()
+        os.replace(replacement, context.ch_ctl.get_table.return_value.metadata_path)
+    with journal.open(), pytest.raises(ClickhouseBackupError, match="Incompatible"):
+        prepare_progress(context, [meta], ["db"], ())
+    assert _row(journal.path) == ("restored", "one", None)
+
+
+def test_legacy_import_and_partial_resume(tmp_path):
+    """Preserve legacy bytes and diagnostics even when another table is restored."""
+    context, meta = _context(tmp_path)
+    journal = context.restore_context
+    part = _part()
+    raw = json.dumps(
+        {
+            "databases": {"db": {"tbl": {part.name: "restored"}}},
+            "failed": {
+                "db": {
+                    "tbl": {
+                        "failed_parts": {part.name: "old error"},
+                        "failed_paths": ["/old"],
+                    }
+                }
+            },
+        }
+    ).encode()
+    journal.path.write_bytes(raw)
+    with journal.open():
+        prepare_progress(context, [], [], ())
+        journal.transition(_part("other"), None, Progress(PartState.RESTORED, "other"))
+    with (
+        journal.open(),
+        pytest.raises(ClickhouseBackupError, match="ownership of legacy"),
+    ):
+        prepare_progress(context, [meta], ["db"], ())
+    assert _row(journal.path) == ("restored", "", "old error")
+    assert _row(journal.path, "other") == ("restored", "other", None)
+    assert Path(str(journal.path) + ".legacy.json").read_bytes() == raw
+    with closing(sqlite3.connect(journal.path)) as db:
+        assert db.execute("SELECT * FROM path_errors").fetchall() == [
+            ("db", "tbl", "/old")
+        ]
+
+
+@pytest.mark.parametrize("failed_state", ["attaching", "restored"])
+def test_sqlite_error_stops_keep_going(tmp_path, failed_state):
+    """Do not send ATTACH before commit or clean the cloud marker after a failed commit."""
+    context, meta = _context(tmp_path)
+    journal = context.restore_context
+    table = context.ch_ctl.get_table.return_value
+    table.engine = "MergeTree"
+    meta.raw_metadata["parts"]["all_1_1_0"]["disk_name"] = "cloud"
+    context.backup_meta.cloud_storage.disks = ["cloud"]
+    context.config_root["multiprocessing"] = {"cloud_storage_restore_workers": 1}
+    disks = Mock()
+    marker = tmp_path / "marker"
+    active = tmp_path / "rows"
+    marker.touch()
+
+    def copied(_backup, selected, _workers, _keep_going, part_callback, **_kwargs):
+        """Publish each completed cloud copy."""
+        for _, item in selected:
+            part_callback(item)
+
+    def attach(*_args):
+        """Apply a visible, deliberately non-idempotent effect."""
+        with active.open("a") as stream:
+            stream.write("expected row\n")
+
+    disks.copy_parts.side_effect = copied
+    disks.remove_part_copy_marker.side_effect = lambda *_args: marker.unlink()
+    context.ch_ctl.attach_part.side_effect = attach
+    with journal.open():
+        prepare_progress(context, [meta], ["db"], ())
+        with closing(sqlite3.connect(journal.path)) as db:
+            db.execute(
+                "CREATE TRIGGER fail_commit BEFORE UPDATE ON parts WHEN NEW.state = '"
+                + failed_state
+                + "' BEGIN SELECT RAISE(ABORT, 'injected journal failure'); END"
+            )
+        with pytest.raises(sqlite3.IntegrityError, match="injected journal failure"):
+            TableBackup._restore_data(context, [meta], disks, False, True)
+    assert marker.exists()
+    assert active.exists() == (failed_state == "restored")
+    assert _row(journal.path)[0] == ("attaching" if active.exists() else "downloaded")
+    with closing(sqlite3.connect(journal.path)) as db:
+        db.execute("DROP TRIGGER fail_commit")
+    context.ch_ctl.attach_outcome.return_value = "restored"
+    with journal.open():
+        prepare_progress(context, [meta], ["db"], ())
+        TableBackup._restore_data(context, [meta], disks, False, True)
+    assert active.read_text() == "expected row\n"
+    assert not marker.exists()
+    assert _row(journal.path)[0] == "restored"
+
+
+@pytest.mark.parametrize(
+    "event",
+    [
+        "ExceptionWhileProcessing",
+        "missing",
+        "unavailable",
+        "wrong query",
+        "other node",
+        "QueryStart",
+    ],
+)
+def test_uncertain_outcome_preserves_attempt(tmp_path, event):
+    """Contradictory, absent and inaccessible evidence must retain ATTACHING."""
+    context, meta = _context(tmp_path)
+    journal = context.restore_context
+    ctl = object.__new__(ClickhouseCTL)
+    ctl._ch_version = "19.1"
+    ctl._timeout = 0
+    ctl._ch_client = Mock()
+    table = context.ch_ctl.get_table.return_value
+    part = _part()
+    command = ctl._attach_sql(table, part.name)
+    rows = [{"type": event, "query": command, "node": "node"}]
+    if event == "missing":
+        rows = []
+    if event == "wrong query":
+        rows = [{"type": "QueryFinish", "query": "SELECT 1", "node": "node"}]
+    if event == "other node":
+        rows = [{"type": "QueryFinish", "query": command, "node": "other"}]
+    ctl._ch_client.query.side_effect = [
+        {"data": []},
+        (
+            PermissionError("query log forbidden")
+            if event == "unavailable"
+            else {"data": rows}
+        ),
+    ]
+    context.ch_ctl.attach_outcome.side_effect = ctl.attach_outcome
+    with journal.open():
+        prepare_progress(context, [meta], ["db"], ())
+        journal.bind("db", "tbl", journal.scope, table_generation(table))
+        journal.transition(part, None, Progress(PartState.ATTACHING, "attempt"))
+    with (
+        journal.open(),
+        pytest.raises(
+            ClickhouseBackupError,
+            match="backup backup, node node, table db.tbl, part all_1_1_0, query_id=attempt",
+        ),
+    ):
+        prepare_progress(context, [meta], ["db"], ())
+    state, attempt, error = _row(journal.path)
+    assert (state, attempt) == ("attaching", "attempt")
+    assert error
+    context.ch_ctl.attach_part.assert_not_called()
+
+
+def test_wait_for_running_attach_and_check_exact_query():
+    """The running request must finish before its terminal event can be used."""
+    ctl = object.__new__(ClickhouseCTL)
+    ctl._timeout = 60
+    ctl._ch_version = "24.8"
+    ctl._ch_client = Mock()
+    table = Table.make_dummy("db", "tbl", "uuid")
+    command = "ALTER TABLE `db`.`tbl` ATTACH PART 'all_1_1_0'"
+    running = [{"query": command}]
+    terminal = [{"query": command, "node": "node", "type": "QueryFinish"}]
+    ctl._ch_client.query.side_effect = [
+        {"data": running},
+        {"data": []},
+        {"data": terminal},
+    ]
+    with patch("ch_backup.clickhouse.control.time.sleep") as poll:
+        assert ctl.attach_outcome(table, "all_1_1_0", "attempt", "node") == "restored"
+    poll.assert_called_once()
+    queries = ctl._ch_client.query.call_args_list
+    assert all(
+        call.kwargs["settings"] == {"param_attempt": "attempt"} for call in queries
+    )
+    assert ["system.processes" in call.args[0] for call in queries] == [
+        True,
+        True,
+        False,
+    ]
+
+
+def test_reject_drop_of_excluded_journaled_table(tmp_path):
+    """Protect an omitted table when restoring its database would replace the engine."""
+    context, meta = _context(tmp_path)
+    journal = context.restore_context
+    context.backup_meta.get_database.return_value.engine = "Atomic"
+    with journal.open():
+        prepare_progress(context, [meta], ["db"], ())
+        journal.bind(
+            "db",
+            "tbl",
+            journal.scope,
+            table_generation(context.ch_ctl.get_table.return_value),
+        )
+        journal.transition(_part(), None, Progress(PartState.RESTORED, "saved"))
+    context.ch_ctl.get_databases.return_value = [
+        SimpleNamespace(name="db", engine="Ordinary")
+    ]
+    unrelated = TableMetadata("db", "other", "MergeTree", None)
+    with (
+        journal.open(),
+        pytest.raises(ClickhouseBackupError, match="Cannot drop database db"),
+    ):
+        prepare_progress(context, [unrelated], ["db"], (), partial=True)
+    assert _row(journal.path) == ("restored", "saved", None)
+
+
+def test_resume_preserves_converted_replicated_database(tmp_path):
+    """Use the same engine check in preflight and in the subsequent DDL phase."""
+    context, meta = _context(tmp_path)
+    journal = context.restore_context
+    source = Database("db", "Replicated", None, None, None)
+    live = Database("db", "Atomic", None, None, None)
+    context.config["force_non_replicated"] = True
+    context.ch_ctl.get_databases.return_value = [live]
+    context.backup_meta.get_database.return_value = source
+    context.backup_layout.get_database_create_statements.return_value = []
+    with journal.open():
+        prepare_progress(context, [meta], ["db"], ())
+        journal.bind(
+            "db",
+            "tbl",
+            journal.scope,
+            table_generation(context.ch_ctl.get_table.return_value),
+        )
+        journal.transition(_part(), None, Progress(PartState.RESTORED, "saved"))
+    with journal.open():
+        prepare_progress(context, [meta], ["db"], ())
+        assert not DatabaseBackup.restore(context, {"db": source}, False, None)
+    context.ch_ctl.drop_database_if_exists.assert_not_called()
+    assert _row(journal.path) == ("restored", "saved", None)
+
+
+@pytest.mark.parametrize("detached", [False, True])
+def test_preflight_protects_renamed_table(tmp_path, detached):
+    """The selected name can point at an omitted, previously restored UUID."""
+    context, meta = _context(tmp_path)
+    journal = context.restore_context
+    with journal.open():
+        prepare_progress(context, [meta], ["db"], ())
+        table = context.ch_ctl.get_table.return_value
+        journal.bind("db", "tbl", journal.scope, table_generation(table))
+        journal.transition(_part(), None, Progress(PartState.RESTORED, "saved"))
+    table.name = "renamed"
+    catalog = (
+        context.ch_ctl.get_detached_tables if detached else context.ch_ctl.get_tables
+    )
+    catalog.return_value = [table]
+    selected = TableMetadata("db", "renamed", "MergeTree", "different-uuid")
+    with journal.open():
+        prepare_progress(
+            context,
+            [TableMetadata("db", "other", "MergeTree", None)],
+            ["db"],
+            (),
+            partial=True,
+        )
+        with pytest.raises(ClickhouseBackupError, match=r"db\.renamed.*db\.tbl"):
+            prepare_progress(context, [selected], ["db"], (), partial=True)
+    assert _row(journal.path) == ("restored", "saved", None)
+
+
+def test_worker_cannot_overwrite_staging_after_restart(tmp_path):
+    """Retain the worker lock in an external writer and fence off expired queued jobs."""
+    path = tmp_path / "state"
+    staged = tmp_path / "staged"
+
+    def launch():
+        """Keep writing until the test releases the inherited worker lock."""
+        return subprocess.Popen(
+            [sys.executable, "-c", "import sys; sys.stdin.buffer.read(1)"],
+            stdin=subprocess.PIPE,
+            pass_fds=restore_fds.get(),
+        )
+
+    with restore_workers(path):
+        expired = restore_lease.get()
+        with run_with_command_context("restore", launch, expired) as child:
+            try:
+                with open(str(path) + ".workers", "rb") as gate:
+                    with pytest.raises(BlockingIOError):
+                        flock(gate, LOCK_EX | LOCK_NB)
+            finally:
+                child.communicate(input=b"x", timeout=15)
+    with restore_workers(path):
+        run_with_command_context(
+            "restore", lambda: staged.write_bytes(b"new"), restore_lease.get()
+        )
+        with pytest.raises(RuntimeError, match="finished attempt"):
+            run_with_command_context(
+                "restore", lambda: staged.write_bytes(b"stale"), expired
+            )
+    assert staged.read_bytes() == b"new"
+
+
+@pytest.mark.parametrize("skip_cloud", [False, True])
+@pytest.mark.parametrize("different", [False, True])
+def test_protect_materialized_view_inner_table(tmp_path, different, skip_cloud):
+    """Pin the owner of an excluded inner table or stop before replacing it."""
+    context, _ = _context(tmp_path)
+    journal = context.restore_context
+    context.config.update(force_non_replicated=False, override_replica_name=None)
+    ddl = "CREATE MATERIALIZED VIEW db.view ENGINE=MergeTree ORDER BY n SETTINGS storage_policy = 's3' AS SELECT n FROM db.src"
+    context.ch_config.config = {}
+    context.ch_ctl.get_storage_policies.return_value = {
+        "default": StoragePolicy("default", ("default",), ("default",), ("default",))
     }
-    assert context.has_failed_parts()
+    context.backup_meta.get_database.return_value.is_replicated_db_engine.return_value = (
+        False
+    )
+    view = Table.make_dummy("db", "view", "uuid")
+    view.engine = "MaterializedView"
+    view.create_statement = ddl.replace("'s3'", "'default'") if skip_cloud else ddl
+    meta = TableMetadata("db", "view", "MaterializedView", "uuid")
+    context.ch_ctl.get_tables.return_value = [view]
+    context.ch_ctl.get_detached_tables.return_value = []
+    context.backup_meta.get_database.return_value.is_atomic.return_value = False
+    context.backup_layout.get_table_create_statements.return_value = [
+        ("view", ddl.replace("db.src", "db.other") if different else ddl)
+    ]
+    with journal.open():
+        journal.bind("db", ".inner_id.uuid", "saved", "generation")
+        journal.transition(
+            _part(".inner_id.uuid"), None, Progress(PartState.RESTORED, "inner")
+        )
+        if different:
+            with pytest.raises(
+                ClickhouseBackupError, match="Cannot replace materialized view"
+            ):
+                TableBackup().protect_resume_views(
+                    context,
+                    [meta],
+                    skip_cloud_storage=skip_cloud,
+                    restore_tables_in_replicated_database=False,
+                )
+        else:
+            TableBackup().protect_resume_views(
+                context,
+                [meta],
+                skip_cloud_storage=skip_cloud,
+                restore_tables_in_replicated_database=False,
+            )
+            assert ("db", "view") in journal.resuming
+    assert _row(journal.path, ".inner_id.uuid") == ("restored", "inner", None)
 
 
-def test_legacy_state_without_diagnostics(tmp_path):
-    path = tmp_path / "legacy.json"
-    path.write_text(
-        json.dumps({"databases": {"db": {"tbl": {"all_1_1_0": "downloaded"}}}})
+def test_public_restore_rejects_foreign_state_before_ddl(tmp_path):
+    """The API must stop before schema or data work, including with keep-going."""
+    context, meta = _context(tmp_path)
+    journal = context.restore_context
+    with journal.open():
+        journal.bind(
+            "db",
+            "tbl",
+            "foreign",
+            table_generation(context.ch_ctl.get_table.return_value),
+        )
+        journal.transition(_part(), None, Progress(PartState.RESTORED, "old"))
+    config_file = tmp_path / "config"
+    config_file.touch()
+    backup = ClickhouseBackup(Config(str(config_file)))
+    backup.__dict__["_context"] = context
+    context.locker.return_value = nullcontext()
+    context.backup_meta.cloud_storage.source = None
+    context.backup_meta.get_tables.return_value = [meta]
+    context.backup_meta.get_databases.return_value = ["db"]
+    context.backup_meta.get_skipped_data_tables.return_value = ([], [])
+    context.backup_layout.get_backup.return_value = context.backup_meta
+    protected = tmp_path / "table.sql"
+    with patch.object(backup, "_restore", side_effect=protected.unlink):
+        with pytest.raises(ClickhouseBackupError, match="Incompatible restore journal"):
+            backup.restore(
+                BackupSources(),
+                "backup",
+                ["db"],
+                [],
+                force_non_replicated=True,
+                skip_cloud_storage=True,
+                keep_going=True,
+            )
+    assert protected.read_text() == "CREATE TABLE db.tbl"
+    assert _row(journal.path) == ("restored", "old", None)
+
+
+def test_access_restore_cannot_replace_active_backup(tmp_path):
+    """Both public commands must retain their own source metadata."""
+    context, _ = _context(tmp_path)
+    api = ClickhouseBackup(DEFAULT_CONFIG)  # type: ignore[arg-type]
+    api.__dict__["_context"] = context
+    context.locker.return_value = nullcontext()
+    reading_source, release_source, starting_access, reading_access = (
+        Event() for _ in range(4)
     )
-    context = RestoreContext(
-        {"restore_context_path": str(path), "restore_context_sync_threshold_ops": 1}
+
+    access_backup = SimpleNamespace(
+        access_control=SimpleNamespace(acl_ids=[], acl_meta=None)
     )
-    part = PartMetadata("db", "tbl", "all_1_1_0", "", 1, [], True)
-    assert context.part_downloaded(part)
-    context.change_part_state(PartState.RESTORED, part)
-    assert json.loads(path.read_text())["failed"] == {}
-    assert not context.has_failed_parts()
+
+    def get_backup(name, _use_light_meta):
+        if name == "active":
+            reading_source.set()
+            assert release_source.wait(10)
+            raise ClickhouseBackupError("end of active restore")
+        assert name == "access"
+        reading_access.set()
+        return access_backup
+
+    def restore_access():
+        starting_access.set()
+        api.restore_access_control("access")
+
+    context.backup_layout.get_backup.side_effect = get_backup
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(api.restore, BackupSources(), "active", [], [])
+        try:
+            assert reading_source.wait(10)
+            second = pool.submit(restore_access)
+            assert starting_access.wait(10)
+            assert not reading_access.wait(0.1)
+        finally:
+            release_source.set()
+        with pytest.raises(ClickhouseBackupError, match="end of active restore"):
+            first.result(timeout=10)
+        second.result(timeout=10)
+    assert context.backup_meta is access_backup
+
+
+def _lose_attach_response(command, rows, applied, events, payload):
+    """Build a transport that records visible writes and exposes a controlled query log."""
+
+    def send(request, **options):
+        """Apply a non-idempotent insert and disconnect before delivering the reply."""
+        sql = request.body.decode()
+        params = parse_qs(urlsplit(request.url).query)
+        if sql == command:
+            assert options["allow_redirects"] is False
+            assert params["wait_end_of_query"] == ["1"]
+            applied.append(params["query_id"][0])
+            with rows.open("ab") as stream:
+                stream.write(payload.read_bytes() if payload else b"1\n2\n3\n")
+            raise requests.ConnectionError("lost response")
+        assert params["param_attempt"] == [applied[0]]
+        data = []
+        if "FROM system.query_log " in sql:
+            if not events:
+                raise requests.ConnectionError("log unavailable")
+            data = events
+        else:
+            assert "system.processes" in sql
+        response = requests.Response()
+        response.status_code = 200
+        response._content = json.dumps({"data": data}).encode()
+        return response
+
+    return send
+
+
+def _local_retry_source(context, meta, root):
+    """Provide a fresh backup and a previously published local copy for resume."""
+    source = root / "backup"
+    source.mkdir()
+    (source / "checksums.txt").write_bytes(b"checksums")
+    (source / "data.bin").write_bytes(b"1\n2\n3\n")
+    part = meta.get_parts()[0]
+    meta.raw_metadata["parts"][part.name].update(
+        checksum=md5(b"checksums").hexdigest(),
+        bytes=1024,
+        files=["checksums.txt", "data.bin"],
+    )
+    detached = root / "detached" / part.name
+    shutil.copytree(source, detached)
+    (detached / "data.bin").write_bytes(b"4\n5\n6\n")
+    context.ch_ctl.get_detached_part_path.return_value = str(detached)
+
+    def download(_backup, downloaded_part, staging, callback, **_kwargs):
+        """Copy the backup into the actual restore workspace on each request."""
+        shutil.copytree(source, staging)
+        callback(downloaded_part)
+
+    context.backup_layout.download_data_part.side_effect = download
+    return detached / "data.bin"
+
+
+@pytest.mark.parametrize("log_available", [True, False])
+@pytest.mark.parametrize("disk", ["default", "cloud"])
+def test_lost_attach_response_is_never_replayed(tmp_path, log_available, disk):
+    """An acknowledged side effect survives loss of the HTTP reply and two restarts."""
+    context, meta = _context(tmp_path)
+    journal = context.restore_context
+    table = context.ch_ctl.get_table.return_value
+    table.engine = "MergeTree"
+    ctl = object.__new__(ClickhouseCTL)
+    ctl._ch_version = "24.8"
+    ctl._timeout = 0
+    ctl._ch_client = ClickhouseClient(DEFAULT_CONFIG["clickhouse"])
+    context.ch_ctl.attach_part.side_effect = ctl.attach_part
+    context.ch_ctl.attach_outcome.side_effect = ctl.attach_outcome
+    context.config_root["multiprocessing"] = {"cloud_storage_restore_workers": 1}
+    context.backup_meta.cloud_storage.disks = ["cloud"]
+    meta.raw_metadata["parts"]["all_1_1_0"]["disk_name"] = disk
+    payload = (
+        _local_retry_source(context, meta, tmp_path) if disk == "default" else None
+    )
+    applied: list[str] = []
+    rows = tmp_path / "rows"
+    disks = Mock()
+    command = ctl._attach_sql(table, "all_1_1_0")
+    events: list[dict[str, str]] = []
+    send = _lose_attach_response(command, rows, applied, events, payload)
+
+    part = meta.get_parts()[0]
+    with patch.object(ctl._ch_client._session, "send", send):
+        with journal.open():
+            prepare_progress(context, [meta], ["db"], ())
+            journal.bind("db", "tbl", journal.scope, table_generation(table))
+            journal.transition(part, None, Progress(PartState.DOWNLOADED, "download"))
+            with pytest.raises(ClickhouseBackupError, match="Unknown ATTACH outcome"):
+                TableBackup._restore_data(context, [meta], disks, False, True)
+        assert _row(journal.path)[:2] == ("attaching", applied[0])
+        if log_available:
+            events.append({"query": command, "type": "QueryFinish", "node": "node"})
+        for _ in range(2):
+            with journal.open():
+                if log_available:
+                    prepare_progress(context, [meta], ["db"], ())
+                    TableBackup._restore_data(context, [meta], disks, False, True)
+                else:
+                    with pytest.raises(
+                        ClickhouseBackupError, match=f"query_id={applied[0]}"
+                    ):
+                        prepare_progress(context, [meta], ["db"], ())
+    assert _row(journal.path)[:2] == (
+        "restored" if log_available else "attaching",
+        applied[0],
+    )
+    assert context.backup_layout.download_data_part.call_count == (1 if payload else 0)
+    assert len(applied) == 1
+    assert rows.read_text().splitlines() == ["1", "2", "3"]
+
+
+def test_broken_legacy_file_is_preserved(tmp_path):
+    """Opening interrupted JSON must leave its bytes available for inspection."""
+    journal = RestoreContext({"restore_context_path": tmp_path / "legacy"})
+    journal.path.write_bytes(b'{"databases":')
+    with pytest.raises(ClickhouseBackupError, match="Invalid legacy restore journal"):
+        with journal.open():
+            pytest.fail("Opened an incomplete legacy file")
+    assert journal.path.read_bytes() == b'{"databases":'
+
+
+def test_unreachable_node_reports_original_attempt(tmp_path):
+    """Retain the identity needed for recovery even when the endpoint is unreachable."""
+    context, meta = _context(tmp_path)
+    journal = context.restore_context
+    with journal.open():
+        prepare_progress(context, [meta], ["db"], ())
+        journal.bind(
+            "db",
+            "tbl",
+            journal.scope,
+            table_generation(context.ch_ctl.get_table.return_value),
+        )
+        journal.transition(_part(), None, Progress(PartState.ATTACHING, "lost"))
+    context.backup_meta.name = "other-backup"
+    context.ch_ctl.restore_node.side_effect = ConnectionError("endpoint unavailable")
+    with journal.open(), patch("ch_backup.logic.restore_progress.logging.error") as log:
+        with pytest.raises(ConnectionError, match="endpoint unavailable"):
+            prepare_progress(context, [meta], ["db"], ())
+        assert log.call_args.args[1:] == (
+            "backup",
+            "node",
+            "db",
+            "tbl",
+            "all_1_1_0",
+            "lost",
+        )
+    assert _row(journal.path) == ("attaching", "lost", None)

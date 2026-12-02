@@ -25,7 +25,7 @@ import xmltodict
 
 from ch_backup.backup.layout import BackupLayout
 from ch_backup.backup.metadata import PartMetadata, TableMetadata
-from ch_backup.backup.restore_context import RestoreContext
+from ch_backup.backup.restore_context import PartState
 from ch_backup.backup_context import BackupContext
 from ch_backup.clickhouse.config import ClickhouseConfig
 from ch_backup.clickhouse.disks import (
@@ -1362,12 +1362,19 @@ def test_restore_keeps_copy_ownership_until_attach_succeeds(
     def remove_objects(*_args):
         shutil.rmtree(target)
 
-    def attach(_table, _name):
+    def attach(_table, _name, _query_id):
         if manager._ch_ctl.attach_part.call_count == 1:
             raise RuntimeError("injected ATTACH failure")
         target.rename(tmp_path / "active-part")
 
+    manager._ch_ctl.attach_outcome.return_value = "rejected"
     manager._ch_ctl.attach_part.side_effect = attach
+    journal = context.restore_context
+    journal.scope, journal.node = "source", "target"
+    metadata = tmp_path / "table.sql"
+    metadata.touch()
+    table.metadata_path = str(metadata)
+
     with (
         unittest.mock.patch(
             "ch_backup.clickhouse.disks._ch_disks_copy", side_effect=copy_objects
@@ -1376,41 +1383,47 @@ def test_restore_keeps_copy_ownership_until_attach_succeeds(
             "ch_backup.clickhouse.disks._ch_disks_remove", side_effect=remove_objects
         ) as remove,
     ):
-        TableBackup._restore_data(context, [table_meta], manager, False, False)
-        assert context.restore_context.has_failed_parts()
-        assert not context.restore_context.part_downloaded(part)
-        assert (target / "id.bin").read_text() == "complete part"
-        assert mode_file.read_text() == ("inplace" if inplace else "copy")
-
-        # A separate CLI invocation loads INVALID from disk and copies again.
-        context.restore_context = RestoreContext(config["backup"])
+        with journal.open():
+            TableBackup._restore_data(context, [table_meta], manager, False, False)
+            assert context.restore_context.has_failed_parts()
+            progress = journal.progress(part)
+            assert progress and progress.state == PartState.INVALID
+            assert (target / "id.bin").read_text() == "complete part"
+            assert mode_file.read_text() == ("inplace" if inplace else "copy")
         if cleanup_fails:
-            with unittest.mock.patch.object(
-                manager,
-                "remove_part_copy_marker",
-                side_effect=OSError("cleanup failed"),
+            with (
+                journal.open(),
+                unittest.mock.patch.object(
+                    manager,
+                    "remove_part_copy_marker",
+                    side_effect=OSError("cleanup failed"),
+                ),
             ):
                 with pytest.raises(OSError, match="cleanup failed"):
                     TableBackup._restore_data(
                         context, [table_meta], manager, False, False
                     )
-            assert context.restore_context.part_restored(part)
+            with journal.open():
+                progress = journal.progress(part)
+                assert progress and progress.state == PartState.RESTORED
             assert not context.restore_context.has_failed_parts()
             assert mode_file.exists()
-            context.restore_context = RestoreContext(config["backup"])
         local = Disk("unused", str(tmp_path / "unused"), "local")
         table.paths_with_disks.append((local.path, local))
         staged = Path(".ch-backup-restore") / part.name
         local_detached = Path(local.path) / "detached"
         for directory in (local_detached, detached):
             (directory / staged).mkdir(parents=True)
-        TableBackup._restore_data(context, [table_meta], manager, False, False)
+        with journal.open():
+            TableBackup._restore_data(context, [table_meta], manager, False, False)
 
     assert not (local_detached / staged.parent).exists()
     assert (detached / staged).is_dir()
     assert remove.call_count == (0 if inplace else 1)
     assert manager._ch_ctl.attach_part.call_count == 2
-    assert context.restore_context.part_restored(part)
+    with journal.open():
+        progress = journal.progress(part)
+        assert progress and progress.state == PartState.RESTORED
     assert not context.restore_context.has_failed_parts()
     assert (tmp_path / "active-part/id.bin").read_text() == "complete part"
     assert (source / "id.bin").read_text() == "complete part"

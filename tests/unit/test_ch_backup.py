@@ -391,7 +391,7 @@ def _backup_with_context(
         TableMetadata("db", "table", table_engine, None)
     ]
 
-    backup = ClickhouseBackup.__new__(ClickhouseBackup)
+    backup = ClickhouseBackup(DEFAULT_CONFIG)  # type: ignore[arg-type]
     backup.__dict__["_context"] = context
     return backup, context
 

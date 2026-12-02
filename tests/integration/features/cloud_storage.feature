@@ -1005,11 +1005,10 @@ Feature: Backup & Clean & Restore
     When we execute command on clickhouse02
     """
     python3 - <<'PY'
-    import json
-    with open('/tmp/ch_backup_restore_state.json') as stream:
-        state = json.load(stream)
-    assert state['databases']['test_db']['restore_retry']['all_1_1_0'] == 'invalid', state
-    error = state['failed']['test_db']['restore_retry']['failed_parts']['all_1_1_0']
+    import sqlite3
+    db = sqlite3.connect('file:/tmp/ch_backup_restore_state.json?mode=ro', uri=True)
+    state, error = db.execute("SELECT state,error FROM parts WHERE db='test_db' AND tbl=? AND name=?", ('restore_retry', 'all_1_1_0')).fetchone()
+    assert state == 'invalid', state
     assert 'clickhouse-disks call failed' in error, error
     assert 'NO_FILE_IN_DATA_PART' not in error, error
     PY
@@ -1026,11 +1025,11 @@ Feature: Backup & Clean & Restore
     When we execute command on clickhouse02
     """
     python3 - <<'PY'
-    import json
-    with open('/tmp/ch_backup_restore_state.json') as stream:
-        state = json.load(stream)
-    assert state['databases']['test_db']['restore_retry']['all_1_1_0'] == 'restored', state
-    assert not state['failed'], state
+    import sqlite3
+    db = sqlite3.connect('file:/tmp/ch_backup_restore_state.json?mode=ro', uri=True)
+    state, error = db.execute("SELECT state,error FROM parts WHERE db='test_db' AND tbl=? AND name=?", ('restore_retry', 'all_1_1_0')).fetchone()
+    assert state == 'restored', state
+    assert error is None, error
     PY
     """
 
