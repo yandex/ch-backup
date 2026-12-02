@@ -64,7 +64,8 @@ before manually removing obsolete staging directories.
 Restore commits each part's status, attempt and diagnostic to the local SQLite
 journal at `backup.restore_context_path` (the historical default path ends in
 `.json`). Keep it on a durable local filesystem to resume after reboot. A legacy
-JSON file is imported once and preserved at `<path>.legacy.json`. Its entries
+JSON file is preserved at `<path>.legacy.json` with its original diagnostics.
+Only its table names are imported into SQLite. The legacy entries
 lack source and target identity. Restore stops if the selection includes such
 entries. A different backup or a recreated table also requires a separate restore.
 Use a fresh target and a new journal path for a new restore. Retain the previous

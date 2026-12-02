@@ -557,55 +557,51 @@ class ClickhouseBackup:
                 self._check_backup_disk_credentials()
         self._check_zookeeper_for_restore(sources, databases, tables)
 
-        with self._context.locker(
-            distributed=not sources.schema_only, operation="RESTORE"
+        with (
+            self._context.locker(
+                distributed=not sources.schema_only, operation="RESTORE"
+            ),
+            ExitStack() as stack,
         ):
-            journal = self._context.restore_context
-            with ExitStack() as stack:
-                if sources.schemas_included() and databases:
-                    stack.enter_context(journal.open())
-                    selected = tables or [
-                        t
-                        for db in databases
-                        for t in self._context.backup_meta.get_tables(db)
-                    ]
-                    prepare_progress(
-                        self._context,
-                        selected,
-                        databases,
-                        (
-                            cloud_storage_source_endpoint,
-                            cloud_storage_source_bucket,
-                            cloud_storage_source_path,
-                            skip_cloud_storage,
-                            self._context.config["force_non_replicated"],
-                            self._context.config.get("override_replica_name"),
-                        ),
-                        partial=bool(
-                            partial_restore_filter
-                            and not partial_restore_filter.is_empty()
-                        ),
-                    )
-                    self._table_backup_manager.protect_resume_views(
-                        self._context,
-                        selected,
-                        skip_cloud_storage=skip_cloud_storage,
-                        restore_tables_in_replicated_database=restore_tables_in_replicated_database,
-                    )
-                self._restore(
-                    sources=sources,
-                    db_names=databases,
-                    tables=tables,
-                    replica_name=replica_name,
-                    cloud_storage_source_bucket=cloud_storage_source_bucket,
-                    cloud_storage_source_path=cloud_storage_source_path,
-                    cloud_storage_source_endpoint=cloud_storage_source_endpoint,
-                    skip_cloud_storage=skip_cloud_storage,
-                    restore_detached_parts=restore_detached_parts,
-                    clean_zookeeper_mode=clean_zookeeper_mode,
-                    keep_going=keep_going,
-                    restore_tables_in_replicated_database=restore_tables_in_replicated_database,
+            views = {}
+            if sources.schemas_included() and databases:
+                stack.enter_context(self._context.restore_context.open())
+                selected = tables or [
+                    t
+                    for db in databases
+                    for t in self._context.backup_meta.get_tables(db)
+                ]
+                views = prepare_progress(
+                    self._context,
+                    selected,
+                    databases,
+                    (
+                        cloud_storage_source_endpoint,
+                        cloud_storage_source_bucket,
+                        cloud_storage_source_path,
+                        skip_cloud_storage,
+                        self._context.config["force_non_replicated"],
+                        self._context.config.get("override_replica_name"),
+                    ),
+                    partial=bool(
+                        partial_restore_filter and not partial_restore_filter.is_empty()
+                    ),
                 )
+            self._restore(
+                sources=sources,
+                resume_views=views,
+                db_names=databases,
+                tables=tables,
+                replica_name=replica_name,
+                cloud_storage_source_bucket=cloud_storage_source_bucket,
+                cloud_storage_source_path=cloud_storage_source_path,
+                cloud_storage_source_endpoint=cloud_storage_source_endpoint,
+                skip_cloud_storage=skip_cloud_storage,
+                restore_detached_parts=restore_detached_parts,
+                clean_zookeeper_mode=clean_zookeeper_mode,
+                keep_going=keep_going,
+                restore_tables_in_replicated_database=restore_tables_in_replicated_database,
+            )
 
     @_serialize_operation
     def restore_from_replica(
@@ -1598,27 +1594,12 @@ class ClickhouseBackup:
         clean_zookeeper_mode: CleanZooKeeperMode = CleanZooKeeperMode.DISABLED,
         keep_going: bool = False,
         restore_tables_in_replicated_database: bool = False,
+        resume_views: dict[tuple[str, str], Table] | None = None,
     ) -> None:
         # pylint: disable=too-many-locals
 
-        if sources.access:
-            # Restore access control entities
-            self._access_backup_manager.restore(self._context, reload_users=True)
-
-        if sources.udf:
-            # Restore UDF
-            self._udf_backup_manager.restore(self._context)
-
-        if sources.named_collections:
-            # Restore named collections
-            self._nc_backup_manager.restore(self._context)
-
-        if sources.workload_entities:
-            # Restore workload entities
-            self._we_backup_manager.restore(self._context)
-
-        if sources.http_handlers:
-            self._http_handlers_backup_manager.restore(self._context)
+        if not resume_views:
+            self._restore_server_objects(sources)
 
         if sources.schemas_included():
             databases: dict[str, Database] = {
@@ -1650,7 +1631,7 @@ class ClickhouseBackup:
             with ExitStack() as disk_stack, ExitStack() as schema_locks:
                 prepared_restore = None
                 disks = None
-                if skip_cloud_storage or sources.data:
+                if skip_cloud_storage or sources.data or resume_views:
                     prepared_restore = self._table_backup_manager.prepare_restore(
                         self._context,
                         databases,
@@ -1660,6 +1641,11 @@ class ClickhouseBackup:
                         restore_tables_in_replicated_database,
                         schema_locks,
                     )
+                    if resume_views:
+                        self._table_backup_manager.protect_resume_views(
+                            self._context, resume_views, prepared_restore
+                        )
+                        self._restore_server_objects(sources)
                 # Resolve owners and staging before database restore can drop existing data.
                 if sources.data and prepared_restore and prepared_restore.tables_meta:
                     disks = disk_stack.enter_context(
@@ -1731,6 +1717,27 @@ class ClickhouseBackup:
 
                 if self._context.config["restore_fail_on_attach_error"]:
                     raise ClickhouseBackupError(msg)
+
+    def _restore_server_objects(self, sources: BackupSources) -> None:
+        """Restore server-level objects requested by this command."""
+        if sources.access:
+            # Restore access control entities
+            self._access_backup_manager.restore(self._context, reload_users=True)
+
+        if sources.udf:
+            # Restore UDF
+            self._udf_backup_manager.restore(self._context)
+
+        if sources.named_collections:
+            # Restore named collections
+            self._nc_backup_manager.restore(self._context)
+
+        if sources.workload_entities:
+            # Restore workload entities
+            self._we_backup_manager.restore(self._context)
+
+        if sources.http_handlers:
+            self._http_handlers_backup_manager.restore(self._context)
 
     def _get_parts_backup(
         self, sources: BackupSources, parts_backup_name: str | None

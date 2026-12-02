@@ -126,27 +126,17 @@ class RestoreContext:
                 "CREATE TABLE path_errors (db TEXT, tbl TEXT, path TEXT, PRIMARY KEY(db,tbl,path)) WITHOUT ROWID"
             )
             if legacy is not None:
-                errors = legacy.get("failed", {})
-                for db, tables in legacy["databases"].items():
-                    for tbl, parts in tables.items():
-                        for name, state in parts.items():
-                            db_conn.execute(
-                                "INSERT INTO parts VALUES(?,?,?,'',?,'',NULL)",
-                                (db, tbl, name, PartState(state)),
-                            )
-                for db, tables in errors.items():
-                    for tbl, info in tables.items():
-                        for name, error in info.get("failed_parts", {}).items():
-                            db_conn.execute(
-                                "INSERT INTO parts VALUES(?,?,?,'','invalid','',?) "
-                                "ON CONFLICT(db,tbl,name) DO UPDATE SET error=excluded.error",
-                                (db, tbl, name, error),
-                            )
-                        for path in info.get("failed_paths", []):
-                            db_conn.execute(
-                                "INSERT OR IGNORE INTO path_errors VALUES(?,?,?)",
-                                (db, tbl, path),
-                            )
+                # Legacy JSON has no ownership information. Keep diagnostics in
+                # the original file and reserve its table names until resolved.
+                tables = {
+                    (db, tbl)
+                    for section in ("databases", "failed")
+                    for db, entries in legacy.get(section, {}).items()
+                    for tbl in entries
+                }
+                db_conn.executemany(
+                    "INSERT INTO targets VALUES(?,?,'','[null]')", tables
+                )
             db_conn.execute("PRAGMA user_version=1")
 
     def target(self, db: str, tbl: str) -> tuple[str, str] | None:

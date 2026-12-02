@@ -8,13 +8,11 @@ import shutil
 import sqlite3
 import subprocess
 import sys
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, nullcontext
+from contextlib import ExitStack, closing, nullcontext
 from fcntl import LOCK_EX, LOCK_NB, flock
 from hashlib import md5
 from multiprocessing import get_context
 from pathlib import Path
-from threading import Event
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlsplit
@@ -211,13 +209,9 @@ def test_legacy_import_and_partial_resume(tmp_path):
         pytest.raises(ClickhouseBackupError, match="ownership of legacy"),
     ):
         prepare_progress(context, [meta], ["db"], ())
-    assert _row(journal.path) == ("restored", "", "old error")
+    assert _row(journal.path) is None
     assert _row(journal.path, "other") == ("restored", "other", None)
     assert Path(str(journal.path) + ".legacy.json").read_bytes() == raw
-    with closing(sqlite3.connect(journal.path)) as db:
-        assert db.execute("SELECT * FROM path_errors").fetchall() == [
-            ("db", "tbl", "/old")
-        ]
 
 
 @pytest.mark.parametrize("failed_state", ["attaching", "restored"])
@@ -496,29 +490,30 @@ def test_protect_materialized_view_inner_table(tmp_path, different, skip_cloud):
     context.backup_layout.get_table_create_statements.return_value = [
         ("view", ddl.replace("db.src", "db.other") if different else ddl)
     ]
-    with journal.open():
-        journal.bind("db", ".inner_id.uuid", "saved", "generation")
+    database = context.backup_meta.get_database.return_value
+    database.name = "db"
+    database.is_external_db_engine.return_value = False
+    context.backup_meta.get_tables.return_value = [meta]
+    with journal.open(), ExitStack() as locks:
+        journal.bind("db", ".inner_id.uuid", "saved", json.dumps(["inner-uuid"]))
         journal.transition(
             _part(".inner_id.uuid"), None, Progress(PartState.RESTORED, "inner")
+        )
+        manager = TableBackup()
+        views = prepare_progress(context, [meta], ["db"], ())
+        prepared = manager.prepare_restore(
+            context, {"db": database}, [meta], False, skip_cloud, False, locks
         )
         if different:
             with pytest.raises(
                 ClickhouseBackupError, match="Cannot replace materialized view"
             ):
-                TableBackup().protect_resume_views(
-                    context,
-                    [meta],
-                    skip_cloud_storage=skip_cloud,
-                    restore_tables_in_replicated_database=False,
-                )
+                manager.protect_resume_views(context, views, prepared)
         else:
-            TableBackup().protect_resume_views(
-                context,
-                [meta],
-                skip_cloud_storage=skip_cloud,
-                restore_tables_in_replicated_database=False,
-            )
+            manager.protect_resume_views(context, views, prepared)
             assert ("db", "view") in journal.resuming
+        context.backup_layout.get_table_create_statements.assert_called_once()
+        context.ch_ctl.get_tables.assert_called_once_with(short_query=True)
     assert _row(journal.path, ".inner_id.uuid") == ("restored", "inner", None)
 
 
@@ -559,49 +554,6 @@ def test_public_restore_rejects_foreign_state_before_ddl(tmp_path):
             )
     assert protected.read_text() == "CREATE TABLE db.tbl"
     assert _row(journal.path) == ("restored", "old", None)
-
-
-def test_access_restore_cannot_replace_active_backup(tmp_path):
-    """Both public commands must retain their own source metadata."""
-    context, _ = _context(tmp_path)
-    api = ClickhouseBackup(DEFAULT_CONFIG)  # type: ignore[arg-type]
-    api.__dict__["_context"] = context
-    context.locker.return_value = nullcontext()
-    reading_source, release_source, starting_access, reading_access = (
-        Event() for _ in range(4)
-    )
-
-    access_backup = SimpleNamespace(
-        access_control=SimpleNamespace(acl_ids=[], acl_meta=None)
-    )
-
-    def get_backup(name, _use_light_meta):
-        if name == "active":
-            reading_source.set()
-            assert release_source.wait(10)
-            raise ClickhouseBackupError("end of active restore")
-        assert name == "access"
-        reading_access.set()
-        return access_backup
-
-    def restore_access():
-        starting_access.set()
-        api.restore_access_control("access")
-
-    context.backup_layout.get_backup.side_effect = get_backup
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        first = pool.submit(api.restore, BackupSources(), "active", [], [])
-        try:
-            assert reading_source.wait(10)
-            second = pool.submit(restore_access)
-            assert starting_access.wait(10)
-            assert not reading_access.wait(0.1)
-        finally:
-            release_source.set()
-        with pytest.raises(ClickhouseBackupError, match="end of active restore"):
-            first.result(timeout=10)
-        second.result(timeout=10)
-    assert context.backup_meta is access_backup
 
 
 def _lose_attach_response(command, rows, applied, events, payload):

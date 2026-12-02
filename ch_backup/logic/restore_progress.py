@@ -30,10 +30,10 @@ def prepare_progress(
     cloud_source: tuple,
     *,
     partial: bool = False,
-) -> None:
+) -> dict[tuple[str, str], Table]:
     """Check the entire selection under the restore lock before any target mutations."""
     try:
-        _check_selection(context, tables, databases, cloud_source, partial)
+        return _check_selection(context, tables, databases, cloud_source, partial)
     except sqlite3.Error:
         raise
     except Exception:
@@ -59,7 +59,7 @@ def _check_selection(
     databases: Sequence[str],
     cloud_source: tuple,
     partial: bool,
-) -> None:
+) -> dict[tuple[str, str], Table]:
     """Bind the selected backup and server before inspecting live table identities."""
     journal = context.restore_context
     backup = context.backup_meta
@@ -82,23 +82,7 @@ def _check_selection(
         for db, tbl, generation in journal.targets()
     }
     owners = {uuid: name for name, uuid in targets.items() if uuid}
-    protected_databases = {db for db, _ in targets}
-    if owners:
-        selected = {(table.database, table.name) for table in tables}
-        for live in chain(
-            context.ch_ctl.get_tables(short_query=True),
-            context.ch_ctl.get_detached_tables(),
-        ):
-            owner = owners.get(live.uuid)
-            if owner is None:
-                continue
-            protected_databases.add(live.database)
-            key = (live.database, live.name)
-            if key in selected and key != owner:
-                raise ClickhouseBackupError(
-                    f"Restore target {live.database}.{live.name} has the UUID of "
-                    f"journaled table {owner[0]}.{owner[1]}"
-                )
+    protected_databases, views = _check_live_owners(context, tables, targets, owners)
     if protected_databases or partial:
         for database in context.ch_ctl.get_databases():
             if database.name in databases and (
@@ -127,6 +111,46 @@ def _check_selection(
                 f"Restore UUID conflicts with journaled table {owners[meta.uuid]}"
             )
         _check_table(context, meta, key in readonly)
+    return views
+
+
+def _check_live_owners(context, tables, targets, owners):
+    """Identify protected databases and materialized views from the same catalog read."""
+    protected_databases = {db for db, _ in targets}
+    views = {}
+    if targets:
+        selected = {(t.database, t.name): t for t in tables}
+        by_uuid = {t.uuid: t for t in tables if t.uuid}
+        for live in chain(
+            context.ch_ctl.get_tables(short_query=True),
+            context.ch_ctl.get_detached_tables(),
+        ):
+            key = (live.database, live.name)
+            owner = owners.get(live.uuid)
+            if owner is not None:
+                protected_databases.add(live.database)
+                if key in selected and key != owner:
+                    raise ClickhouseBackupError(
+                        f"Restore target {live.database}.{live.name} has the UUID of "
+                        f"journaled table {owner[0]}.{owner[1]}"
+                    )
+            if (live.database, f".inner.{live.name}") in targets or (
+                live.database,
+                f".inner_id.{live.uuid}",
+            ) in targets:
+                view = selected.get(key) or by_uuid.get(live.uuid)
+                if view is None:
+                    continue
+                if (
+                    key != (view.database, view.name)
+                    or not live.is_materialized_view()
+                    or view.engine != "MaterializedView"
+                ):
+                    raise ClickhouseBackupError(
+                        f"Restore conflicts with inner table of {live.database}.{live.name}"
+                    )
+                views[key] = live
+    return protected_databases, views
 
 
 def _check_table(context: BackupContext, meta: TableMetadata, readonly: bool) -> None:
@@ -142,7 +166,6 @@ def _check_table(context: BackupContext, meta: TableMetadata, readonly: bool) ->
             )
     if not records and target is None:
         return
-    table = context.ch_ctl.get_table(meta.database, meta.name)
     pending = [
         (name, token)
         for name, _, state, token in records
@@ -150,10 +173,11 @@ def _check_table(context: BackupContext, meta: TableMetadata, readonly: bool) ->
     ]
     detail = f" part {pending[0][0]} query_id={pending[0][1]}" if pending else ""
     label = f"backup {context.backup_meta.name}, node {journal.node}, table {meta.database}.{meta.name}{detail}"
-    if target is None:
+    if target is None or not target[0]:
         raise ClickhouseBackupError(
-            f"Cannot establish ownership of legacy restore progress for {label}"
+            f"Cannot establish ownership of legacy restore progress for {label}. See {journal.path}.legacy.json"
         )
+    table = context.ch_ctl.get_table(meta.database, meta.name)
     if table is None or target != (journal.scope, table_generation(table)):
         raise ClickhouseBackupError(f"Incompatible restore journal for {label}")
     if readonly:

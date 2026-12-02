@@ -1301,13 +1301,18 @@ class TableBackup(BackupManager):
         result = []
         for table in tables:
             try:
-                self._prepare_table_schema(
-                    context,
-                    databases[table.database],
-                    table,
-                    storage_restore,
-                    restore_tables_in_replicated_database,
+                # Resolve names, UUIDs and engine conversion before choosing the
+                # target policy or resolving a replicated table's Keeper path.
+                self._rewrite_table_schema(
+                    context, databases[table.database], table, add_uuid_if_required=True
                 )
+                # Replicated databases normally recreate tables themselves. Adapt
+                # only tables that this restore is allowed to create explicitly.
+                if (
+                    not databases[table.database].is_replicated_db_engine()
+                    or restore_tables_in_replicated_database
+                ):
+                    storage_restore.adapt(table)
                 result.append(table)
             except (
                 ClickhouseBackupError,
@@ -1326,23 +1331,6 @@ class TableBackup(BackupManager):
                     table.name,
                 )
         return result
-
-    # pylint: disable=too-many-positional-arguments
-    def _prepare_table_schema(
-        self,
-        context: BackupContext,
-        database: Database,
-        table: Table,
-        storage_restore: StorageSchemaRestore | None,
-        restore_tables_in_replicated_database: bool,
-    ) -> None:
-        """Use the same target DDL for creation and resume compatibility checks."""
-        self._rewrite_table_schema(context, database, table, add_uuid_if_required=True)
-        if storage_restore is not None and (
-            not database.is_replicated_db_engine()
-            or restore_tables_in_replicated_database
-        ):
-            storage_restore.adapt(table)
 
     # pylint: disable=too-many-branches
     # pylint: disable=too-many-statements
@@ -1760,66 +1748,22 @@ class TableBackup(BackupManager):
     def protect_resume_views(
         self,
         context: BackupContext,
-        selected: Sequence[TableMetadata],
-        *,
-        skip_cloud_storage: bool,
-        restore_tables_in_replicated_database: bool,
+        views: dict[tuple[str, str], Table],
+        prepared: PreparedTableRestore,
     ) -> None:
-        """Dropping a materialized view also drops its implicit inner MergeTree table."""
-        protected = {
-            (db, tbl)
-            for db, tbl, _ in context.restore_context.targets()
-            if tbl.startswith((".inner.", ".inner_id."))
-        }
-        if not protected:
-            return
-        by_name = {(t.database, t.name): t for t in selected}
-        by_uuid = {t.uuid: t for t in selected if t.uuid}
-        check = []
-        live = {}
-        for view in chain(
-            context.ch_ctl.get_tables(short_query=True),
-            context.ch_ctl.get_detached_tables(),
-        ):
-            if (view.database, f".inner.{view.name}") not in protected and (
-                view.database,
-                f".inner_id.{view.uuid}",
-            ) not in protected:
-                continue
-            key = (view.database, view.name)
-            owner = by_name.get(key) or (by_uuid.get(view.uuid) if view.uuid else None)
-            if owner is None:
-                continue
-            if (
-                key != (owner.database, owner.name)
-                or owner.engine != "MaterializedView"
-                or not view.is_materialized_view()
+        """Pin views whose implicit inner tables already have durable progress."""
+        schemas = {(t.database, t.name): t for t in prepared.tables}
+        for key, live in views.items():
+            view = schemas.get(key)
+            if view is not None and prepared.storage_restore is None:
+                self._rewrite_table_schema(
+                    context, context.backup_meta.get_database(view.database), view, True
+                )
+            if view is None or not compare_schema(
+                live.create_statement, view.create_statement
             ):
                 raise ClickhouseBackupError(
-                    f"Restore conflicts with inner table of {view.database}.{view.name}"
-                )
-            live[key] = view
-            check.append(owner)
-        if not check:
-            return
-        schemas, missing = self._get_tables_from_meta(context, check, keep_going=False)
-        if missing or len(schemas) != len(check):
-            raise ClickhouseBackupError(
-                "Cannot verify schema of materialized view with restored inner table"
-            )
-        storage = StorageSchemaRestore(context) if skip_cloud_storage else None
-        for view in schemas:
-            key = (view.database, view.name)
-            self._prepare_table_schema(
-                context,
-                context.backup_meta.get_database(view.database),
-                view,
-                storage,
-                restore_tables_in_replicated_database,
-            )
-            if not compare_schema(live[key].create_statement, view.create_statement):
-                raise ClickhouseBackupError(
-                    f"Cannot replace materialized view {view.database}.{view.name} with restored inner table"
+                    f"Cannot replace materialized view {live.database}.{live.name} with restored inner table"
                 )
             context.restore_context.resuming.add(key)
 
@@ -1867,90 +1811,30 @@ class TableBackup(BackupManager):
         keep_going: bool,
         storage_disks: dict[tuple[str, str], tuple[str, ...]] | None = None,
     ) -> None:
-        """Publish and attach the selected tables in order."""
-        for table_meta in tables:
-            TableBackup._restore_table_parts(
-                context,
-                table_meta,
-                disks,
-                skip_cloud_storage,
-                keep_going,
-                storage_disks,
-            )
-
-    @staticmethod
-    def _restore_table_parts(
-        context: BackupContext,
-        table_meta: TableMetadata,
-        disks: ClickHouseTemporaryDisks,
-        skip_cloud_storage: bool,
-        keep_going: bool,
-        storage_disks: dict[tuple[str, str], tuple[str, ...]] | None,
-    ) -> None:
-        """Capture download tokens for one table and attach its parts in source order."""
-        maybe_table_short = context.ch_ctl.get_table(
-            table_meta.database, table_meta.name, short_query=True
-        )
-        if not maybe_table_short:
-            if keep_going:
-                logging.warning(
-                    f"Haven't found table {table_meta.database}.{table_meta.name} keep going"
-                )
-                return
-            raise ClickhouseBackupError(
-                f"Table not found {table_meta.database}.{table_meta.name}"
-            )
-
-        # We have to check table engine on short Table version
-        # because some of columns might be inaccessbible, for old ch versions.
-        # Fix https://github.com/ClickHouse/ClickHouse/pull/55540 is pesented since 23.8.
-        if not maybe_table_short.is_merge_tree():
-            logging.debug(
-                'Skip table "{}.{}" data restore, because it is not MergeTree family.',
-                table_meta.database,
-                table_meta.name,
-            )
-            return
-
-        if table_meta.data_skipped_reason:
-            logging.warning(
-                'Table "{}.{}" was backed up without data (reason: {}). '
-                "Restoring schema only",
-                table_meta.database,
-                table_meta.name,
-                table_meta.data_skipped_reason,
-            )
-            return
-
-        logging.debug(
-            'Running table "{}.{}" data restore',
-            table_meta.database,
-            table_meta.name,
-        )
-
-        table: Table = context.ch_ctl.get_table(
-            table_meta.database, table_meta.name
-        )  # type: ignore
+        # pylint: disable=too-many-branches,too-many-locals
+        logging.info("Restoring tables data")
         journal = context.restore_context
-        journal.bind(table.database, table.name, journal.scope, table_generation(table))
-        attach_parts: list[tuple[PartMetadata, Progress]] = []
-        downloading: dict[str, Progress] = {}
-        cloud_storage_parts = []
 
-        def downloaded(part: PartMetadata) -> None:
+        def downloaded(
+            attempts: dict[str, Progress],
+            ready_parts: list[tuple[PartMetadata, Progress]],
+            part: PartMetadata,
+        ) -> None:
             """Queue only the first successful publication by this download attempt."""
-            previous = downloading[part.name]
+            previous = attempts[part.name]
             ready = Progress(PartState.DOWNLOADED, previous.attempt)
             if journal.transition(part, previous, ready):
-                attach_parts.append((part, ready))
+                ready_parts.append((part, ready))
 
-        def download_failed(part: PartMetadata, error: BaseException) -> None:
+        def download_failed(
+            attempts: dict[str, Progress], part: PartMetadata, error: BaseException
+        ) -> None:
             """Save the failure only while this attempt owns the download."""
             if not isinstance(error, Exception):
                 return
             if isinstance(error, sqlite3.Error):
                 raise error
-            previous = downloading[part.name]
+            previous = attempts[part.name]
             if journal.transition(
                 part,
                 previous,
@@ -1965,84 +1849,141 @@ class TableBackup(BackupManager):
                     error,
                 )
 
-        local_parts = LocalPartRestorer(
-            context.backup_layout,
-            context.backup_meta,
-            keep_going=keep_going,
-            on_success=downloaded,
-            on_error=download_failed,
-        )
-        for data_path, disk in table.paths_with_disks:
-            if disk.type == "local":
-                local_parts.prepare(Path(data_path) / "detached")
-        try:
-            for part in table_meta.get_parts():
-                previous = journal.progress(part)
-                cloud = part.disk_name in context.backup_meta.cloud_storage.disks
-                if previous and previous.state == PartState.RESTORED:
-                    if cloud:
-                        disks.remove_part_copy_marker(table, part)
-                    continue
-                if previous and previous.state == PartState.ATTACHING:
-                    raise ClickhouseBackupError(
-                        f"Unresolved ATTACH for {part.name}, query_id={previous.attempt}"
-                    )
-                if cloud and skip_cloud_storage:
-                    continue
-                if previous and previous.state == PartState.DOWNLOADED and cloud:
-                    attach_parts.append((part, previous))
-                    continue
-                downloading[part.name] = journal.start(
-                    part, previous, PartState.NOT_DOWNLOADED
-                )
-                if cloud:
-                    cloud_storage_parts.append((table, part))
-                    continue
-                try:
-                    destination = context.ch_ctl.get_detached_part_path(
-                        table,
-                        restore_disk_name(table, part.disk_name, storage_disks),
-                        part.name,
-                    )
-                    local_parts.download(part, destination)
-                except Exception as error:
-                    download_failed(part, error)
-                    if not keep_going or is_broken_executor(error):
-                        raise
-            disks.copy_parts(
-                context.backup_meta,
-                cloud_storage_parts,
-                context.config_root["multiprocessing"]["cloud_storage_restore_workers"],
-                keep_going,
-                part_callback=downloaded,
-                on_error=download_failed,
-            )
-        except BaseException:
-            context.backup_layout.wait(keep_going=True)
-            raise
-        local_parts.wait()
-        context.ch_ctl.chown_detached_table_parts(table, journal)
-        for part, ready in sorted(
-            attach_parts, key=lambda item: split_part_name(item[0].name)
-        ):
-            pending = journal.start(part, ready, PartState.ATTACHING)
+        for table_meta in tables:
+            cloud_storage_parts = []
             try:
-                context.ch_ctl.attach_part(table, part.name, pending.attempt)
-            except Exception as error:
-                reconcile_attach(context, table, part, pending, repr(error))
-                if journal.progress(part) != Progress(
-                    PartState.RESTORED, pending.attempt
-                ):
-                    continue
-            else:
-                if not journal.transition(
-                    part, pending, Progress(PartState.RESTORED, pending.attempt)
-                ):
+                maybe_table_short = context.ch_ctl.get_table(
+                    table_meta.database, table_meta.name, short_query=True
+                )
+                if not maybe_table_short:
+                    if keep_going:
+                        logging.warning(
+                            f"Haven't found table {table_meta.database}.{table_meta.name} keep going"
+                        )
+                        continue
                     raise ClickhouseBackupError(
-                        f"Conflicting ATTACH for {part.name}, query_id={pending.attempt}"
+                        f"Table not found {table_meta.database}.{table_meta.name}"
                     )
-            if part.disk_name in context.backup_meta.cloud_storage.disks:
-                disks.remove_part_copy_marker(table, part)
+
+                # We have to check table engine on short Table version
+                # because some of columns might be inaccessbible, for old ch versions.
+                # Fix https://github.com/ClickHouse/ClickHouse/pull/55540 is pesented since 23.8.
+                if not maybe_table_short.is_merge_tree():
+                    logging.debug(
+                        'Skip table "{}.{}" data restore, because it is not MergeTree family.',
+                        table_meta.database,
+                        table_meta.name,
+                    )
+                    continue
+
+                if table_meta.data_skipped_reason:
+                    logging.warning(
+                        'Table "{}.{}" was backed up without data (reason: {}). '
+                        "Restoring schema only",
+                        table_meta.database,
+                        table_meta.name,
+                        table_meta.data_skipped_reason,
+                    )
+                    continue
+
+                logging.debug(
+                    'Running table "{}.{}" data restore',
+                    table_meta.database,
+                    table_meta.name,
+                )
+
+                table: Table = context.ch_ctl.get_table(
+                    table_meta.database, table_meta.name
+                )  # type: ignore
+                journal.bind(
+                    table.database, table.name, journal.scope, table_generation(table)
+                )
+                attach_parts: list[tuple[PartMetadata, Progress]] = []
+                downloading: dict[str, Progress] = {}
+
+                on_success = partial(downloaded, downloading, attach_parts)
+                on_error = partial(download_failed, downloading)
+                local_parts = LocalPartRestorer(
+                    context.backup_layout,
+                    context.backup_meta,
+                    keep_going=keep_going,
+                    on_success=on_success,
+                    on_error=on_error,
+                )
+                for data_path, disk in table.paths_with_disks:
+                    if disk.type == "local":
+                        local_parts.prepare(Path(data_path) / "detached")
+                for part in table_meta.get_parts():
+                    previous = journal.progress(part)
+                    cloud = part.disk_name in context.backup_meta.cloud_storage.disks
+                    if previous and previous.state == PartState.RESTORED:
+                        if cloud:
+                            disks.remove_part_copy_marker(table, part)
+                        continue
+                    if previous and previous.state == PartState.ATTACHING:
+                        raise ClickhouseBackupError(
+                            f"Unresolved ATTACH for {part.name}, query_id={previous.attempt}"
+                        )
+                    if cloud and skip_cloud_storage:
+                        continue
+                    if previous and previous.state == PartState.DOWNLOADED and cloud:
+                        attach_parts.append((part, previous))
+                        continue
+                    downloading[part.name] = journal.start(
+                        part, previous, PartState.NOT_DOWNLOADED
+                    )
+                    if cloud:
+                        cloud_storage_parts.append((table, part))
+                        continue
+                    try:
+                        destination = context.ch_ctl.get_detached_part_path(
+                            table,
+                            restore_disk_name(table, part.disk_name, storage_disks),
+                            part.name,
+                        )
+                        local_parts.download(part, destination)
+                    except Exception as error:
+                        on_error(part, error)
+                        if not keep_going or is_broken_executor(error):
+                            raise
+                disks.copy_parts(
+                    context.backup_meta,
+                    cloud_storage_parts,
+                    context.config_root["multiprocessing"][
+                        "cloud_storage_restore_workers"
+                    ],
+                    keep_going,
+                    part_callback=on_success,
+                    on_error=on_error,
+                )
+            except BaseException:
+                context.backup_layout.wait(keep_going=True)
+                raise
+            local_parts.wait()
+            context.ch_ctl.chown_detached_table_parts(table, journal)
+            for part, ready in sorted(
+                attach_parts, key=lambda item: split_part_name(item[0].name)
+            ):
+                pending = journal.start(part, ready, PartState.ATTACHING)
+                try:
+                    context.ch_ctl.attach_part(table, part.name, pending.attempt)
+                except Exception as error:
+                    reconcile_attach(context, table, part, pending, repr(error))
+                    if journal.progress(part) != Progress(
+                        PartState.RESTORED, pending.attempt
+                    ):
+                        continue
+                else:
+                    if not journal.transition(
+                        part, pending, Progress(PartState.RESTORED, pending.attempt)
+                    ):
+                        raise ClickhouseBackupError(
+                            f"Conflicting ATTACH for {part.name}, query_id={pending.attempt}"
+                        )
+                if part.disk_name in context.backup_meta.cloud_storage.disks:
+                    disks.remove_part_copy_marker(table, part)
+
+        logging.info("Restoring tables data completed")
 
     @staticmethod
     def _restore_detached_data(
