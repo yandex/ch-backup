@@ -828,6 +828,43 @@ class TestCopiedBackupMetadata:
             "cloud_storage": extra.get("cloud_storage", {"disks": []}),
         }
 
+    @pytest.mark.parametrize(
+        "fields,fingerprint",
+        [({}, None), ({"cloud_storage_fingerprint": "v1:original"}, "v1:original")],
+    )
+    def test_cloud_fingerprint_survives_part_copy_and_explicit_update(
+        self, fields: dict[str, str], fingerprint: str | None
+    ) -> None:
+        """Rebuilding a table must preserve reuse identity, including its absence in old backups.
+
+        Fingerprint updates must reach serialized metadata, not only a decoded
+        part object that later reads would discard.
+        """
+        metadata = self._metadata()
+        metadata["databases"]["db1"]["tables"]["t1"]["parts"]["all_2_2_0"].update(
+            fields
+        )
+        source = BackupMetadata.load(metadata)
+        copied_table = TableMetadata("db1", "t1", "MergeTree", None)
+        for part in source.get_parts():
+            copied_table.add_part(part)
+        copied_part = copied_table.raw_metadata["parts"]["all_2_2_0"]
+        assert copied_part.get("cloud_storage_fingerprint") == fingerprint
+        assert ("cloud_storage_fingerprint" in copied_part) == (fingerprint is not None)
+
+        metadata["databases"]["db1"]["tables"]["t1"] = copied_table.raw_metadata
+        copied = BackupMetadata.load_json(json.dumps(metadata))
+        part = copied.find_part("db1", "t1", "all_2_2_0")
+        assert part is not None
+        assert part.cloud_storage_fingerprint == fingerprint
+
+        copied.set_cloud_storage_fingerprint(part, "v1:updated")
+        reloaded = BackupMetadata.load_json(copied.dump_json())
+        updated = reloaded.find_part(*part.logical_identity)
+        assert updated is not None
+        assert updated.cloud_storage_fingerprint == "v1:updated"
+        assert part.cloud_storage_fingerprint == fingerprint
+
     def test_regular_backup_has_no_copy_fields(self) -> None:
         backup = BackupMetadata.load(self._metadata())
 
@@ -883,6 +920,41 @@ class TestCopiedBackupMetadata:
             reloaded = BackupMetadata.load_json(backup.dump_json(light=light))
             assert reloaded.copied_from == copied_from
             assert reloaded.cloud_storage.source == source
+
+    def test_copy_views_isolate_part_records_and_share_files(self) -> None:
+        source = BackupMetadata.load(self._metadata())
+        pending = source.fork_for_copy()
+        linked = source.find_part("db1", "t1", "all_1_1_0")
+        owned = source.find_part("db1", "t1", "all_2_2_0")
+        assert linked and owned
+        pending.unlink_part(linked)
+        final = pending.fork_for_copy()
+        final.link_part(owned, "owner", owned.name, checksum="owner-checksum")
+        final.set_cloud_storage_fingerprint(owned, "fingerprint")
+        final.cloud_storage.source = {
+            "endpoint_url": None,
+            "bucket": "bucket",
+            "path": "dest",
+        }
+
+        source_parts, pending_parts, final_parts = [
+            view.get_table("db1", "t1").raw_metadata["parts"]
+            for view in (source, pending, final)
+        ]
+        assert normalize_backup_link(source_parts[linked.name]["link"]) == linked.link
+        assert pending_parts[linked.name]["link"] is None
+        assert final_parts[linked.name] is not pending_parts[linked.name]
+        assert pending_parts[owned.name] is not source_parts[owned.name]
+        assert pending_parts[owned.name]["link"] is None
+        assert pending_parts[owned.name]["checksum"] == owned.checksum
+        assert "cloud_storage_fingerprint" not in pending_parts[owned.name]
+        assert final_parts[owned.name]["link"] == "owner"
+        assert final_parts[owned.name]["checksum"] == "owner-checksum"
+        assert final_parts[owned.name]["cloud_storage_fingerprint"] == "fingerprint"
+        assert final_parts[owned.name]["files"] is source_parts[owned.name]["files"]
+        assert pending.real_size == source.real_size + linked.size
+        assert final.real_size == pending.real_size - owned.size
+        assert pending.cloud_storage.source is None
 
     def test_unlink_part(self) -> None:
         backup = BackupMetadata.load(self._metadata())
