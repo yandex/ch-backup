@@ -397,21 +397,19 @@ def test_restore_sends_original_sql_without_logging_it(
         rewrite_table_schema(table)
         ctl.create_table(table)
         expected = statement.replace(
-            " t ", " {restore_db_name:Identifier}.{restore_table_name:Identifier} ", 1
+            " t ", " {db_name:Identifier}.{table_name:Identifier} ", 1
         )
         assert session.post.call_args.kwargs["params"] == {
-            "param_restore_db_name": "db",
-            "param_restore_table_name": "t",
+            "param_db_name": "db",
+            "param_table_name": "t",
         }
     elif method == "restore_database":
         db = Database("db", None, None, None, None)
         ctl.restore_database(db, rewrite_database_schema(db, statement))
         expected = statement.replace(
-            "DATABASE db ", "DATABASE {restore_db_name:Identifier} ", 1
+            "DATABASE db ", "DATABASE {db_name:Identifier} ", 1
         )
-        assert session.post.call_args.kwargs["params"] == {
-            "param_restore_db_name": "db"
-        }
+        assert session.post.call_args.kwargs["params"] == {"param_db_name": "db"}
     else:
         result = getattr(ctl, method)(statement)
         expected = statement

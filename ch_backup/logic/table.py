@@ -2336,8 +2336,7 @@ class TableBackup(BackupManager):
             or table.is_distributed()
         )
         convert = to_attach_query if attach else to_create_query
-        schema = table.restore_schema
-        schema.prefix = convert(schema.prefix)
+        table.create_statement = convert(table.create_statement)
         context.ch_ctl.create_table(table)
         if attach and table.is_replicated():
             TableBackup._restore_attached_replica(context, table)

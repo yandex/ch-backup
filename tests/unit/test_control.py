@@ -369,11 +369,11 @@ class TestCreateTable:
         client.query.assert_called_once_with(
             statement.replace(
                 "db1.table1",
-                "{restore_db_name:Identifier}.{restore_table_name:Identifier}",
+                "{db_name:Identifier}.{table_name:Identifier}",
             ),
             settings={
-                "param_restore_db_name": "db1",
-                "param_restore_table_name": "table1",
+                "param_db_name": "db1",
+                "param_table_name": "table1",
                 **settings,
             },
             should_retry=False,
@@ -386,8 +386,8 @@ class TestCreateTable:
             ("23.3", "WINDOW VIEW", " AS SELECT 1", False),
             ("23.8", "WINDOW VIEW", " AS SELECT 1", True),
             ("25.8", "VIEW", " AS SELECT '{literal}' /* {comment} */", True),
-            ("25.8", "VIEW", " AS SELECT {restore_db_name:UInt32} AS n", False),
-            ("26.6", "VIEW", " AS SELECT {restore_db_name:UInt32} AS n", True),
+            ("25.8", "VIEW", " AS SELECT {db_name:UInt32} AS n", False),
+            ("26.6", "VIEW", " AS SELECT {db_name:UInt32} AS n", True),
         ],
     )
     def test_view_identifiers(self, version, kind, body, bind):
@@ -395,10 +395,12 @@ class TestCreateTable:
         ctl._ch_version = version  # pylint: disable=protected-access
         engine = "WindowView" if kind == "WINDOW VIEW" else "View"
         table = self._table(f"CREATE {kind} _" + body, engine)
+        original = table.create_statement
         ctl.create_table(table)
+        assert table.create_statement == original
         query = client.query.call_args
         assert query.args[0].endswith(body)
-        assert ("{restore_table_name:Identifier}" in query.args[0]) == bind
+        assert ("{table_name:Identifier}" in query.args[0]) == bind
         assert bool(query.kwargs["settings"]) == bind
 
     def test_rename_binds_names(self):
@@ -407,9 +409,9 @@ class TestCreateTable:
         table.name = r"old\name"
         ctl.rename_table(table, "new`name")
         assert client.query.call_args.kwargs["settings"] == {
-            "param_restore_db_name": table.database,
-            "param_restore_old_table_name": table.name,
-            "param_restore_new_table_name": "new`name",
+            "param_db_name": table.database,
+            "param_old_table_name": table.name,
+            "param_new_table_name": "new`name",
         }
 
     @pytest.mark.parametrize("method", ["CREATE", "ATTACH"])
@@ -445,9 +447,9 @@ class TestCreateTable:
             ch_ctl.create_table(self._table(statement, "MaterializedView"))
 
         query = statement.replace(
-            "db1.table1", "{restore_db_name:Identifier}.{restore_table_name:Identifier}"
+            "db1.table1", "{db_name:Identifier}.{table_name:Identifier}"
         )
-        names = {"param_restore_db_name": "db1", "param_restore_table_name": "table1"}
+        names = {"param_db_name": "db1", "param_table_name": "table1"}
         expected = [
             mock.call(query, settings=names, should_retry=False, sensitive=True)
         ]

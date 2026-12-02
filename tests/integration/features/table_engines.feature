@@ -607,13 +607,13 @@ Feature: Backup of tables with different engines and configurations
     CREATE TABLE `db\\name\`1`.`table\\name\`2` (n UInt32) ENGINE = MergeTree ORDER BY n;
     INSERT INTO `db\\name\`1`.`table\\name\`2` VALUES (41);
     CREATE VIEW `db\\name\`1`.`view\\name\`3` AS
-      SELECT n + {restore_db_name:UInt32} AS result FROM `db\\name\`1`.`table\\name\`2`;
+      SELECT n + {db_name:UInt32} AS result FROM `db\\name\`1`.`table\\name\`2`;
     """
     When we create clickhouse01 clickhouse backup
     And we restore clickhouse backup #0 to clickhouse02
     And we execute query on clickhouse02
     """
-    SELECT result FROM `db\\name\`1`.`view\\name\`3`(restore_db_name=1)
+    SELECT result FROM `db\\name\`1`.`view\\name\`3`(db_name=1)
     """
     Then we get response
     """

@@ -4,6 +4,7 @@ Unit tests schema module.
 
 from unittest.mock import MagicMock
 
+from ch_backup.clickhouse.ddl import replace_ddl_target
 from ch_backup.clickhouse.models import Database, Table
 from ch_backup.clickhouse.schema import rewrite_database_schema, rewrite_table_schema
 from ch_backup.clickhouse.storage_schema import StoragePolicy
@@ -356,9 +357,7 @@ def test_rewrite_database_schema_overrides_only_replica_argument():
     db = Database("test_db", "Replicated", None, None, None)
     db_sql = "CREATE DATABASE _ ENGINE = Replicated('/db', '{shard}', '1') COMMENT '1'"
 
-    assert str(
-        rewrite_database_schema(db, db_sql, override_replica_name="{replica}")
-    ) == (
+    assert rewrite_database_schema(db, db_sql, override_replica_name="{replica}") == (
         "CREATE DATABASE `test_db` ENGINE = Replicated('/db', '{shard}', '{replica}') "
         "COMMENT '1'"
     )
@@ -384,6 +383,6 @@ def test_schema_comparison_and_create_use_the_same_adapted_definition():
         "ORDER BY d SETTINGS storage_policy = 'default'"
     )
     assert table.create_statement == "ATTACH TABLE `db`.`t`" + body
-    assert table.restore_schema.sql("{db:Identifier}.{t:Identifier}") == (
-        "ATTACH TABLE {db:Identifier}.{t:Identifier}" + body
-    )
+    assert replace_ddl_target(
+        table.create_statement, "{db:Identifier}.{t:Identifier}"
+    ) == ("ATTACH TABLE {db:Identifier}.{t:Identifier}" + body)

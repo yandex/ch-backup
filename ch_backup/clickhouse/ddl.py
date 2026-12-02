@@ -1,9 +1,6 @@
 """Identify the target of a saved ClickHouse CREATE or ATTACH statement."""
 
-from __future__ import annotations
-
 import re
-from dataclasses import dataclass
 
 from ch_backup.exceptions import ClickhouseBackupError
 
@@ -25,34 +22,23 @@ _DDL_NAME = re.compile(
 )
 
 
-@dataclass
-class CreateQuery:
-    """The target separates the DDL header from the saved definition."""
+def ddl_target(statement: str) -> re.Match[str]:
+    """Locate the possibly qualified object name in the CREATE or ATTACH header."""
+    prefix = _DDL_PREFIX.match(statement)
+    name = _DDL_NAME.match(statement, prefix.end()) if prefix else None
+    if name is None:
+        raise ClickhouseBackupError(
+            "Cannot identify the target in the CREATE or ATTACH statement"
+        )
+    return name
 
-    prefix: str
-    target: str
-    body: str
 
-    @classmethod
-    def parse(cls, statement: str, *, unqualified_target: str) -> CreateQuery:
-        """Use the metadata name when the saved target omits its database."""
-        prefix = _DDL_PREFIX.match(statement)
-        name = _DDL_NAME.match(statement, prefix.end()) if prefix else None
-        if name is None:
-            raise ClickhouseBackupError(
-                "Cannot identify the target in the CREATE or ATTACH statement"
-            )
-        # Atomic metadata can use "_" and Ordinary metadata can omit the database.
-        target = name[0] if name["database"] is not None else unqualified_target
-        return cls(statement[: name.start()], target, statement[name.end() :])
+def replace_ddl_target(statement: str, target: str) -> str:
+    """Replace only the object name, preserving the saved definition verbatim."""
+    name = ddl_target(statement)
+    return statement[: name.start()] + target + statement[name.end() :]
 
-    def sql(self, target: str) -> str:
-        """Render a new target without formatting the saved SQL around it."""
-        return self.prefix + target + self.body
 
-    def __str__(self) -> str:
-        return self.sql(self.target)
-
-    def has_query_parameters(self) -> bool:
-        """Find a parameter opener outside quoted text and comments in the definition."""
-        return "{" in self.body and "{" in SQL_QUOTED_OR_COMMENT.sub(" ", self.body)
+def has_query_parameters(statement: str) -> bool:
+    """Find a parameter opener outside quoted text and comments."""
+    return "{" in statement and "{" in SQL_QUOTED_OR_COMMENT.sub(" ", statement)

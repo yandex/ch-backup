@@ -5,7 +5,7 @@ Utilities for schema manipulation.
 import re
 
 from ch_backup import logging
-from ch_backup.clickhouse.ddl import CreateQuery
+from ch_backup.clickhouse.ddl import ddl_target
 from ch_backup.clickhouse.models import Database, Table
 from ch_backup.clickhouse.storage_schema import find_merge_tree_engine
 from ch_backup.util import escape, sql_string_literal
@@ -36,9 +36,11 @@ def rewrite_table_schema(
     Rewrite table schema.
     """
     logging.info("Rewriting schema for table {!r}.{!r}", table.database, table.name)
-    query = table.restore_schema
+    statement = table.create_statement
+    name = ddl_target(statement)
+    target = name[0] if name["database"] is not None else table.qualified_name
+    body = statement[name.end() :]
     if force_non_replicated_engine:
-        body = query.body
         engine = find_merge_tree_engine(body)
         if engine is not None and engine["engine"].startswith("Replicated"):
             # Default replica arguments can be omitted with or without parentheses.
@@ -56,29 +58,30 @@ def rewrite_table_schema(
             if empty_args is not None:
                 body = body[: engine.end()] + body[engine.end() + empty_args.end() :]
             start = engine.start("engine")
-            query.body = body[:start] + body[start + len("Replicated") :]
+            body = body[:start] + body[start + len("Replicated") :]
             if table.is_replicated():
                 table.engine = table.engine.replace("Replicated", "")
 
     # ReplicaLayout validates the {replica} macro in quoted engine arguments.
     if override_replica_name:
-        body = query.body
         match = re.search(
             r"Replicated\S{0,20}MergeTree\('[^']+', (?P<replica>\'\S+\')",
             body,
         )
         if match:
             start, end = match.span("replica")
-            query.body = (
+            body = (
                 f"{body[:start]}{sql_string_literal(override_replica_name)}"
                 f"{body[end:]}"
             )
 
-    if add_uuid and not re.search(r"UUID '\w{8}-\w{4}-\w{4}-\w{4}-\w{12}'", query.body):
+    if add_uuid and not re.search(r"UUID '\w{8}-\w{4}-\w{4}-\w{4}-\w{12}'", body):
         uuid_clause = f" UUID '{table.uuid}'"
         if table.is_view() and inner_uuid:
             uuid_clause += f" TO INNER UUID '{inner_uuid}'"
-        query.body = uuid_clause + query.body
+        body = uuid_clause + body
+
+    table.create_statement = statement[: name.start()] + target + body
 
 
 def rewrite_database_schema(
@@ -86,29 +89,32 @@ def rewrite_database_schema(
     db_sql: str,
     force_non_replicated_engine: bool = False,
     override_replica_name: str = None,
-) -> CreateQuery:
+) -> str:
     """
     Rewrite database schema
     """
-    query = CreateQuery.parse(db_sql, unqualified_target=f"`{escape(db.name)}`")
+    name = ddl_target(db_sql)
+    body = db_sql[name.end() :]
     if force_non_replicated_engine:
-        query.body = re.sub(
+        body = re.sub(
             r"ENGINE\s*=\s*Replicated\('[^']*'\s*,\s*'[^']*'\s*,\s*'[^']*'\s*\)",
             r"ENGINE=Atomic",
-            query.body,
+            body,
         )
 
     # ReplicaLayout validates the {replica} macro in quoted engine arguments.
     if override_replica_name:
         match = re.search(
             r"Replicated\('[^']*'\s*,\s*'[^']*'\s*,\s*(?P<replica>'[^']*'\s*)\)",
-            query.body,
+            body,
         )
         if match:
             start, end = match.span("replica")
-            query.body = f"{query.body[:start]}{sql_string_literal(override_replica_name)}{query.body[end:]}"
+            body = (
+                f"{body[:start]}{sql_string_literal(override_replica_name)}{body[end:]}"
+            )
 
-    return query
+    return f"{db_sql[:name.start()]}`{escape(db.name)}`{body}"
 
 
 def embedded_schema_db_sql(db: Database) -> str:
