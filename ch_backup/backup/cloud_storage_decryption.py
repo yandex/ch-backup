@@ -1,6 +1,9 @@
 """Restore staging for encrypted object storage data."""
 
+import hashlib
+import json
 import os
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Literal, Sequence
 
@@ -15,6 +18,7 @@ from ch_backup.clickhouse.object_storage_metadata import (
     replace_object_keys,
 )
 from ch_backup.config import Config
+from ch_backup.encryption import validate_cloud_storage_data_encryption_config
 from ch_backup.exceptions import (
     ClickhouseBackupError,
     ConfigurationError,
@@ -22,16 +26,124 @@ from ch_backup.exceptions import (
     is_broken_executor,
 )
 from ch_backup.storage import StorageLoader
-from ch_backup.storage.engine import get_storage_engine
+from ch_backup.storage.engine import delete_key_batches, get_storage_engine
 from ch_backup.storage.object_copy import (
     CopyEntry,
     get_s3_disk_location,
     make_storage_config,
-    storage_id,
+    physical_storage_id,
+    prefixes_overlap,
+    same_storage,
 )
-from ch_backup.util import chunked
 
 DEFAULT_DECRYPTED_SUFFIX = "_decrypted"
+
+
+@dataclass(frozen=True)
+class DecryptionLocation:
+    """Source and staging locations checked together before any staging cleanup."""
+
+    source_storage: dict
+    source_path: str
+    staging_storage: dict
+    staging_path: str
+
+
+# pylint: disable=too-many-locals
+def resolve_restore_decryption_locations(
+    config: Config | dict,
+    layout: BackupLayout,
+    requested_backup: BackupMetadata,
+    disks: Sequence[tuple[BackupMetadata | CloudStorageBackup, str, dict, dict]],
+) -> dict[tuple[str, str], DecryptionLocation]:
+    """Resolve all owners before staging cleanup can affect another owner's source."""
+    locations = {}
+    for owner, disk_name, source_disk, destination_disk in disks:
+        logging.info(
+            "Preparing cloud restore: backup={}, owner={}, disk={}",
+            requested_backup.name,
+            owner.name,
+            disk_name,
+        )
+        encryption = owner.cloud_storage.data_encryption
+        if encryption != requested_backup.cloud_storage.data_encryption:
+            raise ConfigurationError(
+                "Cloud owner and child encryption metadata differ: "
+                f"backup={requested_backup.name}, owner={owner.name}, disk={disk_name}"
+            )
+        if encryption is None:
+            continue
+        validate_cloud_storage_data_encryption_config(config, encryption)
+        if owner.cloud_storage.data_copied:
+            source_storage = config["storage"]
+            source_path = layout.get_cloud_storage_data_path(owner.name, disk_name)
+        else:
+            source = get_s3_disk_location(source_disk)
+            if source is None:
+                raise ConfigurationError(
+                    f'Cannot determine encrypted source of disk "{disk_name}"'
+                )
+            endpoint, bucket, source_path = source
+            source_storage = make_storage_config(
+                config["storage"],
+                endpoint,
+                bucket,
+                source_disk.get("access_key_id"),
+                source_disk.get("secret_access_key"),
+            )
+        staging_storage, staging_path = resolve_decryption_staging(
+            config,
+            source_storage,
+            source_path,
+            destination_disk,
+        )
+        locations[owner.name, disk_name] = DecryptionLocation(
+            source_storage,
+            _normalize_prefix(source_path),
+            staging_storage,
+            staging_path,
+        )
+
+    allocations = {}
+    for key, location in locations.items():
+        shared = False
+        for other in locations.values():
+            if same_storage(
+                location.staging_storage, other.source_storage
+            ) and prefixes_overlap(location.staging_path, other.source_path):
+                raise ConfigurationError(
+                    "Decryption staging overlaps a cloud owner's encrypted source"
+                )
+            if (
+                location is not other
+                and location.staging_path == other.staging_path
+                and same_storage(location.staging_storage, other.staging_storage)
+            ):
+                shared = True
+
+        configured_root = config["restore"]["cloud_storage"]["decryption_staging"].get(
+            "path"
+        )
+        if configured_root is not None or shared:
+            digest = hashlib.sha256(json.dumps(key).encode()).hexdigest()
+            location = replace(
+                location, staging_path=f"{location.staging_path}/{digest}"
+            )
+        allocations[key] = location
+
+    for location in allocations.values():
+        for other in allocations.values():
+            # Owner/disk subdirectories separate a shared root. Independently
+            # selected roots must not place one allocation inside another.
+            if (
+                location is not other
+                and same_storage(location.staging_storage, other.staging_storage)
+                and prefixes_overlap(location.staging_path, other.staging_path)
+            ):
+                raise ConfigurationError(
+                    "Cloud owners have overlapping decryption staging paths"
+                )
+    return allocations
 
 
 class CloudStorageDecryption:
@@ -48,31 +160,38 @@ class CloudStorageDecryption:
         backup: BackupMetadata | CloudStorageBackup,
         disk_name: str,
         desired_tables: Sequence[TableMetadata] | Literal["all"],
-        source_storage: dict,
-        source_path: str,
-        staging_storage: dict,
-        staging_path: str,
+        location: DecryptionLocation,
         keep_going: bool = False,
     ) -> None:
         """Decrypt objects referenced by disk metadata into staging."""
-        source_path = _normalize_prefix(source_path)
-        staging_path = _normalize_prefix(staging_path)
+        source_storage, source_path = location.source_storage, location.source_path
+        staging_storage, staging_path = location.staging_storage, location.staging_path
+        validate_staging_sources(
+            staging_storage, staging_path, [(source_storage, source_path)]
+        )
+        logging.info(
+            "Cloud decryption staging: owner={}, disk={}, source_bucket={}, source_prefix={}, "
+            "staging_bucket={}, staging_prefix={}",
+            backup.name,
+            disk_name,
+            source_storage["credentials"]["bucket"],
+            source_path,
+            staging_storage["credentials"]["bucket"],
+            staging_path,
+        )
+        remote_paths = self._layout.list_restore_metadata_archives(
+            backup, disk_name, desired_tables
+        )
         staging = self._staging_prefixes.setdefault(
-            storage_id(staging_storage), (staging_storage, set())
+            physical_storage_id(staging_storage), (staging_storage, set())
         )
         if staging_path not in staging[1]:
             self._cleanup_prefix(staging_storage, staging_path)
             staging[1].add(staging_path)
 
         entries: dict[str, CopyEntry] = {}
-        remote_paths = self._layout.get_cloud_storage_metadata_remote_paths(
-            backup.get_sanitized_name(),
-            disk_name,
-            backup.cloud_storage.compressed,
-            desired_tables,
-        )
         for remote_path in remote_paths:
-            for file_name, data in self._layout.get_cloud_storage_metadata_files(
+            for file_name, data in self._layout.read_cloud_storage_metadata_archive(
                 backup, remote_path
             ):
                 if os.path.basename(file_name) == FROZEN_METADATA_FNAME:
@@ -104,11 +223,11 @@ class CloudStorageDecryption:
                     )
                     previous = entries.setdefault(entry.dst_path, entry)
                     if (
-                        storage_id(previous.src_storage),
+                        physical_storage_id(previous.src_storage),
                         previous.src_path,
                         previous.size,
                     ) != (
-                        storage_id(entry.src_storage),
+                        physical_storage_id(entry.src_storage),
                         entry.src_path,
                         entry.size,
                     ):
@@ -134,14 +253,37 @@ class CloudStorageDecryption:
     def _cleanup_prefix(storage: dict, prefix: str) -> None:
         """Remove all objects under one exclusive staging prefix."""
         engine = get_storage_engine(storage)
-        paths = engine.list_dir(prefix, recursive=True, absolute=True)
+        planned = None
+        confirmed = 0
+        try:
+            paths = engine.list_dir(prefix, recursive=True, absolute=True)
+            planned = len(paths)
+            logging.info(
+                "Plaintext staging cleanup planned: bucket={}, prefix={}, planned={}",
+                storage["credentials"]["bucket"],
+                prefix,
+                planned,
+            )
+            for count in delete_key_batches(
+                engine, paths, storage["bulk_delete_chunk_size"]
+            ):
+                confirmed += count
+        except (Exception, TerminatingSignal):
+            logging.error(
+                "Plaintext staging cleanup failed: bucket={}, prefix={}, confirmed={}, planned={}; "
+                "plaintext may remain; retry cleanup of this staging location",
+                storage["credentials"]["bucket"],
+                prefix,
+                confirmed,
+                planned,
+            )
+            raise
         logging.info(
-            "Removing {} decrypted cloud storage staging objects from {}",
-            len(paths),
+            "Plaintext staging cleanup completed: bucket={}, prefix={}, confirmed={}",
+            storage["credentials"]["bucket"],
             prefix,
+            confirmed,
         )
-        for batch in chunked(paths, storage["bulk_delete_chunk_size"]):
-            engine.delete_files(batch)
 
     def _decrypt_entries(
         self, entries: dict[str, CopyEntry], disk_name: str, keep_going: bool
@@ -223,13 +365,14 @@ class CloudStorageDecryption:
                 ) from e
 
 
+# pylint: disable=too-many-locals
 def resolve_decryption_staging(
     config: Config | dict,
     source_storage: dict,
     source_path: str,
     destination_disk: dict,
 ) -> tuple[dict, str]:
-    """Return storage and key prefix for plaintext cloud storage objects."""
+    """Resolve the staging root before allocating paths for a multi-owner restore."""
     staging_config = config["restore"]["cloud_storage"]["decryption_staging"]
     disk_location = get_s3_disk_location(destination_disk)
     if disk_location is None:
@@ -287,30 +430,30 @@ def resolve_decryption_staging(
     configured_path = staging_config.get("path")
     if configured_path is None:
         staging_path = source_path
-        if _same_storage(source_storage, storage):
+        if physical_storage_id(source_storage) == physical_storage_id(storage):
             staging_path = f"{source_path}{DEFAULT_DECRYPTED_SUFFIX}"
     else:
         staging_path = _normalize_prefix(configured_path)
 
-    if not staging_path:
-        raise ConfigurationError("Decryption staging path must not be the bucket root")
-    if _same_storage(source_storage, storage) and _prefixes_overlap(
-        source_path, staging_path
-    ):
-        raise ConfigurationError(
-            "Decryption staging path must not overlap encrypted cloud storage path"
-        )
+    validate_staging_sources(storage, staging_path, [(source_storage, source_path)])
     return storage, staging_path
 
 
-def _same_storage(first: dict, second: dict) -> bool:
-    first_id = storage_id(first)
-    second_id = storage_id(second)
-    return (
-        first_id[0] == second_id[0]
-        and str(first_id[1]).rstrip("/") == str(second_id[1]).rstrip("/")
-        and first_id[2] == second_id[2]
-    )
+def validate_staging_sources(
+    staging: dict, path: str, sources: Sequence[tuple[dict, str]]
+) -> None:
+    """Reject staging that overlaps any protected data on the same S3 service."""
+    path = _normalize_prefix(path)
+    if not path:
+        raise ConfigurationError("Decryption staging path must not be the bucket root")
+    if any(
+        physical_storage_id(storage) == physical_storage_id(staging)
+        and prefixes_overlap(_normalize_prefix(source), path)
+        for storage, source in sources
+    ):
+        raise ConfigurationError(
+            "Decryption staging path must not overlap cloud storage source paths"
+        )
 
 
 def _normalize_prefix(path: str) -> str:
@@ -318,16 +461,6 @@ def _normalize_prefix(path: str) -> str:
     if any(part in (".", "..") for part in prefix.split("/")):
         raise ConfigurationError(f'Unsafe decryption staging path "{path}"')
     return prefix
-
-
-def _prefixes_overlap(first: str, second: str) -> bool:
-    return (
-        not first
-        or not second
-        or first == second
-        or first.startswith(f"{second}/")
-        or second.startswith(f"{first}/")
-    )
 
 
 def _object_relative_key(key: str, source_path: str, full_key: bool) -> str:

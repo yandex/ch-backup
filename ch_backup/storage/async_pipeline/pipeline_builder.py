@@ -23,7 +23,7 @@ from ch_backup.storage.async_pipeline.restore import local_restore_options
 from ch_backup.storage.async_pipeline.stages import (
     ChunkingStage,
     CollectDataStage,
-    CompleteMultipartUploadStage,
+    CompleteStorageUploadStage,
     CompressStage,
     DecompressStage,
     DecryptStage,
@@ -305,7 +305,7 @@ class PipelineBuilder:
                 workers=stage_config["uploading_threads"],
             ),
             thread_map(
-                CompleteMultipartUploadStage(stage_config, storage, remote_path),
+                CompleteStorageUploadStage(stage_config, storage, remote_path),
                 maxsize=queue_size,
             ),
         ]
@@ -345,7 +345,11 @@ class PipelineBuilder:
         return self
 
     def build_download_storage_stage(
-        self, remote_path: str, storage_config: dict | None = None
+        self,
+        remote_path: str,
+        storage_config: dict | None = None,
+        *,
+        expected_size: int | None = None,
     ) -> "PipelineBuilder":
         """
         Build downloading from storage stage.
@@ -362,6 +366,7 @@ class PipelineBuilder:
                     stage_config,
                     storage,
                     remote_path,
+                    expected_size,
                     range_size=self._restore_options.get("download_range_size", 0),
                 ),
                 maxsize=queue_size,

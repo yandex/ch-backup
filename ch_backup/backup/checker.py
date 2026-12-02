@@ -17,6 +17,7 @@ from ch_backup import logging
 from ch_backup.backup.checker_archive import (
     CloudFile,
     LegacyDisk,
+    cloud_table_paths,
     files_of_parts,
     read_legacy_files,
 )
@@ -51,7 +52,7 @@ from ch_backup.exceptions import (
 )
 from ch_backup.storage.engine import get_storage_engine
 from ch_backup.storage.engine.s3 import S3RetryingError
-from ch_backup.util import escape_metadata_file_name, list_dir_files, scan_dir_files
+from ch_backup.util import list_dir_files, scan_dir_files
 
 
 class BackupCheckResult(NamedTuple):
@@ -632,11 +633,8 @@ class BackupChecker:
     ) -> dict[str, dict[str, CloudFile]]:
         """Find the archive restore reads and return its parsed part files."""
         layout = self._layout()
-        remote_paths = layout.get_cloud_storage_metadata_remote_paths(
-            backup.get_sanitized_name(),
-            key.item,
-            backup.cloud_storage.compressed,
-            [obj["table"]],
+        remote_paths = layout.list_restore_metadata_archives(
+            backup, key.item, [obj["table"]]
         )
         legacy_path = layout.get_legacy_disk_metadata_path(
             backup.get_sanitized_name(), key.item, backup.cloud_storage.compressed
@@ -654,7 +652,7 @@ class BackupChecker:
             files = [
                 entry
                 for remote_path in remote_paths
-                for entry in layout.get_cloud_storage_metadata_files(
+                for entry in layout.read_cloud_storage_metadata_archive(
                     backup, remote_path
                 )
             ]
@@ -843,19 +841,6 @@ def _missing(names: list[str], statements: list[tuple[str, str]]) -> list[str]:
     )
 
 
-def _table_paths(table: TableMetadata) -> set[str]:
-    """
-    Return possible paths of a table on disk, as ClickHouse lays them out.
-    """
-    paths = {
-        f"data/{escape_metadata_file_name(table.database)}/"
-        f"{escape_metadata_file_name(table.name)}"
-    }
-    if table.uuid:
-        paths.add(f"store/{table.uuid[:3]}/{table.uuid}")
-    return paths
-
-
 def _differing_files(
     found: Mapping[str, Mapping[str, object]],
     files_of_backups: Iterable[dict[str, tuple[str, ...]]],
@@ -942,7 +927,7 @@ def _entries(backup: BackupMetadata) -> list[tuple]:
     """
     entries = []
     for table in backup.get_tables():
-        table_paths = _table_paths(table)
+        table_paths = cloud_table_paths(table)
         for part in table.get_parts():
             valid = (
                 isinstance(part.checksum, str),

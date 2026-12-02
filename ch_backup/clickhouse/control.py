@@ -1221,39 +1221,49 @@ class ClickhouseCTL:
         self._ch_client.query(entity_statement, sensitive=True)
 
     def create_table(self, table: Table) -> None:
-        """Restore a table. ClickHouse 26.11 validates the SELECT on full MV ATTACH.
+        """
+        Restore table.
 
-        Only UNIQUE KEY tables need the experimental setting on builds supporting it.
+        A UNIQUE KEY table needs the experimental setting, which ClickHouse checks
+        for CREATE but not for ATTACH. The setting goes per query rather than into
+        the session, because builds without the clause do not have it.
+
+        Materialized views relax SELECT validation only after a missing dependency
+        error, so valid views work with profiles that prohibit changing the setting.
         """
         settings = (
-            {"allow_experimental_unique_key": 1} if table.has_unique_key() else None
+            {"allow_experimental_unique_key": 1} if table.has_unique_key() else {}
         )
         try:
             self._ch_client.query(
                 table.create_statement, settings=settings, sensitive=True
             )
-        except ClickhouseError as err:
+            return
+        except ClickhouseError as error:
             if not (
                 table.is_materialized_view()
-                and table.create_statement.startswith("ATTACH MATERIALIZED VIEW ")
-                and self.ch_version_ge("26.11")
-                and err.server_message.startswith(
-                    "Code: 60. DB::Exception: Unknown table expression identifier "
-                )
-                and "allow_materialized_view_with_bad_select"
-                not in self._ch_client.settings
+                and self.ch_version_ge("24.9")
+                and error.has_error_name("UNKNOWN_TABLE", "UNKNOWN_IDENTIFIER")
             ):
                 raise
-            logging.warning(
-                "Restoring materialized view {}.{} with an unresolved SELECT source",
-                table.database,
-                table.name,
-            )
+
+        # Valid views must not require permission to relax SELECT validation.
+        try:
             self._ch_client.query(
                 table.create_statement,
-                settings={"allow_materialized_view_with_bad_select": 1},
+                settings={**settings, "allow_materialized_view_with_bad_select": 1},
                 sensitive=True,
             )
+        except ClickhouseError as error:
+            if not error.has_error_name("SETTING_CONSTRAINT_VIOLATION"):
+                raise
+            message = (
+                "Restoring a materialized view with missing source tables or "
+                "columns requires allow_materialized_view_with_bad_select=1, "
+                "which is prohibited by ClickHouse settings constraints"
+            )
+            logging.error(message)
+            raise ClickhouseBackupError(message) from error
 
     def restore_replica(self, table: Table) -> None:
         """

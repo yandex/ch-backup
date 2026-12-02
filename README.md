@@ -391,7 +391,7 @@ Behavior and limitations:
   encryption of data and schema. DDL, access control, named collections and UDF definitions
   retain their encryption. The public JSON exposes names, paths, sizes, checksums, deduplication
   links, labels and failure messages; do not put secrets in labels.
-- Backup data is copied as is, without decryption. New backups can be copied with
+- By default, backup data is copied as is, without decryption. New backups can be copied with
   `encryption.type=nacl` and no `encryption.key` configured on either side. Encryption settings
   (`encryption.type`, `encryption.chunk_size`, and keys when provided) and `compression.type`
   must match between the copy configs. Restore still needs the original encryption key.
@@ -402,6 +402,25 @@ Behavior and limitations:
   the file list in the selected backup without reading the owner's metadata.
   To start an independent series of keyless-copyable backups,
   set `backup.deduplication_start_time` to the beginning of the series when enabling the new format.
+- To export a backup under a new key, set `copy.reencrypt: true` in the target config
+  or pass `--target-config-parameter copy.reencrypt true`. Use NaCl on both sides
+  with different keys, the same chunk size and the same compression type. The
+  target's cloud data encryption must use the target backup key, type and chunk size.
+  Export requires an encrypted source backup and encrypted local, linked and detached parts.
+  Disk metadata archives retain their own source encryption flag. Cold data objects are
+  encrypted with the target key. Already encrypted cold objects and detached parts on
+  object-storage disks are unsupported. Before creating target backup metadata, the export
+  checks that the backup prefix and any external cold prefix used in that run are empty.
+- For a staged export, run `--scope files` first. After it succeeds, the original
+  backup files and source backup key are no longer needed by this export. The subsequent
+  `--scope cloud_storage` run resumes the export and can overwrite matching keys. Choose
+  an empty cold prefix for this stage and keep it dedicated to the export on retries.
+  Keep the original disk objects and their read credentials until
+  `--scope cloud_storage` succeeds and the destination backup reaches `created`.
+  Restore uses the target key. Exported cold objects are encrypted, so restore
+  uses `restore.cloud_storage.decryption_staging`; in-place cloud restore is unavailable.
+  A subsequent ordinary copy preserves the export's encryption metadata and key
+  and materializes its dependencies without deduplicating against target backups.
 - `copy.server_side_copy_mode` selects `strict`, `auto` (the default) or `disabled`. In `auto`, objects are copied
   on the server side if both buckets belong to the same S3 service and are accessible with the same
   credentials; otherwise, data is streamed through ch-backup. `disabled` always streams objects.
@@ -411,7 +430,7 @@ Behavior and limitations:
 - `copy.server_side_copy_mode: strict` forbids streaming objects through ch-backup. If an object cannot
   be copied on the server side, it is reported as failed; `--keep-going` continues independent
   objects and backups, but the command still exits with an error. The mode is incompatible with
-  `copy.cloud_storage.encrypt_data=true`. Already encrypted objects can be copied unchanged.
+  both `copy.cloud_storage.encrypt_data=true` and `copy.reencrypt=true`. Already encrypted objects can be copied unchanged.
   Reading, rewriting and publishing backup metadata still uses ch-backup.
 - The copy becomes valid (gets the state `created`) only after all its data is copied. If copying is
   interrupted, the copy remains in the state `creating` or `failed`, and the next run of the command
@@ -424,11 +443,11 @@ Behavior and limitations:
   objects. Other objects are overwritten. If the target listing or a context file cannot be read, the
   affected objects are copied again. `objects_skipped` in the report counts skipped objects. Before
   copying, resuming holds the listing of the target backup in memory, comparable to the object plan.
-  `--no-resume` (or `copy.resume: false`) ignores records of previous runs and overwrites all objects;
+  For an unfinished backup, `--no-resume` (or `copy.resume: false`) ignores records of previous runs and copies all selected objects;
   the run still records confirmed copies, so an interrupted run should be repeated with `--no-resume`
   to overwrite every object.
   The context is not copied with the backup and is deleted together with it.
-  Completed backups are skipped.
+  Both modes skip completed backups.
   When a linked part has already been materialized in a successfully copied backup, subsequent
   backups reuse that copy, including mutation-renamed parts and full cloud-storage backups.
 - Copying consists of two scopes: `files` copies files of the backup, `cloud_storage` copies data
@@ -480,24 +499,32 @@ Behavior and limitations:
   the scope becomes `failed`; the next run of the scope copies only unconfirmed objects. The list is
   rewritten by each run of the scope in which objects fail and removed once the scope completes.
   Disk metadata that cannot be planned is not copied, so it never overwrites rewritten disk
-  metadata; a later run copies it. Copy scopes of one backup one after another: the local lock
-  serializes runs on one host, runs on different hosts require `lock.zk_flock`.
+  metadata; a later run copies it. Run copy scopes of one backup sequentially. Matching local file
+  locks serialize runs on one host; runs on different hosts require matching ZooKeeper locks.
 - Copy acquires the configured source and target locks through completion, including retries and
   failure cleanup. To coordinate copy with delete and purge across processes, enable `lock.zk_flock`
   and use the same ZooKeeper ensemble and lock path for every operation on the respective storage.
   Locking remains optional for ordinary operations; local file locks are exclusive.
+  Without this coordination, do not run copy concurrently with delete or purge on the same storage.
 - Set `multiprocessing.metadata_read_threads` in the target configuration to control parallel
   source and target light-metadata reads at copy startup (default: `4`, positive integer).
   Each batch holds at most this many reads; set `1` for sequential reading.
-- `multiprocessing.full_metadata_read_threads` in the target configuration controls
-  full-metadata prefetch for `copy.deduplication_age_limit` (default: `2`). The limit includes
-  the candidate being indexed and queued reads; indexing remains sequential. Set `1` for
-  sequential loading. Increasing it retains more full metadata in memory.
+- Set `multiprocessing.full_metadata_read_threads` to control concurrent full-metadata reads
+  for copy deduplication (default: `2`). Copy uses the target configuration.
+  Use `1` for sequential reads. Higher values can reduce waiting but retain more metadata.
 - By default, deduplicated data parts of the backup are stored in older backups. If such a backup is already
   present in the target storage, the deduplication link is kept. A link to a local part is also kept
   if the copy of that backup is not completed but already holds files of the part, e.g. after its
   scope `files`, as deduplication of new backups does. Otherwise, the data part is copied
   into the copied backup. `--all` copies older backups first, so deduplication is kept in the target storage.
+- With a positive target `copy.deduplication_age_limit`, cloud copy can discover a matching
+  part in a completed target backup within that window. Both source references and encryption
+  settings must match. With the default zero window, copy still honors usable source links.
+  Changing the key, algorithm, or chunk size requires another copy. Keep old keys while backups
+  still reference the old encrypted data. Restore does not support multiple keys in one backup.
+- Copy skips a completed backup even with `--no-resume`. If B links to A, copying A
+  again preserves the objects, disk archives, and encryption settings that B needs.
+  To keep a second representation of A, copy it to a separate backup destination.
 - Set `copy.deduplication_age_limit: {days: 90}` in the target configuration to enable an
   independent deduplication window for active parts on local disks. The default `{days: 0}`
   disables this additional lookup; a zero duration keeps the existing source-link behavior.
@@ -522,7 +549,7 @@ Behavior and limitations:
   The index retains a fixed-size fingerprint of each file list instead of its file names.
   Loading a candidate still requires memory proportional to that backup's full metadata.
   Existing completed copies are skipped and existing duplicates are not compacted.
-  Cloud-storage and detached parts retain their existing behavior. Restore uses the existing
+  Detached parts are outside the window. Restore uses the existing
   link format; delete and purge preserve referenced parts in partially deleted owners until
   the references are removed, even when an owner is outside the deduplication window.
 - Full cloud-storage backups created with `--copy-cloud-storage-data` keep their data in the backup
@@ -532,6 +559,9 @@ Behavior and limitations:
 - Backups without `--copy-cloud-storage-data` reference objects in the bucket of the S3 disk. These
   objects are copied to the bucket set with `--target-cloud-storage-bucket` under
   `<--target-cloud-storage-path>/<backup name>/`, so the copy doesn't depend on the source cluster.
+  When both destinations use the same S3 bucket and endpoint, set the cloud target path and
+  the target `backup.path_root` to separate prefixes, such as `cloud-data/` and `backups/`.
+  Copy rejects equal or nested prefixes because deleting a backup recursively removes its directory.
   The location of the source objects is taken from ClickHouse configuration of the disk (so the command
   should be run on a host of the source cluster), or it can be set with `--cloud-storage-source-bucket` and
   `--cloud-storage-source-path`. Credentials can be overridden in the `copy.cloud_storage` config section.
@@ -553,9 +583,12 @@ Behavior and limitations:
   creating the temporary ClickHouse disk. By default staging uses the destination disk's
   endpoint, bucket and credentials; disks without static credentials use the storage SDK's
   normal environment/provider chain. Overriding the staging endpoint or bucket requires both
-  `access_key_id` and `secret_access_key`. The staging path is exclusive to one restore and must
-  not overlap the encrypted source prefix in the same bucket, because ch-backup removes everything
-  below it before and after restore. Reserve staging capacity for the full restored cloud-storage
+  `access_key_id` and `secret_access_key`.
+  Restore clears the default staging directory before and after use. A configured path or a default
+  shared by several owner/disk pairs gets a separate subdirectory per pair. Each staging root must
+  be disjoint from all selected encrypted sources on the same storage. Serialize restores that use
+  overlapping staging directories.
+  Reserve staging capacity for the full restored cloud-storage
   data volume. Decryption and downloading disk metadata a second time make this restore slower than
   an unencrypted cloud-data restore.
   To use a separate worker, provide source endpoint, bucket, path and credentials explicitly;
@@ -572,11 +605,12 @@ Behavior and limitations:
   For version-5 metadata containing full object keys, a source path override replaces the original
   prefix from stored source metadata or disk configuration. Copy fails before writing if that prefix
   is unknown or a key is outside it. Without a path override, full keys are read as stored.
-  Restore of the copy uses the copied objects by default; they must be accessible with credentials of the
-  object storage disk of the host where the backup is restored. Note that these objects are not removed
-  when the copy is deleted, and they're stored for each copied backup separately.
-  Restore preserves the HTTP/HTTPS scheme of the stored endpoint. Its `--cloud-storage-source-endpoint`
-  option accepts a full HTTP(S) URL or `host[:port]`; the latter uses the original disk's scheme.
+  Restore of the copy uses its recorded objects with credentials from the destination host's object storage disk.
+  A recorded endpoint must match a configured disk or backup-storage endpoint. To use another endpoint,
+  set `--cloud-storage-source-endpoint` explicitly. A null endpoint selects the AWS default.
+  Restore preserves the selected endpoint's scheme. The override accepts an HTTP(S) URL
+  or `host[:port]`, which uses the original disk's scheme.
+  In-place restore is unsupported for copied cloud data: later backup cleanup could delete objects still used by live tables.
 - ClickHouse 26.8+ SQL-defined HTTP handlers are included in full backups; use `--http-handlers` with backup
   or restore handlers only.
   Export requires `SHOW HANDLERS`, `SELECT ... system.handlers`, and a server setting
@@ -590,6 +624,47 @@ Behavior and limitations:
   target entities are skipped. Parents omitted from the backup must already exist. Replacing
   shared parents or resources can affect other entities. Type conflicts and server restrictions
   abort restore; concurrent workload/resource DDL is unsupported.
+
+### Cleaning up copied cloud data
+
+By default, deleting a copy retains its external cloud objects. To reclaim unreferenced copied
+objects, run these commands with a configuration for the **target backup storage**:
+
+```bash
+# Delete one copy and its unreferenced external objects.
+ch-backup -c target.conf delete BACKUP --delete-cloud-storage-data
+
+# Apply retention rules and clean up unreferenced external objects.
+ch-backup -c target.conf purge --delete-cloud-storage-data
+```
+
+If a delta still uses part of a copied backup, explicit cleanup removes the unused
+parts from its disk metadata archives and deletes objects used only by those parts.
+Shared objects remain available for restore. After the last cloud reference is gone,
+cleanup also reclaims uploads recorded by earlier copy attempts. All recorded destinations
+must pass the configured endpoint and bucket checks before deletion starts.
+If an older copy placed external payload under its own backup directory, deletion
+stops before changing the backup: recursive removal there could erase unrelated
+objects. Cleanup uses backup-storage credentials by default.
+Set `copy.cloud_storage.target` for separate credentials or another endpoint. Encrypted disk metadata
+needs its original key. Metadata writers must be trusted because recorded destinations authorize deletion
+within the credentials' permissions.
+
+Do not run copy concurrently with cleanup unless both use matching ZooKeeper locks or external serialization.
+An unreadable or pending-deletion target stops external cleanup before changes, even with
+`--delete-unreadable`; recover those targets separately. A bad metadata archive also stops the batch. A storage failure can leave partial progress.
+Correct the reported problem and repeat the command. Retained metadata lets cleanup retry safely.
+
+### Inspecting cloud copy and cleanup
+
+Add `--report-path report.json` to a `copy` command to retain its result, including on failure.
+If the final metadata write loses its response, inspect the target with `show BACKUP --pretty`.
+
+`cloud_parts_reused` counts planned reuse. `objects_skipped` counts transfers confirmed by resume.
+Cleanup logs distinguish planned and acknowledged deletions. These counts do not measure reclaimed storage.
+A staging-cleanup ERROR can mean plaintext remains. Check the reported staging location after resolving the cleanup error.
+
+For the reasons behind these rules, see [Cloud copy and cleanup](docs/cloud-storage.md).
 
 ### Backup targets in configuration
 
