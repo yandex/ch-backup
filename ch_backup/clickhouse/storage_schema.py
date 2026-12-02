@@ -147,7 +147,7 @@ def _remove_disk_setting(storage: str) -> tuple[str, str | None]:
         return storage, None
     start, values_start = settings
     values = storage[values_start:]
-    surface = _top_level_sql(values)
+    surface = top_level_sql(values)
     # Only top-level commas separate settings: quoted names and nested values can
     # contain commas too. Rejoin retained fragments to handle first/last entries.
     ends = [comma.start() for comma in re.finditer(",", surface)] + [len(values)]
@@ -185,7 +185,7 @@ def _remove_disk_setting(storage: str) -> tuple[str, str | None]:
 def _replace_missing_policy(
     storage: str, policies: dict[str, StoragePolicy], default_policy: str
 ) -> tuple[str, StoragePolicy, str]:
-    surface = _top_level_sql(storage)
+    surface = top_level_sql(storage)
     settings = next(
         (end for name, _, end in _storage_clauses(storage) if name == "SETTINGS"),
         None,
@@ -249,7 +249,7 @@ def _storage_clauses(sql: str) -> list[tuple[str, int, int]]:
     is an identifier, not a clause. Quoted values and nested expressions count as
     operands while comments remain whitespace; all offsets refer to the input.
     """
-    tokens = list(re.finditer(r"\w+|[^\s]", _top_level_sql(sql, keep_atoms=True)))
+    tokens = list(re.finditer(r"\w+|[^\s]", top_level_sql(sql, keep_atoms=True)))
     clauses = []
     expect_operand = False
     index = 0
@@ -306,7 +306,7 @@ def remove_unavailable_move_ttls(
     Commas inside expressions and quoted text are hidden. GROUP BY keys and SET
     assignments may also contain top-level commas; those fragments stay untouched.
     """
-    surface = _top_level_sql(ttl)
+    surface = top_level_sql(ttl)
     # Split only at visible commas. A fragment may be a GROUP BY key or SET
     # assignment, so retain it verbatim unless it contains an unavailable MOVE.
     ends = [comma.start() for comma in re.finditer(",", surface)] + [len(ttl)]
@@ -349,7 +349,7 @@ def find_merge_tree_engine(statement: str) -> re.Match[str] | None:
     """Locate the table engine, ignoring column expressions and a view's SELECT."""
     before_select = re.split(
         r"\bAS\s+(?:SELECT|WITH)\b",
-        _top_level_sql(statement),
+        top_level_sql(statement),
         maxsplit=1,
         flags=re.IGNORECASE,
     )[0]
@@ -380,7 +380,7 @@ def _without_comments(sql: str) -> str:
     )
 
 
-def _top_level_sql(sql: str, keep_atoms: bool = False) -> str:
+def top_level_sql(sql: str, keep_atoms: bool = False) -> str:
     """Hide quoted text, comments and bracket contents, preserving source offsets.
 
     For example, ``TTL if(x IN (1, 2), d, e) TO DISK 'cold'`` becomes

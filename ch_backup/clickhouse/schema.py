@@ -5,6 +5,7 @@ Utilities for schema manipulation.
 import re
 
 from ch_backup import logging
+from ch_backup.clickhouse.ddl import CreateQuery
 from ch_backup.clickhouse.models import Database, Table
 from ch_backup.clickhouse.storage_schema import find_merge_tree_engine
 from ch_backup.util import escape, sql_string_literal
@@ -14,14 +15,14 @@ def to_attach_query(create_query: str) -> str:
     """
     Convert CREATE table query to ATTACH one.
     """
-    return re.sub("^CREATE", "ATTACH", create_query)
+    return CreateQuery(create_query).with_command("ATTACH").sql()
 
 
 def to_create_query(create_query: str) -> str:
     """
     Convert CREATE table query to ATTACH one.
     """
-    return re.sub("^ATTACH", "CREATE", create_query)
+    return CreateQuery(create_query).with_command("CREATE").sql()
 
 
 def rewrite_table_schema(
@@ -77,14 +78,17 @@ def rewrite_table_schema(
                 f"{create_statement[end:]}"
             )
 
-    if add_uuid:
-        _add_uuid(table, inner_uuid)
-
-    table.create_statement = re.sub(
-        f"(?P<create>CREATE|ATTACH)\\s+(?P<type>TABLE|(\\S+\\s+)?VIEW|DICTIONARY)\\s+(_|`?{escape(table.name, regex=True)}`?)\\s+",
-        f"\\g<create> \\g<type> `{escape(table.database)}`.`{escape(table.name)}` ",
-        table.create_statement,
+    query = CreateQuery(table.create_statement)
+    if add_uuid and table.uuid:
+        query = query.with_uuid_if_missing(
+            table.uuid, inner_uuid=inner_uuid if table.is_view() else None
+        )
+    target = (
+        None
+        if query.is_qualified
+        else f"`{escape(table.database)}`.`{escape(table.name)}`"
     )
+    table.create_statement = query.sql(target=target)
 
 
 def rewrite_database_schema(
@@ -115,35 +119,6 @@ def rewrite_database_schema(
     return re.sub(
         r"CREATE\s+DATABASE\s+_\s", f"CREATE DATABASE `{escape(db.name)}` ", db_sql
     )
-
-
-def _add_uuid(table: Table, inner_uuid: str = None) -> None:
-    mach_uuid = re.search(
-        r"UUID '\w{8}-\w{4}-\w{4}-\w{4}-\w{12}'", table.create_statement
-    )
-    if mach_uuid is not None:
-        logging.info(
-            "UUID already present in table schema."
-            f" Metadata UUID is {table.uuid}. return without adding UUID"
-        )
-        return
-    if table.is_view():
-        inner_uuid_clause = f"TO INNER UUID '{inner_uuid}'" if inner_uuid else ""
-        table.create_statement = re.sub(
-            f"^(?P<statement>CREATE|ATTACH) (?P<view_type>((MATERIALIZED|LIVE) )?VIEW) "
-            f"(?P<view_name>`?{escape(table.database, regex=True)}`?.`?{escape(table.name, regex=True)}`?) ",
-            f"\\g<statement> \\g<view_type> \\g<view_name> UUID '{table.uuid}' {inner_uuid_clause} ",
-            table.create_statement,
-        )
-    else:
-        # CREATE TABLE <db-name>.<table-name> $ (...)
-        # UUID clause is inserted to $ place.
-        table.create_statement = re.sub(
-            r"(?P<statement>CREATE|ATTACH) (?P<type>\S*) "
-            r"(?P<table_name>(`[^`]*`\.`[^`]*`|\S+\.\S+|`[^`]*`\.\S+|\S+\.`[^`]*`))",
-            f"\\g<statement> \\g<type> \\g<table_name> UUID '{table.uuid}'",
-            table.create_statement,
-        )
 
 
 def embedded_schema_db_sql(db: Database) -> str:
