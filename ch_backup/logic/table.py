@@ -1815,40 +1815,6 @@ class TableBackup(BackupManager):
         logging.info("Restoring tables data")
         journal = context.restore_context
 
-        def downloaded(
-            attempts: dict[str, Progress],
-            ready_parts: list[tuple[PartMetadata, Progress]],
-            part: PartMetadata,
-        ) -> None:
-            """Queue only the first successful publication by this download attempt."""
-            previous = attempts[part.name]
-            ready = Progress(PartState.DOWNLOADED, previous.attempt)
-            if journal.transition(part, previous, ready):
-                ready_parts.append((part, ready))
-
-        def download_failed(
-            attempts: dict[str, Progress], part: PartMetadata, error: BaseException
-        ) -> None:
-            """Save the failure only while this attempt owns the download."""
-            if not isinstance(error, Exception):
-                return
-            if isinstance(error, sqlite3.Error):
-                raise error
-            previous = attempts[part.name]
-            if journal.transition(
-                part,
-                previous,
-                Progress(PartState.INVALID, previous.attempt),
-                repr(error),
-            ):
-                logging.warning(
-                    "Restoring part {} of {}.{} failed: {}",
-                    part.name,
-                    part.database,
-                    part.table,
-                    error,
-                )
-
         for table_meta in tables:
             cloud_storage_parts = []
             try:
@@ -1898,17 +1864,56 @@ class TableBackup(BackupManager):
                 journal.bind(
                     table.database, table.name, journal.scope, table_generation(table)
                 )
-                attach_parts: list[tuple[PartMetadata, Progress]] = []
-                downloading: dict[str, Progress] = {}
+                attach_parts: list[PartMetadata] = []
+                attempts: dict[str, Progress] = {}
 
-                on_success = partial(downloaded, downloading, attach_parts)
-                on_error = partial(download_failed, downloading)
+                def queue_downloaded(
+                    attempts: dict[str, Progress],
+                    ready: list[PartMetadata],
+                    part: PartMetadata,
+                ) -> None:
+                    """Queue the part only after its current download commits."""
+                    previous = attempts[part.name]
+                    if journal.transition(
+                        part, previous, Progress(PartState.DOWNLOADED, previous.attempt)
+                    ):
+                        ready.append(part)
+
+                def fail_download(
+                    attempts: dict[str, Progress],
+                    part: PartMetadata,
+                    error: BaseException,
+                ) -> None:
+                    """Ignore duplicate or superseded download failures."""
+                    if not isinstance(error, Exception):
+                        return
+                    if isinstance(error, sqlite3.Error):
+                        raise error
+                    previous = attempts[part.name]
+                    if not journal.transition(
+                        part,
+                        previous,
+                        Progress(PartState.INVALID, previous.attempt),
+                        repr(error),
+                    ):
+                        return
+                    logging.warning(
+                        'Restoring part {} of "{}"."{}" from backup {} failed: {}',
+                        part.name,
+                        part.database,
+                        part.table,
+                        context.backup_meta.name,
+                        repr(error),
+                    )
+
+                downloaded = partial(queue_downloaded, attempts, attach_parts)
+                download_failed = partial(fail_download, attempts)
                 local_parts = LocalPartRestorer(
                     context.backup_layout,
                     context.backup_meta,
                     keep_going=keep_going,
-                    on_success=on_success,
-                    on_error=on_error,
+                    on_success=downloaded,
+                    on_error=download_failed,
                 )
                 for data_path, disk in table.paths_with_disks:
                     if disk.type == "local":
@@ -1918,32 +1923,47 @@ class TableBackup(BackupManager):
                     cloud = part.disk_name in context.backup_meta.cloud_storage.disks
                     if previous and previous.state == PartState.RESTORED:
                         if cloud:
+                            # Retry marker cleanup if the previous invocation stopped
+                            # after persisting RESTORED but before removing the marker.
                             disks.remove_part_copy_marker(table, part)
+                        logging.debug(
+                            f"{table.database}.{table.name} part {part.name} already restored, skipping it"
+                        )
                         continue
                     if previous and previous.state == PartState.ATTACHING:
                         raise ClickhouseBackupError(
                             f"Unresolved ATTACH for {part.name}, query_id={previous.attempt}"
                         )
                     if cloud and skip_cloud_storage:
+                        logging.debug(
+                            f"Skipping restoring of {table.database}.{table.name} part {part.name} "
+                            "on cloud storage because of --skip-cloud-storage flag"
+                        )
                         continue
                     if previous and previous.state == PartState.DOWNLOADED and cloud:
-                        attach_parts.append((part, previous))
+                        logging.debug(
+                            f"{table.database}.{table.name} part {part.name} already downloaded, only attach it"
+                        )
+                        attempts[part.name] = previous
+                        attach_parts.append(part)
                         continue
-                    downloading[part.name] = journal.start(
+                    attempts[part.name] = journal.start(
                         part, previous, PartState.NOT_DOWNLOADED
                     )
                     if cloud:
                         cloud_storage_parts.append((table, part))
                         continue
                     try:
-                        destination = context.ch_ctl.get_detached_part_path(
+                        # Keep the backup part's identity for download; only
+                        # its local destination changes with the target policy.
+                        fs_part_path = context.ch_ctl.get_detached_part_path(
                             table,
                             restore_disk_name(table, part.disk_name, storage_disks),
                             part.name,
                         )
-                        local_parts.download(part, destination)
+                        local_parts.download(part, fs_part_path)
                     except Exception as error:
-                        on_error(part, error)
+                        download_failed(part, error)
                         if not keep_going or is_broken_executor(error):
                             raise
                 disks.copy_parts(
@@ -1953,24 +1973,33 @@ class TableBackup(BackupManager):
                         "cloud_storage_restore_workers"
                     ],
                     keep_going,
-                    part_callback=on_success,
-                    on_error=on_error,
+                    part_callback=downloaded,
+                    on_error=download_failed,
                 )
             except BaseException:
                 context.backup_layout.wait(keep_going=True)
                 raise
             local_parts.wait()
-            context.ch_ctl.chown_detached_table_parts(table, journal)
-            for part, ready in sorted(
-                attach_parts, key=lambda item: split_part_name(item[0].name)
-            ):
+
+            context.ch_ctl.chown_detached_table_parts(table, context.restore_context)
+            # Downloads finish out of order, but ATTACH assigns new block
+            # numbers. Preserve the original order for ReplacingMergeTree.
+            attach_parts.sort(key=lambda part: split_part_name(part.name))
+            for part in attach_parts:
+                logging.debug(
+                    'Attaching "{}.{}" part: {}',
+                    table.database,
+                    table.name,
+                    part.name,
+                )
+                ready = Progress(PartState.DOWNLOADED, attempts[part.name].attempt)
                 pending = journal.start(part, ready, PartState.ATTACHING)
                 try:
                     context.ch_ctl.attach_part(table, part.name, pending.attempt)
                 except Exception as error:
-                    reconcile_attach(context, table, part, pending, repr(error))
-                    if journal.progress(part) != Progress(
-                        PartState.RESTORED, pending.attempt
+                    if (
+                        reconcile_attach(context, table, part, pending, repr(error))
+                        != PartState.RESTORED
                     ):
                         continue
                 else:

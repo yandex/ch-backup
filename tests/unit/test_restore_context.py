@@ -487,9 +487,10 @@ def test_protect_materialized_view_inner_table(tmp_path, different, skip_cloud):
     context.ch_ctl.get_tables.return_value = [view]
     context.ch_ctl.get_detached_tables.return_value = []
     context.backup_meta.get_database.return_value.is_atomic.return_value = False
-    context.backup_layout.get_table_create_statements.return_value = [
-        ("view", ddl.replace("db.src", "db.other") if different else ddl)
-    ]
+    read_schema = Mock(
+        return_value=[("view", ddl.replace("db.src", "db.other") if different else ddl)]
+    )
+    context.backup_layout.get_table_create_statements = read_schema
     database = context.backup_meta.get_database.return_value
     database.name = "db"
     database.is_external_db_engine.return_value = False
@@ -512,7 +513,7 @@ def test_protect_materialized_view_inner_table(tmp_path, different, skip_cloud):
         else:
             manager.protect_resume_views(context, views, prepared)
             assert ("db", "view") in journal.resuming
-        context.backup_layout.get_table_create_statements.assert_called_once()
+        read_schema.assert_called_once()
         context.ch_ctl.get_tables.assert_called_once_with(short_query=True)
     assert _row(journal.path, ".inner_id.uuid") == ("restored", "inner", None)
 

@@ -147,9 +147,7 @@ def test_restore_attaches_parts_in_source_order(tmp_path, newest_source):
 
     with journal.open(), ThreadExecPool(3) as pool:
         layout.download_data_part.side_effect = download
-        layout.wait.side_effect = lambda keep_going, **_kwargs: pool.wait_all(
-            keep_going
-        )
+        layout.wait.side_effect = pool.wait_all
         TableBackup._restore_data(context, [table], disks, False, False)
 
     assert [call.args[1] for call in ch_ctl.attach_part.call_args_list] == names

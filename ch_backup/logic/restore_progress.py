@@ -198,7 +198,7 @@ def reconcile_attach(
     part: PartMetadata,
     pending: Progress,
     error: str | None = None,
-) -> None:
+) -> PartState:
     """Change ATTACHING only with affirmative evidence about this exact attempt."""
     journal = context.restore_context
     message = (
@@ -231,3 +231,4 @@ def reconcile_attach(
         raise ClickhouseBackupError(message)
     if not journal.transition(part, pending, new, error):
         raise ClickhouseBackupError(message)
+    return new.state

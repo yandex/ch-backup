@@ -1,4 +1,6 @@
-"""Durable transitions of individual restored parts."""
+"""
+Backup restoring context.
+"""
 
 import json
 import os
@@ -17,7 +19,9 @@ from ch_backup.exceptions import ClickhouseBackupError
 
 
 class PartState(str, Enum):
-    """Last confirmed step of a part."""
+    """
+    Represents status of the data part, during restore.
+    """
 
     NOT_DOWNLOADED = "not_downloaded"
     INVALID = "invalid"
@@ -242,7 +246,9 @@ class RestoreContext:
         return new
 
     def add_failed_chown(self, database: str, table: str, path: str) -> None:
-        """Keep filesystem diagnostics across invocations."""
+        """
+        Save information about failed detached dir chown in context
+        """
         with self._db:
             self._db.execute(
                 "INSERT OR IGNORE INTO path_errors VALUES(?,?,?)",
@@ -251,5 +257,7 @@ class RestoreContext:
         self._chown_failed = True
 
     def has_failed_parts(self) -> bool:
-        """Report only failures observed in this invocation."""
+        """
+        Returns whether some parts failed during this restore invocation.
+        """
         return self._chown_failed or bool(self._failed_parts)

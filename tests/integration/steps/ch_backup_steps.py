@@ -398,5 +398,7 @@ def step_part_restore_state(context, part, database, table, state, node):
             f"table {database}.{table}, part {part}, query_id={attempt}"
             in context.response
         )
+    elif state == "invalid":
+        assert error, error
     elif state != "attaching":
-        assert bool(error) == (state == "invalid"), error
+        assert error is None, error
