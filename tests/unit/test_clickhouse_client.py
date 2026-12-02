@@ -7,7 +7,11 @@ from types import SimpleNamespace
 
 import pytest
 
-from ch_backup.clickhouse.client import ClickhouseClient, ClickhouseErrorNotRetriable
+from ch_backup.clickhouse.client import (
+    ClickhouseClient,
+    ClickhouseError,
+    ClickhouseErrorNotRetriable,
+)
 
 
 @pytest.fixture(name="transport")
@@ -70,3 +74,22 @@ def test_connection_loss_does_not_replay_positional_non_retry_query(transport):
 def test_connection_loss_still_retries_by_default(transport):
     assert transport.client.query("SELECT 1") == {"ok": 1}
     assert transport.received == [b"SELECT 1", b"SELECT 1"]
+
+
+@pytest.mark.parametrize(
+    "names,expected",
+    [
+        (("UNKNOWN_TABLE",), True),
+        (("UNKNOWN_IDENTIFIER", "UNKNOWN_TABLE"), True),
+        (("UNKNOWN",), False),
+        (("SETTING_CONSTRAINT_VIOLATION",), False),
+    ],
+)
+def test_error_name_is_read_from_server_message(names, expected):
+    """Only whole error names from the server response match."""
+    error = ClickhouseError(
+        "Code: 60. ClickHouse query failed; server response hidden",
+        server_message="Code: 60. DB::Exception: Table db.t does not exist. "
+        "(UNKNOWN_TABLE) (version 26.11.5.8 (official build))",
+    )
+    assert error.has_error_name(*names) is expected

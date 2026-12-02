@@ -539,6 +539,7 @@ def test_public_restore_rejects_foreign_state_before_ddl(tmp_path):
     backup = ClickhouseBackup(Config(str(config_file)))
     backup.__dict__["_context"] = context
     context.locker.return_value = nullcontext()
+    context.backup_meta.copy_encryption = None
     context.backup_meta.cloud_storage.source = None
     context.backup_meta.get_tables.return_value = [meta]
     context.backup_meta.get_databases.return_value = ["db"]
@@ -753,3 +754,79 @@ def test_unreachable_node_reports_original_attempt(tmp_path):
             "lost",
         )
     assert _row(journal.path) == ("attaching", "lost", None)
+
+
+@pytest.fixture(name="renamed_part_state")
+def fixture_renamed_part_state(tmp_path):
+    path = tmp_path / "restore.json"
+    config = {"restore_context_path": str(path)}
+    part = PartMetadata(
+        "db",
+        "table",
+        "all_1_1_0_7",
+        "c",
+        1,
+        [],
+        True,
+        link="owner",
+        link_part_name="all_1_1_0",
+    )
+    return path, config, part
+
+
+@pytest.mark.parametrize(
+    "field,value,restored",
+    [
+        ("database", "other", False),
+        ("table", "other", False),
+        ("name", "all_1_1_0", False),
+        ("name", "all_1_1_0_8", False),
+        ("link", "another_owner", True),
+        ("link_part_name", "another_part", True),
+    ],
+)
+def test_restore_progress_follows_requested_address(
+    renamed_part_state, field, value, restored
+):
+    """
+    Save completion for all_1_1_0_7, then reload after changing one address field.
+    A different database, table, or requested name cannot inherit completion.
+    Changing only the owner or stored name preserves completion, because the
+    requested part was already restored.
+    """
+    _, config, part = renamed_part_state
+    context = RestoreContext(config)
+    with context.open():
+        ready = context.start(part, None, PartState.DOWNLOADED)
+        pending = context.start(part, ready, PartState.ATTACHING)
+        assert context.transition(
+            part, pending, Progress(PartState.RESTORED, pending.attempt)
+        )
+    if field in ("link", "link_part_name"):
+        setattr(part.raw_metadata, field, value)
+    else:
+        setattr(part, field, value)
+    with context.open():
+        assert (
+            context.progress(part) == Progress(PartState.RESTORED, pending.attempt)
+        ) is restored
+
+
+def test_renamed_part_retains_attach_error_across_restart(renamed_part_state):
+    """Retry a linked part under its requested name and clear its diagnostic on success."""
+    path, config, part = renamed_part_state
+    journal = RestoreContext(config)
+    with journal.open():
+        ready = journal.start(part, None, PartState.DOWNLOADED)
+        pending = journal.start(part, ready, PartState.ATTACHING)
+        journal.note_attach_error(part, pending, "lost response")
+    with journal.open():
+        assert journal.progress(part) == pending
+        with closing(sqlite3.connect(path)) as db:
+            assert db.execute("SELECT name,state,error FROM parts").fetchall() == [
+                ("all_1_1_0_7", "attaching", "lost response")
+            ]
+        assert journal.transition(
+            part, pending, Progress(PartState.RESTORED, pending.attempt)
+        )
+    assert _row(path, "table") == ("restored", pending.attempt, None)

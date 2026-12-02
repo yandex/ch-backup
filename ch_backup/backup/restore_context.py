@@ -190,7 +190,7 @@ class RestoreContext:
         """Read a part only if its checksum still matches."""
         row = self._db.execute(
             "SELECT state,attempt,checksum FROM parts WHERE db=? AND tbl=? AND name=?",
-            (part.database, part.table, part.name),
+            part.logical_identity,
         ).fetchone()
         if row is None:
             return None
@@ -208,7 +208,7 @@ class RestoreContext:
         error: str | None = None,
     ) -> bool:
         """Commit a compare-and-swap. Only the winning callback schedules further work."""
-        key = (part.database, part.table, part.name, part.checksum)
+        key = (*part.logical_identity, part.checksum)
         with self._db:
             if previous is None:
                 cursor = self._db.execute(
@@ -224,9 +224,9 @@ class RestoreContext:
             changed = cursor.rowcount == 1
         if changed:
             if new.state == PartState.INVALID:
-                self._failed_parts.add((part.database, part.table, part.name))
+                self._failed_parts.add(part.logical_identity)
             elif new.state == PartState.RESTORED:
-                self._failed_parts.discard((part.database, part.table, part.name))
+                self._failed_parts.discard(part.logical_identity)
         return changed
 
     def note_attach_error(
@@ -237,7 +237,7 @@ class RestoreContext:
             self._db.execute(
                 "UPDATE parts SET error=? WHERE db=? AND tbl=? AND name=? AND checksum=? "
                 "AND state=? AND attempt=? AND error IS NULL",
-                (error, part.database, part.table, part.name, part.checksum, *pending),
+                (error, *part.logical_identity, part.checksum, *pending),
             )
 
     def start(

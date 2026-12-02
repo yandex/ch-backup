@@ -22,6 +22,10 @@ class ClickhouseError(Exception):
         super().__init__(message)
         self.server_message = message if server_message is None else server_message
 
+    def has_error_name(self, *names: str) -> bool:
+        """Return True if the server reported one of the named errors."""
+        return any(f"({name})" in self.server_message for name in names)
+
 
 class ClickhouseErrorNotRetriable(ClickhouseError):
     """

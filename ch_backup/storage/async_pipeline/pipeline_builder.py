@@ -20,7 +20,7 @@ from ch_backup.storage.async_pipeline.base_pipeline.map import thread_map
 from ch_backup.storage.async_pipeline.stages import (
     ChunkingStage,
     CollectDataStage,
-    CompleteMultipartUploadStage,
+    CompleteStorageUploadStage,
     CompressStage,
     DecompressStage,
     DecryptStage,
@@ -275,7 +275,7 @@ class PipelineBuilder:
                 workers=stage_config["uploading_threads"],
             ),
             thread_map(
-                CompleteMultipartUploadStage(stage_config, storage, remote_path),
+                CompleteStorageUploadStage(stage_config, storage, remote_path),
                 maxsize=queue_size,
             ),
         ]
@@ -315,7 +315,11 @@ class PipelineBuilder:
         return self
 
     def build_download_storage_stage(
-        self, remote_path: str, storage_config: dict | None = None
+        self,
+        remote_path: str,
+        storage_config: dict | None = None,
+        *,
+        expected_size: int | None = None,
     ) -> "PipelineBuilder":
         """
         Build downloading from storage stage.
@@ -328,7 +332,7 @@ class PipelineBuilder:
 
         self.append(
             thread_input(
-                DownloadStorageStage(stage_config, storage, remote_path),
+                DownloadStorageStage(stage_config, storage, remote_path, expected_size),
                 maxsize=queue_size,
             )
         )

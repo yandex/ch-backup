@@ -126,6 +126,9 @@ class BackupMetadata:
         self.cloud_storage: CloudStorageMetadata = CloudStorageMetadata()
         # Location of the storage the backup was copied from (for backups created by "copy" command).
         self.copied_from: dict | None = None
+        self.files_manifest: dict | None = None
+        self.copy_reencrypted = False
+        self.copy_encryption: dict[str, Any] | None = None
         self.copy_scopes: dict[CopyScope, CopyScopeStatus] = {}
         self.copy_updated_at: datetime | None = None
         self._skipped_data_counts = (0, 0)
@@ -196,13 +199,18 @@ class BackupMetadata:
         meta: dict[str, Any] = {}
         if self.copied_from:
             meta["copied_from"] = self.copied_from
-        if self.copy_scopes or self.copy_updated_at:
+        if self.copy_scopes or self.copy_updated_at or self.copy_encryption is not None:
             meta["copy"] = {
                 "scopes": {
                     scope.value: status.value
                     for scope, status in self.copy_scopes.items()
                 }
             }
+            if self.copy_encryption is not None:
+                meta["copy"]["encryption"] = self.copy_encryption
+                meta["copy"]["reencrypted"] = self.copy_reencrypted
+            if self.files_manifest is not None:
+                meta["copy"]["files_manifest"] = self.files_manifest
             if self.copy_updated_at:
                 meta["copy"]["updated_at"] = self._format_time(self.copy_updated_at)
         data_skipped_tables, incomplete_tables = self.count_skipped_data_tables()
@@ -263,6 +271,10 @@ class BackupMetadata:
         # backup name to obtain the path root that prefixes any source backup.
         path_root = os.path.dirname(self.path) if self.path else ""
 
+        return self._copy_databases(path_root)
+
+    def _copy_databases(self, path_root: str = "") -> dict[str, dict]:
+        """Copy the part records and share their read-only file lists."""
         # Defensive: in some test fixtures ``_databases`` may be an empty list.
         if not isinstance(self._databases, dict):
             return copy.deepcopy(self._databases)
@@ -274,6 +286,11 @@ class BackupMetadata:
             tables = db["tables"] = {}
             for table_name, raw_table in raw_db["tables"].items():
                 table = tables[table_name] = dict(raw_table)
+                if "detached_parts" in raw_table:
+                    table["detached_parts"] = {
+                        disk: {name: dict(part) for name, part in records.items()}
+                        for disk, records in raw_table["detached_parts"].items()
+                    }
                 if "parts" not in table:
                     continue
                 parts = table["parts"] = {}
@@ -368,7 +385,6 @@ class BackupMetadata:
         # pylint: disable=protected-access
         try:
             meta = data["meta"]
-
             backup = cls.__new__(cls)
             backup.name = meta["name"]
             # DEPRECATED: kept for backward compatibility — fall back to the
@@ -410,6 +426,9 @@ class BackupMetadata:
             backup.copied_from = meta.get("copied_from")
             backup.copy_scopes = {}
             copy_meta = meta.get("copy") or {}
+            backup.copy_encryption = copy_meta.get("encryption")
+            backup.copy_reencrypted = copy_meta.get("reencrypted", False)
+            backup.files_manifest = copy_meta.get("files_manifest")
             for scope in CopyScope:
                 with suppress(ValueError):
                     backup.copy_scopes[scope] = CopyScopeStatus(
@@ -623,6 +642,47 @@ class BackupMetadata:
         if not part.link:
             self.real_size += part.size
 
+    def fork_for_copy(self) -> "BackupMetadata":
+        """Start a copy-planning view. Its source part tree stays read-only.
+
+        Each view owns its header and part dictionaries. File lists and other
+        metadata that copy planning only reads stay shared.
+        """
+        target: BackupMetadata = copy.copy(self)
+        target.cloud_storage = copy.copy(self.cloud_storage)
+        # pylint: disable-next=protected-access
+        target._databases = self._copy_databases()
+        return target
+
+    def set_cloud_storage_fingerprint(
+        self, part: PartMetadata, fingerprint: str
+    ) -> None:
+        """Store the fingerprint in this backup's part record.
+
+        Decoded part objects are snapshots. Updating one alone would lose the
+        fingerprint on the next metadata read. The supplied part stays unchanged.
+        """
+        current = self._databases[part.database]["tables"][part.table]["parts"][
+            part.name
+        ]
+        current["cloud_storage_fingerprint"] = fingerprint
+
+    def select_disks_with_stored_cloud_parts(self) -> list[str]:
+        """Select disks that may contain cloud parts stored by this backup.
+
+        A disk containing only links has no parts to delete here. Include disks
+        absent from part metadata because their ownership cannot be determined.
+        """
+        parts = self.get_parts()
+        disks_with_stored_parts = {part.disk_name for part in parts if not part.link}
+        disks_with_linked_parts = {part.disk_name for part in parts if part.link}
+        return [
+            disk_name
+            for disk_name in self.cloud_storage.disks
+            if disk_name in disks_with_stored_parts
+            or disk_name not in disks_with_linked_parts
+        ]
+
     def unlink_part(self, part: PartMetadata) -> None:
         """
         Turn deduplicated data part into a regular one, i.e. stored within the backup itself.
@@ -637,15 +697,37 @@ class BackupMetadata:
         raw_part["link_part_name"] = None
         self.real_size += part.size
 
-    def link_part(self, part: PartMetadata, backup_name: str, part_name: str) -> None:
+    def link_part(
+        self,
+        part: PartMetadata,
+        backup_name: str,
+        part_name: str,
+        *,
+        checksum: str | None = None,
+    ) -> None:
         """Reference a physical owner, preserving the logical size of this backup."""
         raw_part = self._databases[part.database]["tables"][part.table]["parts"][
             part.name
         ]
         if not raw_part.get("link"):
             self.real_size -= part.size
+        if checksum is not None:
+            raw_part["checksum"] = checksum
         raw_part["link"] = backup_name
         raw_part["link_part_name"] = part_name if part_name != part.name else None
+
+    def mark_export_encrypted(self) -> None:
+        """Mark the exported schema and archives as encrypted."""
+        self.encrypted = True
+        if self.cloud_storage.enabled:
+            self.cloud_storage.encrypted = True
+        for table in self.get_tables():
+            for part in table.raw_metadata["parts"].values():
+                if (part.get("disk_name") or "default") not in self.cloud_storage.disks:
+                    part["encrypted"] = True
+            for parts in table.raw_metadata.get("detached_parts", {}).values():
+                for part in parts.values():
+                    part["encrypted"] = True
 
     def skip_table_data(self, db_name: str, table_name: str, reason: str) -> None:
         """
