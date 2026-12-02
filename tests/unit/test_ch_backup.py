@@ -5,10 +5,13 @@ ClickhouseBackup unit tests.
 # pylint: disable=too-many-lines
 
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, nullcontext
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from threading import Event
+from types import SimpleNamespace
 from typing import Sequence, cast
 from unittest.mock import MagicMock, Mock, patch
 
@@ -428,8 +431,7 @@ def _backup_with_context(
         TableMetadata("db", "table", table_engine, None)
     ]
 
-    backup = ClickhouseBackup.__new__(ClickhouseBackup)
-    backup.__dict__["_config"] = deepcopy(DEFAULT_CONFIG)
+    backup = ClickhouseBackup(deepcopy(DEFAULT_CONFIG))  # type: ignore[arg-type]
     backup.__dict__["_context"] = context
     return backup, context
 
@@ -1380,3 +1382,46 @@ def test_wrong_export_key_fails_before_restore(
 
     restore.assert_not_called()
     context.locker.assert_not_called()
+
+
+def test_access_restore_cannot_replace_active_backup():
+    """Both public commands must retain their own source metadata."""
+    context = Mock()
+    api = ClickhouseBackup(DEFAULT_CONFIG)  # type: ignore[arg-type]
+    api.__dict__["_context"] = context
+    context.locker.return_value = nullcontext()
+    reading_source, release_source, starting_access, reading_access = (
+        Event() for _ in range(4)
+    )
+
+    access_backup = SimpleNamespace(
+        access_control=SimpleNamespace(acl_ids=[], acl_meta=None)
+    )
+
+    def get_backup(name, _use_light_meta):
+        if name == "active":
+            reading_source.set()
+            assert release_source.wait(10)
+            raise ClickhouseBackupError("end of active restore")
+        assert name == "access"
+        reading_access.set()
+        return access_backup
+
+    def restore_access():
+        starting_access.set()
+        api.restore_access_control("access")
+
+    context.backup_layout.get_backup.side_effect = get_backup
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(api.restore, BackupSources(), "active", [], [])
+        try:
+            assert reading_source.wait(10)
+            second = pool.submit(restore_access)
+            assert starting_access.wait(10)
+            assert not reading_access.wait(0.1)
+        finally:
+            release_source.set()
+        with pytest.raises(ClickhouseBackupError, match="end of active restore"):
+            first.result(timeout=10)
+        second.result(timeout=10)
+    assert context.backup_meta is access_backup
