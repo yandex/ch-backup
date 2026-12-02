@@ -12,8 +12,7 @@ from copy import copy
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from enum import Enum
-from functools import partial, wraps
-from threading import RLock
+from functools import partial
 from typing import Any, Callable, Mapping, Sequence
 
 import requests
@@ -87,18 +86,6 @@ from ch_backup.util import cached_property, now, utcnow
 from ch_backup.version import get_version
 
 
-def _serialize_operation(function: Callable) -> Callable:
-    """Serialize commands that mutate the instance's context, locks or transfer queue."""
-
-    @wraps(function)
-    def locked(self, *args, **kwargs):
-        """Hold the instance lock through input selection and cleanup."""
-        with self.operation_mutex:
-            return function(self, *args, **kwargs)
-
-    return locked
-
-
 class CleanZooKeeperMode(str, Enum):
     """
     What to clean in ZooKeeper
@@ -135,7 +122,6 @@ class ClickhouseBackup:
 
     def __init__(self, config: Config) -> None:
         self._validate_config(config)
-        self.operation_mutex = RLock()
         self._config = config
         self._access_backup_manager = AccessBackup()
         self._database_backup_manager = DatabaseBackup()
@@ -177,7 +163,6 @@ class ClickhouseBackup:
         ctx = BackupContext(self._config)
         return ctx
 
-    @_serialize_operation
     def reload_config(self, config: Config) -> None:
         """
         Completely reloads the config.
@@ -220,7 +205,6 @@ class ClickhouseBackup:
         return backups
 
     # pylint: disable=too-many-positional-arguments
-    @_serialize_operation
     def backup(
         self,
         sources: BackupSources,
@@ -402,7 +386,6 @@ class ClickhouseBackup:
         )
 
     # pylint: disable=too-many-arguments,duplicate-code,too-many-positional-arguments,too-many-branches,too-many-locals,too-many-statements
-    @_serialize_operation
     def restore(
         self,
         sources: BackupSources,
@@ -603,7 +586,6 @@ class ClickhouseBackup:
                 restore_tables_in_replicated_database=restore_tables_in_replicated_database,
             )
 
-    @_serialize_operation
     def restore_from_replica(
         self,
         source_host: str,
@@ -697,7 +679,6 @@ class ClickhouseBackup:
                 f"Availability check through ClickHouse failed: {error}"
             ) from error
 
-    @_serialize_operation
     def adopt_cloud_storage(self, backup_name: str) -> None:
         """Record operator-confirmed legacy ownership under the shared writer lock."""
         if self._context.lock_conf.get("zk_flock") is not True:
@@ -707,7 +688,6 @@ class ClickhouseBackup:
         with self._context.locker(operation="ADOPT"):
             self._context.backup_layout.claim_cloud_storage(backup_name, adopt=True)
 
-    @_serialize_operation
     def delete(
         self,
         backup_name: str,
@@ -789,7 +769,6 @@ class ClickhouseBackup:
 
         return result
 
-    @_serialize_operation
     def copy(
         self,
         target_config: Config,
@@ -852,7 +831,6 @@ class ClickhouseBackup:
         """
         return BackupChecker(self._config, deep, workers, tmp_dir).check(backup_names)
 
-    @_serialize_operation
     def purge(
         self,
         delete_cloud_storage_data: bool = False,
@@ -962,20 +940,17 @@ class ClickhouseBackup:
 
         return deleted_backup_names, None
 
-    @_serialize_operation
     def restore_access_control(self, backup_name: str) -> None:
         """Restore ClickHouse access control metadata."""
         self._context.backup_meta = self._get_backup(backup_name)
         with self._context.locker():
             self._access_backup_manager.restore(self._context)
 
-    @_serialize_operation
     def fix_admin_user(self, dry_run: bool = True) -> None:
         """Check and fix potential duplicates of `admin` user in Keeper."""
         with self._context.locker():
             self._access_backup_manager.fix_admin_user(self._context, dry_run)
 
-    @_serialize_operation
     def get_cloud_storage_metadata(
         self,
         backup_name: str,
