@@ -8,7 +8,7 @@ from enum import Enum
 from types import SimpleNamespace
 
 import ch_backup.logging
-from ch_backup.util import Slotted
+from ch_backup.util import Slotted, escape
 
 
 class WorkloadEntityType(Enum):
@@ -118,6 +118,11 @@ class Table(SimpleNamespace):
     def __repr__(self) -> str:
         """Identify the table without exposing its schema or storage credentials."""
         return f"Table(database={self.database!r}, name={self.name!r})"
+
+    @property
+    def qualified_name(self) -> str:
+        """Return the quoted database and table name from metadata."""
+        return f"`{escape(self.database)}`.`{escape(self.name)}`"
 
     @property
     def uuid(self) -> str | None:

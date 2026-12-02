@@ -396,8 +396,14 @@ def test_restore_sends_original_sql_without_logging_it(
         table = Table("db", "t", "MergeTree", [], [], "", statement, None)
         rewrite_table_schema(table)
         ctl.create_table(table)
-        expected = table.create_statement
-        assert "hunter2" in expected
+        expected = statement.replace(
+            " t ", " {db_name:Identifier}.{table_name:Identifier} ", 1
+        )
+    elif method == "restore_database":
+        ctl.restore_database(Database("db", None, None, None, None), statement)
+        expected = statement.replace(
+            "DATABASE db ", "DATABASE {db_name:Identifier} ", 1
+        )
     else:
         result = getattr(ctl, method)(statement)
         expected = statement

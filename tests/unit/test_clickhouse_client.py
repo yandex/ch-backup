@@ -11,7 +11,14 @@ from ch_backup.clickhouse.client import (
     ClickhouseClient,
     ClickhouseError,
     ClickhouseErrorNotRetriable,
+    ClickhouseMissingDependency,
 )
+
+
+def test_bad_arguments_retries_only_a_missing_dictionary():
+    matches = ClickhouseMissingDependency.matches
+    assert matches("36", "Code: 36. DB::Exception: Dictionary (db.d) not found")
+    assert not matches("36", "Code: 36. DB::Exception: Invalid argument for dictGet")
 
 
 @pytest.fixture(name="transport")
