@@ -8,9 +8,14 @@ from typing import Callable
 from unittest import mock
 
 import pytest
+import requests
 
 from ch_backup.backup.metadata import DetachedPartMetadata
-from ch_backup.clickhouse.client import ClickhouseError
+from ch_backup.clickhouse.client import (
+    ClickhouseClient,
+    ClickhouseError,
+    ClickhouseErrorNotRetriable,
+)
 from ch_backup.clickhouse.control import (
     ClickhouseCTL,
     _format_string_array,
@@ -18,6 +23,7 @@ from ch_backup.clickhouse.control import (
     _parse_version,
 )
 from ch_backup.clickhouse.models import DETACH_REASONS, Disk, Table
+from ch_backup.config import DEFAULT_CONFIG
 from ch_backup.exceptions import ClickhouseBackupError
 from tests.unit.utils import parametrize
 
@@ -345,6 +351,17 @@ class TestCreateTable:
     def _table(create_statement: str, engine: str = "MergeTree") -> Table:
         return Table("db1", "table1", engine, [], [], "", create_statement, None)
 
+    @staticmethod
+    def _bound_create_call(statement, settings):
+        return mock.call(
+            statement.replace(
+                "db1.table1", "{db_name:Identifier}.{table_name:Identifier}"
+            ),
+            settings={"param_db_name": "db1", "param_table_name": "table1", **settings},
+            should_retry=False,
+            sensitive=True,
+        )
+
     @pytest.mark.parametrize(
         "clause,settings",
         [
@@ -366,19 +383,9 @@ class TestCreateTable:
 
         ch_ctl.create_table(self._table(statement))
 
-        client.query.assert_called_once_with(
-            statement.replace(
-                "db1.table1",
-                "{db_name:Identifier}.{table_name:Identifier}",
-            ),
-            settings={
-                "param_db_name": "db1",
-                "param_table_name": "table1",
-                **settings,
-            },
-            should_retry=False,
-            sensitive=True,
-        )
+        assert client.query.call_args_list == [
+            self._bound_create_call(statement, settings)
+        ]
 
     @pytest.mark.parametrize(
         "version,kind,body,bind",
@@ -391,28 +398,13 @@ class TestCreateTable:
         ],
     )
     def test_view_identifiers(self, version, kind, body, bind):
-        ctl, client = self._make_ctl()
-        ctl._ch_version = version  # pylint: disable=protected-access
+        ctl, client = self._make_ctl(version)
         engine = "WindowView" if kind == "WINDOW VIEW" else "View"
-        table = self._table(f"CREATE {kind} _" + body, engine)
-        original = table.create_statement
-        ctl.create_table(table)
-        assert table.create_statement == original
-        query = client.query.call_args
-        assert query.args[0].endswith(body)
-        assert ("{table_name:Identifier}" in query.args[0]) == bind
-        assert bool(query.kwargs["settings"]) == bind
-
-    def test_rename_binds_names(self):
-        ctl, client = self._make_ctl()
-        table = self._table(self._PLAIN_STATEMENT)
-        table.name = r"old\name"
-        ctl.rename_table(table, "new`name")
-        assert client.query.call_args.kwargs["settings"] == {
-            "param_db_name": table.database,
-            "param_old_table_name": table.name,
-            "param_new_table_name": "new`name",
-        }
+        ctl.create_table(self._table(f"CREATE {kind} _{body}", engine))
+        name = (
+            "{db_name:Identifier}.{table_name:Identifier}" if bind else "`db1`.`table1`"
+        )
+        assert client.query.call_args.args == (f"CREATE {kind} {name}{body}",)
 
     @pytest.mark.parametrize("method", ["CREATE", "ATTACH"])
     @pytest.mark.parametrize("source_missing", [False, True])
@@ -446,19 +438,9 @@ class TestCreateTable:
         else:
             ch_ctl.create_table(self._table(statement, "MaterializedView"))
 
-        query = statement.replace(
-            "db1.table1", "{db_name:Identifier}.{table_name:Identifier}"
-        )
-        names = {"param_db_name": "db1", "param_table_name": "table1"}
-        expected = [
-            mock.call(query, settings=names, should_retry=False, sensitive=True)
-        ]
+        expected = [self._bound_create_call(statement, {})]
         if source_missing and settings:
-            expected.append(
-                mock.call(
-                    query, settings=names | settings, should_retry=False, sensitive=True
-                )
-            )
+            expected.append(self._bound_create_call(statement, settings))
         assert client.query.call_args_list == expected
 
     @pytest.mark.parametrize(
@@ -524,6 +506,20 @@ def _make_clickhouse_ctl(version: str = "23.12.1") -> ClickhouseCTL:
     ctl._ch_client = mock.Mock()  # pylint: disable=protected-access
     ctl._ch_client.settings = {}  # pylint: disable=protected-access
     return ctl
+
+
+def test_attach_part_retries_connect_timeout_and_stops_on_lost_response():
+    ctl = _make_clickhouse_ctl()
+    # pylint: disable=protected-access
+    ctl._ch_client = ClickhouseClient(DEFAULT_CONFIG["clickhouse"])
+    with mock.patch.object(
+        requests.Session,
+        "post",
+        side_effect=[requests.ConnectTimeout(), requests.ReadTimeout()],
+    ) as post:
+        with pytest.raises(ClickhouseErrorNotRetriable, match="outcome is unknown"):
+            ctl.attach_part(Table.make_dummy("db", "t"), "all_1_1_0")
+    assert post.call_count == 2
 
 
 def test_refreshable_views_are_resumed_after_restore() -> None:

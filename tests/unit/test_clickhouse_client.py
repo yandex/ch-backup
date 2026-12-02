@@ -15,18 +15,10 @@ from ch_backup.clickhouse.client import (
 )
 
 
-@pytest.mark.parametrize(
-    "message,missing",
-    [
-        ("Dictionary (`db.d`) not found: While processing dictGetUInt32", True),
-        ("Invalid argument for function dictGetUInt32", False),
-    ],
-)
-def test_bad_arguments_retries_only_a_missing_dictionary(message, missing):
-    assert (
-        ClickhouseMissingDependency.matches("36", f"Code: 36. DB::Exception: {message}")
-        is missing
-    )
+def test_bad_arguments_retries_only_a_missing_dictionary():
+    matches = ClickhouseMissingDependency.matches
+    assert matches("36", "Code: 36. DB::Exception: Dictionary (db.d) not found")
+    assert not matches("36", "Code: 36. DB::Exception: Invalid argument for dictGet")
 
 
 @pytest.fixture(name="transport")

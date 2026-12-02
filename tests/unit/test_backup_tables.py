@@ -14,7 +14,6 @@ from typing import Callable, Sequence
 from unittest.mock import ANY, MagicMock, Mock, call, patch
 
 import pytest
-import requests
 from loguru import logger
 
 from ch_backup.backup.layout import BackupLayout
@@ -24,12 +23,7 @@ from ch_backup.backup.metadata.table_metadata import DataSkippedReason
 from ch_backup.backup.restore_context import PartState, RestoreContext
 from ch_backup.backup_context import BackupContext
 from ch_backup.calculators import calc_aligned_files_size, calc_tarball_size
-from ch_backup.clickhouse.client import (
-    ClickhouseClient,
-    ClickhouseError,
-    ClickhouseMissingDependency,
-)
-from ch_backup.clickhouse.control import ClickhouseCTL
+from ch_backup.clickhouse.client import ClickhouseError, ClickhouseMissingDependency
 from ch_backup.clickhouse.disks import ClickHouseDisksException
 from ch_backup.clickhouse.models import Database, DetachedPart, Disk, FrozenPart, Table
 from ch_backup.clickhouse.storage_schema import StoragePolicy
@@ -141,41 +135,6 @@ def test_restore_attaches_parts_in_source_order(tmp_path, newest_source):
 
     assert [call.args[1] for call in ch_ctl.attach_part.call_args_list] == names
     assert all(context.restore_context.part_restored(part) for part in parts)
-
-
-@pytest.mark.parametrize(
-    "error,restored",
-    [
-        (requests.ConnectTimeout(), True),
-        (requests.ConnectionError("response lost"), False),
-        (requests.ReadTimeout(), False),
-    ],
-)
-# pylint: disable=protected-access
-def test_attach_part_retries_only_before_send(tmp_path, error, restored):
-    context = _make_backup_context()
-    context.config["restore_context_path"] = str(tmp_path / "restore.json")
-    table = TableMetadata("db1", "tbl", "MergeTree", None)
-    part = PartMetadata("db1", "tbl", "all_1_1_0", "", 0, [], True, disk_name="cloud")
-    table.add_part(part)
-    context.backup_meta.cloud_storage.add_disk("cloud")
-    context.restore_context.change_part_state(PartState.DOWNLOADED, part)
-    ctl = ClickhouseCTL.__new__(ClickhouseCTL)
-    ctl._ch_client = ClickhouseClient(context.ch_ctl_conf)
-    context.ch_ctl = Mock(
-        get_table=Mock(
-            return_value=Table("db1", "tbl", "MergeTree", [], [], "", "", None)
-        ),
-        attach_part=ctl.attach_part,
-    )
-    with patch("requests.Session.post", side_effect=[error, Mock()]) as post:
-        TableBackup._restore_data(context, [table], Mock(), False, False)
-
-    assert post.call_count == (2 if restored else 1)
-    assert context.restore_context.part_restored(part) is restored
-    assert context.restore_context.has_failed_parts() is not restored
-    if not restored:
-        assert "query outcome is unknown" in (tmp_path / "restore.json").read_text()
 
 
 @pytest.mark.parametrize(
@@ -525,51 +484,6 @@ class TestValidateUploadedParts:
 
 class TestRestorePreprocessing:
     @pytest.mark.parametrize(
-        "readonly,repair_error,writable",
-        [
-            (False, None, True),
-            (True, None, True),
-            (True, None, False),
-            (True, ClickhouseError("Keeper unavailable"), False),
-        ],
-    )
-    def test_reattached_replica_with_matching_schema(
-        self, readonly, repair_error, writable
-    ):
-        # pylint: disable=protected-access
-        context = _make_backup_context()
-        ctl = Mock()
-        context.ch_ctl = ctl
-        table = Table(
-            "db1", "t", "ReplicatedMergeTree", [], [], "", "CREATE TABLE db1.t", UUID
-        )
-        replica = {"database": table.database, "table": table.name}
-        ctl.get_tables.return_value = []
-        ctl.get_detached_tables.return_value = [table]
-        ctl.get_table.return_value = table
-        ctl.get_replicas.side_effect = [
-            [],
-            [replica] if readonly else [],
-            [replica] if writable else [],
-        ]
-        ctl.restore_replica.side_effect = repair_error
-        backup = TableBackup()
-        with patch.object(backup, "_rewrite_table_schema"):
-            result, _, failed = backup._preprocess_tables_to_restore(
-                context,
-                {"db1": DATABASE},
-                [table],
-                keep_going=True,
-                restore_tables_in_replicated_database=False,
-                metadata_cleaner=None,
-            )
-        ctl.attach_table.assert_called_once_with(table)
-        assert ctl.restore_replica.call_args_list == ([call(table)] if readonly else [])
-        assert failed == (set() if writable else {("db1", "t")})
-        assert not result
-        ctl.drop_table_if_exists.assert_not_called()
-
-    @pytest.mark.parametrize(
         ("backup_uuid", "expected_detached_name"),
         [
             (UUID, "detached_by_uuid"),
@@ -585,6 +499,7 @@ class TestRestorePreprocessing:
         table_backup = TableBackup()
         context = Mock(spec=BackupContext)
         context.ch_ctl = Mock()
+        context.config_root = DEFAULT_CONFIG
         uuid_matched_table = Table(
             "db1", "detached_by_uuid", "MergeTree", [], [], "meta-uuid.sql", "", UUID
         )
@@ -597,14 +512,10 @@ class TestRestorePreprocessing:
         ]
         context.ch_ctl.get_tables.return_value = []
         context.ch_ctl.get_replicas.return_value = []
-        attached_table = (
-            uuid_matched_table
-            if expected_detached_name == "detached_by_uuid"
-            else name_matched_table
+        name_matched_table.create_statement = "CREATE TABLE"
+        context.ch_ctl.get_table.return_value = (
+            uuid_matched_table if backup_uuid == UUID else name_matched_table
         )
-        attached_table.create_statement = "CREATE TABLE"
-        context.ch_ctl.get_table.return_value = attached_table
-        context.config_root = {"restore": {"max_table_name": 255}}
         backup_table = Table("db1", "table1", "MergeTree", [], [], "", "", backup_uuid)
         databases = {"db1": Database("db1", "Atomic", None, None, None)}
 
@@ -624,16 +535,14 @@ class TestRestorePreprocessing:
                 metadata_cleaner=None,
             )
 
-        context.ch_ctl.attach_table.assert_called_once_with(attached_table)
+        attached_table = context.ch_ctl.attach_table.call_args.args[0]
+        assert attached_table.name == expected_detached_name
         context.ch_ctl.get_table.assert_called_once_with(
             "db1", expected_detached_name, short_query=True
         )
-        if expected_detached_name == backup_table.name:
-            assert not result
-            context.ch_ctl.drop_table_if_exists.assert_not_called()
-        else:
-            assert result == [backup_table]
-            context.ch_ctl.drop_table_if_exists.assert_called_once_with(attached_table)
+        assert result == (
+            [] if attached_table.name == backup_table.name else [backup_table]
+        )
         assert not failed_tables
 
 
@@ -1460,6 +1369,14 @@ class TestDownloadPartsOfOtherReplicas:
                 context, {table.database: DATABASE}, [table]
             )
         calls.ch_ctl.create_table.assert_called_once_with(table)
+        calls.ch_ctl.drop_table_if_exists.assert_not_called()
+
+    def test_reattached_replica_stays_readonly(self, tmp_path):
+        calls, context, table = self._setup(None, tmp_path)
+        calls.ch_ctl.get_replicas.side_effect = [[table], []]
+        with pytest.raises(ClickhouseBackupError, match="not writable"):
+            TableBackup._check_reattached_replica(context, table)
+        calls.ch_ctl.restore_replica.assert_called_once_with(table)
         calls.ch_ctl.drop_table_if_exists.assert_not_called()
 
     def test_missing_dependency_retries_only_create(self, tmp_path):

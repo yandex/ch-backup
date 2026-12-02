@@ -599,7 +599,6 @@ Feature: Backup of tables with different engines and configurations
       | loading | settings                      |
       | lazy    | SETTINGS lazy_load_tables=1   |
 
-  @restore_identifiers
   Scenario: Restore quoted identifiers and invoke a parameterized view
     Given we have executed queries on clickhouse01
     """
@@ -620,8 +619,7 @@ Feature: Backup of tables with different engines and configurations
     42
     """
 
-  @restore_identifiers
-  Scenario Outline: A failed view restore preserves a previously restored MergeTree row <mode>
+  Scenario Outline: A failed view restore preserves a previously restored MergeTree row
     Given we have executed queries on clickhouse01
     """
     CREATE DATABASE restore_db;
@@ -630,9 +628,9 @@ Feature: Backup of tables with different engines and configurations
     CREATE VIEW restore_db.v AS SELECT n FROM restore_db.saved;
     """
     When we create clickhouse01 clickhouse backup
-    And we execute command on clickhouse02
+    And we restore clickhouse backup #0 to clickhouse02
     """
-    ch-backup -c /etc/yandex/ch-backup/ch-backup.conf restore LAST --table-included-patterns restore_db.saved
+    table_included_patterns: restore_db.saved
     """
     Given ch-backup configuration on clickhouse02
     """
@@ -663,6 +661,6 @@ Feature: Backup of tables with different engines and configurations
     """
 
     Examples:
-      | mode       | flag         |
-      | normal     |              |
-      | keep-going | --keep-going |
+      | flag         |
+      |              |
+      | --keep-going |

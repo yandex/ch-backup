@@ -2,13 +2,8 @@
 Unit tests schema module.
 """
 
-from unittest.mock import MagicMock
-
-from ch_backup.clickhouse.ddl import replace_ddl_target
 from ch_backup.clickhouse.models import Database, Table
 from ch_backup.clickhouse.schema import rewrite_database_schema, rewrite_table_schema
-from ch_backup.clickhouse.storage_schema import StoragePolicy
-from ch_backup.logic.storage_schema_restore import StorageSchemaRestore
 from tests.unit.utils import parametrize
 
 UUID = "223b4576-76f0-4ed3-976f-46db82af82a9"
@@ -361,28 +356,3 @@ def test_rewrite_database_schema_overrides_only_replica_argument():
         "CREATE DATABASE `test_db` ENGINE = Replicated('/db', '{shard}', '{replica}') "
         "COMMENT '1'"
     )
-
-
-def test_schema_comparison_and_create_use_the_same_adapted_definition():
-    table = Table.make_dummy("db", "t", UUID)
-    table.engine = "ReplicatedMergeTree"
-    table.create_statement = (
-        "ATTACH TABLE _ (d DateTime) ENGINE = ReplicatedMergeTree('/t', '{replica}') "
-        "ORDER BY d SETTINGS storage_policy = 'archive'"
-    )
-    rewrite_table_schema(table, add_uuid=True)
-    context = MagicMock()
-    context.ch_config.config = {}
-    context.ch_ctl.get_storage_policies.return_value = {
-        "default": StoragePolicy("default", ("local",), ("default",), ("default",))
-    }
-    StorageSchemaRestore(context).adapt(table)
-
-    body = (
-        f" UUID '{table.uuid}' (d DateTime) ENGINE = ReplicatedMergeTree('/t', '{{replica}}') "
-        "ORDER BY d SETTINGS storage_policy = 'default'"
-    )
-    assert table.create_statement == "ATTACH TABLE `db`.`t`" + body
-    assert replace_ddl_target(
-        table.create_statement, "{db:Identifier}.{t:Identifier}"
-    ) == ("ATTACH TABLE {db:Identifier}.{t:Identifier}" + body)

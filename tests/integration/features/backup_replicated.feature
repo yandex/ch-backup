@@ -992,14 +992,11 @@ Feature: Backup replicated merge tree table
     """
     CREATE DATABASE test_db;
     CREATE TABLE test_db.t (n UInt8) ENGINE = ReplicatedMergeTree('/clickhouse/tables/test_db.t', '{replica}') ORDER BY n;
-    INSERT INTO test_db.t VALUES (19);
     """
     And we have created clickhouse01 clickhouse backup
-    """
-    schema_only: True
-    """
     And we have executed queries on clickhouse01
     """
+    INSERT INTO test_db.t VALUES (19);
     DETACH TABLE test_db.t PERMANENTLY SYNC;
     SYSTEM DROP REPLICA 'clickhouse01' FROM ZKPATH '/clickhouse/tables/test_db.t';
     """
