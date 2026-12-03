@@ -3,8 +3,9 @@ Encryption package
 """
 
 import hmac
+import re
 from hashlib import sha256
-from typing import Any, Mapping
+from typing import Any, Mapping, NamedTuple
 
 from ch_backup.calculators import calc_encrypted_size
 from ch_backup.config import Config
@@ -20,6 +21,33 @@ SUPPORTED_CRYPTO: Mapping[str, type[BaseEncryption]] = {
 
 CLOUD_STORAGE_DATA_ENCRYPTION_VERSION = 1
 _CLOUD_STORAGE_DATA_KEY_ID_CONTEXT = b"ch-backup cloud data key id"
+
+
+class LocalDataEncryption(NamedTuple):
+    """Public identity of the encryption used for physical local parts."""
+
+    version: int
+    type: str
+    chunk_size: int
+    key_id: str
+
+    @classmethod
+    def load(cls, data: Any) -> "LocalDataEncryption | None":
+        """Accept only a complete identity in a known encryption format."""
+        if not isinstance(data, dict) or data.get("type") != "nacl":
+            return None
+        version, chunk, key_id = (
+            data.get("version"),
+            data.get("chunk_size"),
+            data.get("key_id"),
+        )
+        if not isinstance(version, int) or isinstance(version, bool) or version != 1:
+            return None
+        if not isinstance(chunk, int) or isinstance(chunk, bool) or chunk <= 0:
+            return None
+        if not isinstance(key_id, str) or not re.fullmatch("[0-9a-f]{32}", key_id):
+            return None
+        return cls(version, "nacl", chunk, key_id)
 
 
 def get_encryption_class(type_id: str) -> type[BaseEncryption]:

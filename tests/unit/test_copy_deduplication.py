@@ -104,7 +104,7 @@ def test_full_metadata_prefetch_is_bounded_and_indexed_in_order(workers, monkeyp
 
     assert indexed == [owner.name for owner in owners]
     assert all(ref() is None for ref in references)
-    stored = index.find_part(owners[0].get_parts()[0], "new")
+    stored = index.find_part(owners[0].get_parts()[0], ctx.layout.backups["new"])
     assert stored is not None and stored.backup_name == owners[-1].name
 
 
@@ -195,6 +195,10 @@ def test_physical_owner_must_be_in_window(date, expected, linked):
         parts={PART: _part(link="owner")},
     )
     ctx = _context(_part(link="owner" if linked else None), [owner, recent])
+    if linked:
+        ctx.layout.backups["owner"] = _backup(
+            "owner", state=BackupState.PARTIALLY_DELETED, parts={PART: _part()}
+        )
     ctx.copy()
     target = ctx.target_layout.backups["new"]
     assert target.get_parts()[0].link == expected

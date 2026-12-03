@@ -224,13 +224,26 @@ class FakeLayout:
         backup = self.backups.get(backup_name)
         return copy.deepcopy(backup) if backup else None
 
+    def reload_backup(self, backup, use_light_meta=False):
+        """Read the current metadata of a retained in-memory backup."""
+        return self.get_backup(backup.name, use_light_meta)
+
     def get_backups(
-        self, use_light_meta=False, *, strict_inventory=False, pending=None
+        self,
+        use_light_meta=False,
+        *,
+        strict_inventory=False,
+        pending=None,
+        excluded_backup_names=frozenset(),
     ):
         if pending is not None:
             pending.update({name: {"backup_name": name} for name in self.pending})
         return sorted(
-            (copy.deepcopy(b) for b in self.backups.values()),
+            (
+                copy.deepcopy(b)
+                for b in self.backups.values()
+                if b.name not in excluded_backup_names
+            ),
             key=lambda b: b.start_time,
             reverse=True,
         )
@@ -391,6 +404,9 @@ def _backup(
                 "bytes": size,
                 "real_bytes": real_size,
                 "labels": {},
+                "local_data_encryption": get_cloud_storage_data_encryption_metadata(
+                    _config(SRC_BUCKET, "ch_backup")["encryption"]
+                ),
                 "version": "1.0.0",
                 "ch_version": "25.3.1.1",
             },
@@ -2575,6 +2591,9 @@ def test_copy_reuses_materialized_parts_from_skipped_backup(
     ctx = CopyTestContext(
         [
             _backup(
+                "a", state=BackupState.PARTIALLY_DELETED, parts={"all_1_1_0": _part()}
+            ),
+            _backup(
                 "b", parts={"all_1_1_0_2": _part(link="a", link_part_name="all_1_1_0")}
             ),
             _backup(
@@ -4538,15 +4557,16 @@ def test_materialized_reuse_resolves_the_same_stored_dependency(change, equal):
     )
     first = PartMetadata(**fields)
     second = PartMetadata(**{**fields, **change})
+    backup = _backup("child")
     assert (
-        BackupCopier._materialized_part_key(first)
-        == BackupCopier._materialized_part_key(second)
+        BackupCopier._materialized_part_key(first, backup)
+        == BackupCopier._materialized_part_key(second, backup)
     ) is equal
     first.raw_metadata.link_part_name = None
     first.name = "all_1_1_0_9"
     assert BackupCopier._materialized_part_key(
-        first
-    ) != BackupCopier._materialized_part_key(second)
+        first, backup
+    ) != BackupCopier._materialized_part_key(second, backup)
 
 
 @pytest.mark.parametrize(
