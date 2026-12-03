@@ -986,6 +986,38 @@ Feature: Backup replicated merge tree table
       | replica-only         |  2  |
       | all-replicas         |  1  |
 
+  @require_version_24.8
+  Scenario: Schema restore repairs a detached replica with missing Keeper metadata
+    Given we have executed queries on clickhouse01
+    """
+    CREATE DATABASE test_db;
+    CREATE TABLE test_db.t (n UInt8) ENGINE = ReplicatedMergeTree('/clickhouse/tables/test_db.t', '{replica}') ORDER BY n;
+    """
+    And we have created clickhouse01 clickhouse backup
+    And we have executed queries on clickhouse01
+    """
+    INSERT INTO test_db.t VALUES (19);
+    DETACH TABLE test_db.t PERMANENTLY SYNC;
+    SYSTEM DROP REPLICA 'clickhouse01' FROM ZKPATH '/clickhouse/tables/test_db.t';
+    """
+    When we restore clickhouse backup #0 to clickhouse01
+    """
+    schema_only: True
+    """
+    And we execute queries on clickhouse01
+    """
+    INSERT INTO test_db.t VALUES (23)
+    """
+    And we execute query on clickhouse01
+    """
+    SELECT n FROM test_db.t ORDER BY n FORMAT TSV
+    """
+    Then we get response
+    """
+    19
+    23
+    """
+
   Scenario: Overwrite existing replicated table on destination node when it is in readonly state
     Given we have executed queries on clickhouse02
     """

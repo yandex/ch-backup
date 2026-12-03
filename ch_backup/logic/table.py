@@ -6,7 +6,6 @@ Clickhouse backup logic for tables
 
 import os
 import shutil
-from collections import deque
 from contextlib import AbstractContextManager, ExitStack, nullcontext
 from dataclasses import dataclass
 from functools import partial
@@ -23,7 +22,7 @@ from ch_backup.backup.metadata import DetachedPartMetadata, PartMetadata, TableM
 from ch_backup.backup.metadata.table_metadata import DataSkippedReason, split_part_name
 from ch_backup.backup.restore_context import PartState
 from ch_backup.backup_context import BackupContext
-from ch_backup.clickhouse.client import ClickhouseError
+from ch_backup.clickhouse.client import ClickhouseError, ClickhouseMissingDependency
 from ch_backup.clickhouse.disks import ClickHouseBackupDisks, ClickHouseTemporaryDisks
 from ch_backup.clickhouse.metadata_cleaner import MetadataCleaner
 from ch_backup.clickhouse.models import Database, Disk, FrozenPart, Table
@@ -739,12 +738,9 @@ class TableBackup(BackupManager):
         self,
         context: BackupContext,
         databases: dict[str, Database],
-        schema_only: bool,
+        disks: ClickHouseTemporaryDisks | None,
         tables: list[TableMetadata],
         metadata_cleaner: MetadataCleaner | None,
-        cloud_storage_source_bucket: str | None,
-        cloud_storage_source_path: str | None,
-        cloud_storage_source_endpoint: str | None,
         skip_cloud_storage: bool,
         restore_detached_parts: bool,
         keep_going: bool,
@@ -826,7 +822,7 @@ class TableBackup(BackupManager):
                         key, "Table schema restore failed"
                     )
 
-            if schema_only:
+            if disks is None:
                 logging.debug(
                     "Skipping restoring of table data as --schema-only flag passed"
                 )
@@ -860,36 +856,18 @@ class TableBackup(BackupManager):
                     and f"`{table.database}`.`{table.name}`" not in failed_tables_names
                 ]
 
-                use_inplace_cloud_restore = context.config_root["restore"][
-                    "use_inplace_cloud_restore"
-                ]
-
-                with ClickHouseTemporaryDisks(
-                    context.ch_ctl,
-                    context.backup_layout,
-                    context.config_root,
-                    context.backup_meta,
-                    cloud_storage_source_bucket,
-                    cloud_storage_source_path,
-                    cloud_storage_source_endpoint,
-                    context.ch_config,
-                    desired_tables=tables_meta,
-                    use_local_copy=use_inplace_cloud_restore,
+                self._restore_data(
+                    context,
+                    tables=tables_to_restore_data,
+                    disks=disks,
                     skip_cloud_storage=skip_cloud_storage,
                     keep_going=keep_going,
-                ) as disks:
-                    self._restore_data(
-                        context,
-                        tables=tables_to_restore_data,
-                        disks=disks,
-                        skip_cloud_storage=skip_cloud_storage,
-                        keep_going=keep_going,
-                        storage_disks=(
-                            storage_restore.storage_disks
-                            if storage_restore is not None
-                            else None
-                        ),
-                    )
+                    storage_disks=(
+                        storage_restore.storage_disks
+                        if storage_restore is not None
+                        else None
+                    ),
+                )
 
                 if restore_detached_parts and any(
                     table.get_detached_parts() for table in tables_to_restore_detached
@@ -1375,10 +1353,14 @@ class TableBackup(BackupManager):
         # Filter out already restored tables.
         existing_tables_by_name = {}
         existing_tables_by_uuid = {}
-        for table in context.ch_ctl.get_tables(short_query=True):
+
+        def remember_existing(table: Table) -> None:
             existing_tables_by_name[(table.database, table.name)] = table
             if table.uuid:
                 existing_tables_by_uuid[table.uuid] = table
+
+        for table in context.ch_ctl.get_tables(short_query=True):
+            remember_existing(table)
 
         # In-place replica repair reuses the old local schema. Tables with adapted
         # DDL must instead go through drop and CREATE.
@@ -1411,6 +1393,7 @@ class TableBackup(BackupManager):
                         add_uuid_if_required=True,
                     )
 
+                attached = None
                 detached_table = None
                 if table.uuid:
                     detached_table = detached_tables_by_uuid.get(table.uuid)
@@ -1438,6 +1421,20 @@ class TableBackup(BackupManager):
                             self._try_fix_broken_detached_table(context, detached_table)
                         else:
                             raise
+                    else:
+                        # The initial system.tables snapshot excludes detached tables.
+                        attached = context.ch_ctl.get_table(
+                            detached_table.database,
+                            detached_table.name,
+                            short_query=True,
+                        )
+                        if attached is not None:
+                            remember_existing(attached)
+                    detached_tables_by_name.pop(
+                        (detached_table.database, detached_table.name), None
+                    )
+                    if detached_table.uuid:
+                        detached_tables_by_uuid.pop(detached_table.uuid, None)
 
                 existing_table: Table | None = None
                 drop_reason = "schema mismatches the schema from backup"
@@ -1451,6 +1448,11 @@ class TableBackup(BackupManager):
                     if compare_schema(
                         existing_table.create_statement, table.create_statement
                     ):
+                        if (
+                            existing_table is attached
+                            and existing_table.is_replicated()
+                        ):
+                            self._check_reattached_replica(context, existing_table)
                         logging.debug(
                             f"Table {table_name_for_logs} already exists and its schema is the same as the schema from backup. Skipping it.",
                         )
@@ -1488,6 +1490,11 @@ class TableBackup(BackupManager):
                         drop_reason,
                     )
                     self._drop_existing_table(context, table, existing_table)
+                    existing_tables_by_name.pop(
+                        (existing_table.database, existing_table.name), None
+                    )
+                    if existing_table.uuid:
+                        existing_tables_by_uuid.pop(existing_table.uuid, None)
                     drop_performed = True
                     result.append(table)
 
@@ -1850,7 +1857,7 @@ class TableBackup(BackupManager):
                     table_meta.database, table_meta.name
                 )  # type: ignore
                 attach_parts: list[PartMetadata] = []
-                failed_parts: set[str] = set()
+                failed_part_identities: set[tuple[str, str, str]] = set()
 
                 # Both pools collect these callbacks before the next table.
                 # pylint: disable=cell-var-from-loop
@@ -1861,9 +1868,12 @@ class TableBackup(BackupManager):
                     attach_parts.append(part)
 
                 def download_failed(part: PartMetadata, error: BaseException) -> None:
-                    if not isinstance(error, Exception) or part.name in failed_parts:
+                    if (
+                        not isinstance(error, Exception)
+                        or part.logical_identity in failed_part_identities
+                    ):
                         return
-                    failed_parts.add(part.name)
+                    failed_part_identities.add(part.logical_identity)
                     context.restore_context.add_failed_part(part, error)
                     context.restore_context.change_part_state(PartState.INVALID, part)
                     logging.warning(
@@ -1886,7 +1896,16 @@ class TableBackup(BackupManager):
                 for data_path, disk in table.paths_with_disks:
                     if disk.type == "local":
                         local_parts.prepare(Path(data_path) / "detached")
-                for part in table_meta.get_parts():
+                parts = table_meta.get_parts()
+                if context.config_root["restore"].get("largest_parts_first", True):
+                    parts.sort(
+                        key=lambda part: (
+                            0
+                            if part.disk_name in context.backup_meta.cloud_storage.disks
+                            else -part.size
+                        )
+                    )
+                for part in parts:
                     if context.restore_context.part_restored(part):
                         if part.disk_name in context.backup_meta.cloud_storage.disks:
                             # Retry marker cleanup if the previous invocation stopped
@@ -2224,56 +2243,47 @@ class TableBackup(BackupManager):
     ) -> list[Table]:
         logging.info("Restoring tables")
         errors: list[tuple[Table, Exception]] = []
-        unprocessed = deque(table for table in tables)
-        while unprocessed:
-            table = unprocessed.popleft()
-            try:
-                logging.debug(
-                    "Trying to restore table object for table {}",
-                    f"{table.database}.{table.name}",
-                )
-                self._restore_table_object(context, databases[table.database], table)
-            except Exception as e:
-                errors.append((table, e))
-                unprocessed.append(table)
-                logging.debug(f"Errors {len(errors)}, unprocessed {len(unprocessed)}")
-                if len(errors) > len(unprocessed):
-                    logging.error(
-                        f'Failed to restore "{table.database}"."{table.name}" with "{repr(e)}",'
-                        " no retries anymore"
+        pending = list(tables)
+        restored_replicas = []
+        while pending:
+            progress = False
+            rejected = []
+            for table in pending:
+                try:
+                    self._restore_table_object(
+                        context, databases[table.database], table
                     )
-                    break
-                logging.warning(
-                    f'Failed to restore "{table.database}"."{table.name}" with "{repr(e)}",'
-                    " will retry after restoring other tables"
-                )
-            else:
-                errors.clear()
+                    progress = True
+                    if table.is_replicated():
+                        restored_replicas.append(table)
+                except ClickhouseMissingDependency as error:
+                    rejected.append((table, error))
+                except Exception as error:
+                    errors.append((table, error))
 
-        self._check_readonly_restored_tables(context, tables, errors)
+            if not progress:
+                errors.extend(rejected)
+                break
+            pending = [table for table, _ in rejected]
+
+        if restored_replicas:
+            try:
+                self._check_readonly_restored_tables(context, restored_replicas, errors)
+            except Exception as error:
+                errors.extend((table, error) for table in restored_replicas)
 
         logging.info("Restoring tables completed")
 
         if errors:
-            logging.error(
-                "Failed to restore tables:\n{}",
-                "\n".join(f'"{v.database}"."{v.name}": {e!r}' for v, e in errors),
+            details = "\n".join(
+                f"{table.database}.{table.name}: {error}" for table, error in errors
             )
-
             if keep_going:
-                return list(set(table for table, _ in errors))
-
-            failed_tables = sorted(
-                list(
-                    set(
-                        f"`{t.database}`.`{t.name}`"
-                        for t in set(table for table, _ in errors)
-                    )
-                )
-            )
+                logging.error("Failed to restore tables:\n{}", details)
+                return [table for table, _ in errors]
             raise ClickhouseBackupError(
-                f'Failed to restore tables: {", ".join(failed_tables)}'
-            )
+                f"Failed to restore tables:\n{details}"
+            ) from errors[0][1]
 
         return []
 
@@ -2291,12 +2301,8 @@ class TableBackup(BackupManager):
             (replica["database"], replica["table"])
             for replica in context.ch_ctl.get_replicas(readonly=True)
         }
-        has_errors = {(table.database, table.name) for table, _ in errors}
         for table in tables:
-            if (table.database, table.name) not in has_errors and (
-                table.database,
-                table.name,
-            ) in readonly_tables:
+            if (table.database, table.name) in readonly_tables:
                 errors.append(
                     (
                         table,
@@ -2310,42 +2316,43 @@ class TableBackup(BackupManager):
         db: Database,
         table: Table,
     ) -> None:
-        try:
-            use_create_method_for_merge_tree = (
-                db.is_replicated_db_engine() and context.ch_ctl.ch_version_ge("24.9")
-            )
+        """Create or attach the table, then restore its replica if necessary."""
+        use_create_method_for_merge_tree = (
+            db.is_replicated_db_engine() and context.ch_ctl.ch_version_ge("24.9")
+        )
+        attach = (
+            (table.is_merge_tree() and not use_create_method_for_merge_tree)
+            or table.is_materialized_view()
+            or table.is_external_engine()
+            or table.is_distributed()
+        )
+        convert = to_attach_query if attach else to_create_query
+        table.create_statement = convert(table.create_statement)
+        context.ch_ctl.create_table(table)
+        if attach and table.is_replicated():
+            TableBackup._restore_attached_replica(context, table)
 
-            if (
-                (table.is_merge_tree() and not use_create_method_for_merge_tree)
-                or table.is_materialized_view()
-                or table.is_external_engine()
-                or table.is_distributed()
-            ):
-                logging.debug(
-                    f"Trying to restore table `{db.name}`.`{table.name}` by ATTACH method"
-                )
-                table.create_statement = to_attach_query(table.create_statement)
-                context.ch_ctl.create_table(table)
-                if table.is_replicated():
-                    TableBackup._download_parts_of_other_replicas(context, table)
-                    return context.ch_ctl.restore_replica(table)
-            else:
-                logging.debug(
-                    f"Trying to restore table `{db.name}`.`{table.name}` by CREATE method"
-                )
-                table.create_statement = to_create_query(table.create_statement)
-                context.ch_ctl.create_table(table)
-        except Exception as e:
-            logging.debug(
-                f"Failed to restore table `{db.name}`.`{table.name}`. Removing it. Exception: {e}"
-            )
-            if table.is_dictionary():
-                context.ch_ctl.drop_dictionary_if_exists(table)
-            else:
-                context.ch_ctl.drop_table_if_exists(table)
+    @staticmethod
+    def _restore_attached_replica(context: BackupContext, table: Table) -> None:
+        try:
+            TableBackup._download_parts_of_other_replicas(context, table)
+            context.ch_ctl.restore_replica(table)
+        except Exception as error:
             raise ClickhouseBackupError(
-                f"Failed to restore table: {table.database}.{table.name}"
-            )
+                f"Attached {table.database}.{table.name}, but replica restoration failed: {error}"
+            ) from error
+
+    @staticmethod
+    def _check_reattached_replica(context: BackupContext, table: Table) -> None:
+        # Detached replicas were absent from the initial system.replicas query.
+        if context.ch_ctl.get_replicas(table.database, [table.name], readonly=True):
+            TableBackup._restore_attached_replica(context, table)
+            if not context.ch_ctl.get_replicas(
+                table.database, [table.name], readonly=False
+            ):
+                raise ClickhouseBackupError(
+                    f"{table.database}.{table.name} is not writable after SYSTEM RESTORE REPLICA"
+                )
 
     @staticmethod
     def _download_parts_of_other_replicas(context: BackupContext, table: Table) -> None:

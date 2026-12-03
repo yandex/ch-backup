@@ -8,9 +8,14 @@ from hamcrest import assert_that, equal_to
 from ch_backup.clickhouse.object_storage_metadata import parse_object_storage_metadata
 from ch_backup.util import CLOUD_STORAGE_EXCLUDE_FILE_NAMES
 from tests.integration.modules import s3
-from tests.integration.modules.clickhouse import ClickhouseClient, get_part_path
-from tests.integration.modules.docker import get_container
+from tests.integration.modules.clickhouse import (
+    ClickhouseClient,
+    get_part_path,
+    restart_clickhouse_and_wait,
+)
+from tests.integration.modules.docker import get_container, put_file
 from tests.integration.modules.steps import get_step_data
+from tests.integration.modules.templates import render_template
 
 
 @given("a working s3")
@@ -20,6 +25,28 @@ def step_wait_for_s3_alive(context):
     the buckets specified in the config are created.
     """
     s3.wait_for_s3_buckets(context)
+
+
+@given("the s3 disk on {node:w} can access only bucket {bucket}")
+def step_restrict_disk_credentials(context, node, bucket):
+    server = get_container(context, context.conf["s3"]["container"])
+    command = (
+        "s3.configure -user=restore-disk -access_key=disk-key -secret_key=disk-secret "
+        f"-actions=Read,Write,List,Tagging -buckets={bucket} -apply"
+    )
+    status, output = server.exec_run(
+        ["sh", "-c", 'echo "$1" | weed shell', "sh", command]
+    )
+    assert status == 0, output
+    put_file(
+        get_container(context, node),
+        b"""<clickhouse><storage_configuration><disks><s3>
+            <access_key_id>disk-key</access_key_id>
+            <secret_access_key>disk-secret</secret_access_key>
+        </s3></disks></storage_configuration></clickhouse>""",
+        "/etc/clickhouse-server/config.d/zz-scoped-disk.xml",
+    )
+    restart_clickhouse_and_wait(context, node)
 
 
 @then("s3 contains {count:d} objects")
@@ -46,6 +73,7 @@ def step_cloud_storage_bucket_contains_files(context, bucket, count):
 
 @then('s3 bucket {bucket} contains objects with prefix "{prefix}"')
 def step_cloud_storage_bucket_contains_prefix(context, bucket, prefix):
+    prefix = render_template(context, prefix)
     s3_client = s3.S3Client(context, bucket)
     objects = s3_client.list_objects(prefix)
     assert_that(
@@ -57,6 +85,7 @@ def step_cloud_storage_bucket_contains_prefix(context, bucket, prefix):
 
 @then('s3 bucket {bucket} contains no objects with prefix "{prefix}"')
 def step_cloud_storage_bucket_has_no_prefix(context, bucket, prefix):
+    prefix = render_template(context, prefix)
     s3_client = s3.S3Client(context, bucket)
     objects = s3_client.list_objects(prefix)
     assert_that(
@@ -252,3 +281,28 @@ def step_saved_s3_objects_unchanged(context):
         assert (
             client.download_data(key) == data
         ), f"Source object changed: {bucket}/{key}"
+
+
+@when('we save S3 object keys in bucket {bucket} with prefix "{prefix}"')
+def step_save_s3_prefix_keys(context, bucket, prefix):
+    prefix = render_template(context, prefix)
+    keys = set(s3.S3Client(context, bucket).list_objects(prefix))
+    assert keys, f"No objects under {prefix}"
+    context.s3_prefix_keys = (bucket, prefix, keys)
+
+
+@then("the saved S3 prefix contains a nonempty subset of its original keys")
+def step_saved_s3_prefix_shrank(context):
+    """Compare all current object keys with the snapshot taken before deletion."""
+    bucket, prefix, saved = context.s3_prefix_keys
+    remaining = set(s3.S3Client(context, bucket).list_objects(prefix))
+    assert remaining and remaining < saved
+
+
+@then("saved S3 objects are {state:w}")
+def step_saved_s3_objects(context, state):
+    bucket, prefix, saved = context.s3_prefix_keys
+    keys = set(s3.S3Client(context, bucket).list_objects(prefix))
+    assert state in ("retained", "deleted")
+    assert keys & saved == (saved if state == "retained" else set())
+    assert keys - saved == {prefix + "foreign"}
