@@ -2,8 +2,14 @@
 Unit tests schema module.
 """
 
+import pytest
+
 from ch_backup.clickhouse.models import Database, Table
-from ch_backup.clickhouse.schema import rewrite_database_schema, rewrite_table_schema
+from ch_backup.clickhouse.schema import (
+    CreateQuery,
+    rewrite_database_schema,
+    rewrite_table_schema,
+)
 from tests.unit.utils import parametrize
 
 UUID = "223b4576-76f0-4ed3-976f-46db82af82a9"
@@ -355,4 +361,18 @@ def test_rewrite_database_schema_overrides_only_replica_argument():
     assert rewrite_database_schema(db, db_sql, override_replica_name="{replica}") == (
         "CREATE DATABASE `test_db` ENGINE = Replicated('/db', '{shard}', '{replica}') "
         "COMMENT '1'"
+    )
+
+
+@pytest.mark.parametrize("saved_inner", [None, "9e881a76-381f-462f-8cef-b9608d3badac"])
+def test_edit_materialized_view_header(saved_inner):
+    name = r'`db\\path`."a""b"'
+    inner = f" TO INNER UUID '{saved_inner}'" if saved_inner else ""
+    select = f" AS SELECT * FROM {name} WHERE n = {{n:UInt64}}"
+    query = CreateQuery.parse(f"CREATE MATERIALIZED VIEW {name}{inner}{select}")
+    edited = query.with_command("ATTACH").with_uuid_if_missing(
+        UUID, inner_uuid=INNER_UUID
+    )
+    assert edited.sql(target="db.v") == (
+        f"ATTACH MATERIALIZED VIEW db.v UUID '{UUID}' TO INNER UUID '{saved_inner or INNER_UUID}'{select}"
     )
