@@ -3,26 +3,74 @@ Utilities for schema manipulation.
 """
 
 import re
+from dataclasses import dataclass, replace
+from typing import Literal
 
 from ch_backup import logging
-from ch_backup.clickhouse.ddl import ddl_target
+from ch_backup.clickhouse.ddl import ddl_target, replace_ddl_target
 from ch_backup.clickhouse.models import Database, Table
-from ch_backup.clickhouse.storage_schema import find_merge_tree_engine
+from ch_backup.clickhouse.storage_schema import find_merge_tree_engine, top_level_sql
 from ch_backup.util import escape, sql_string_literal
+
+
+@dataclass(frozen=True)
+class CreateQuery:
+    """A saved CREATE or ATTACH header and the SQL that follows its target."""
+
+    _header: str
+    body: str
+    is_qualified: bool
+
+    @classmethod
+    def parse(cls, statement: str) -> "CreateQuery":
+        """Split the saved SQL immediately after the object name."""
+        name = ddl_target(statement)
+        return cls(
+            statement[: name.end()],
+            statement[name.end() :],
+            name["database"] is not None,
+        )
+
+    def with_command(self, command: Literal["CREATE", "ATTACH"]) -> "CreateQuery":
+        """Change the leading CREATE or ATTACH keyword."""
+        return replace(self, _header=re.sub(r"\S+", command, self._header, count=1))
+
+    def with_uuid_if_missing(
+        self, uuid: str, *, inner_uuid: str | None = None
+    ) -> "CreateQuery":
+        """Add missing UUID clauses. An existing object UUID can follow the column list."""
+        surface = (
+            top_level_sql(self.body)
+            if "UUID" in self.body.upper() or inner_uuid
+            else self.body
+        )
+        if re.match(r"\s*UUID\b", surface, re.IGNORECASE):
+            return self
+        clause = " UUID " + sql_string_literal(uuid)
+        if inner_uuid and not re.match(r"\s*TO\b", surface, re.IGNORECASE):
+            clause += " TO INNER UUID " + sql_string_literal(inner_uuid)
+        return replace(self, body=clause + self.body)
+
+    def sql(self, *, target: str | None = None, body: str | None = None) -> str:
+        """Render the statement with optional replacements for the target and body."""
+        header = (
+            self._header if target is None else replace_ddl_target(self._header, target)
+        )
+        return header + (self.body if body is None else body)
 
 
 def to_attach_query(create_query: str) -> str:
     """
     Convert CREATE table query to ATTACH one.
     """
-    return re.sub("^CREATE", "ATTACH", create_query)
+    return CreateQuery.parse(create_query).with_command("ATTACH").sql()
 
 
 def to_create_query(create_query: str) -> str:
     """
-    Convert CREATE table query to ATTACH one.
+    Convert an ATTACH query to CREATE.
     """
-    return re.sub("^ATTACH", "CREATE", create_query)
+    return CreateQuery.parse(create_query).with_command("CREATE").sql()
 
 
 def rewrite_table_schema(
@@ -36,10 +84,12 @@ def rewrite_table_schema(
     Rewrite table schema.
     """
     logging.info("Rewriting schema for table {!r}.{!r}", table.database, table.name)
-    statement = table.create_statement
-    name = ddl_target(statement)
-    target = name[0] if name["database"] is not None else table.qualified_name
-    body = statement[name.end() :]
+    query = CreateQuery.parse(table.create_statement)
+    if add_uuid and table.uuid:
+        query = query.with_uuid_if_missing(
+            table.uuid, inner_uuid=inner_uuid if table.is_view() else None
+        )
+    body = query.body
     if force_non_replicated_engine:
         engine = find_merge_tree_engine(body)
         if engine is not None and engine["engine"].startswith("Replicated"):
@@ -75,13 +125,8 @@ def rewrite_table_schema(
                 f"{body[end:]}"
             )
 
-    if add_uuid and not re.search(r"UUID '\w{8}-\w{4}-\w{4}-\w{4}-\w{12}'", body):
-        uuid_clause = f" UUID '{table.uuid}'"
-        if table.is_view() and inner_uuid:
-            uuid_clause += f" TO INNER UUID '{inner_uuid}'"
-        body = uuid_clause + body
-
-    table.create_statement = statement[: name.start()] + target + body
+    target = None if query.is_qualified else table.qualified_name
+    table.create_statement = query.sql(target=target, body=body)
 
 
 def rewrite_database_schema(
@@ -93,8 +138,8 @@ def rewrite_database_schema(
     """
     Rewrite database schema
     """
-    name = ddl_target(db_sql)
-    body = db_sql[name.end() :]
+    query = CreateQuery.parse(db_sql)
+    body = query.body
     if force_non_replicated_engine:
         body = re.sub(
             r"ENGINE\s*=\s*Replicated\('[^']*'\s*,\s*'[^']*'\s*,\s*'[^']*'\s*\)",
@@ -114,7 +159,7 @@ def rewrite_database_schema(
                 f"{body[:start]}{sql_string_literal(override_replica_name)}{body[end:]}"
             )
 
-    return f"{db_sql[:name.start()]}`{escape(db.name)}`{body}"
+    return query.sql(target=f"`{escape(db.name)}`", body=body)
 
 
 def embedded_schema_db_sql(db: Database) -> str:
