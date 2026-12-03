@@ -26,11 +26,12 @@ With `--keep-going`, other parts continue restoring; without it, the command
 stops with the download or copy error. With `--keep-going`, set
 `backup.restore_fail_on_attach_error: true` to return a nonzero exit code if any
 part failed to download, copy, or attach. The default remains `false`.
-A new restore invocation retries invalid parts, attaches already downloaded
-parts, and skips restored parts.
+A new restore invocation retries invalid parts and skips restored parts. For
+`DOWNLOADED`, local parts are downloaded again because files in `detached/` may have
+changed. Completed cloud copies are reused.
 Successfully downloaded parts are attached in their original part order,
 regardless of download completion order. Saved failure details survive restores
-of other tables; a part's error is removed after that part is successfully attached.
+of other tables. A new attempt replaces the previous attempt's diagnostic.
 Only failures from the current invocation affect its exit code.
 
 Local parts are downloaded to `detached/.ch-backup-restore/<part>` on
@@ -57,6 +58,40 @@ Older releases used `.ch-backup-<uuid>` directories that cannot be matched to
 their destination automatically. After workers have stopped,
 inspect legacy `.ch-backup-<uuid>.previous` directories for old parts to recover
 before manually removing obsolete staging directories.
+
+## Resuming a restore
+
+Restore stores each part's status, attempt ID and error together in SQLite.
+Download progress is committed every 100 changes and before the table's first
+ATTACH. After a crash, downloads in the unfinished batch may run again.
+Each ATTACH runs after its query ID is committed. For consecutive successful
+requests, the same transaction confirms the previous part and records the next
+query ID. Restore commits the last result before clearing cloud copy markers.
+Errors are recorded immediately.
+Keep the journal (default `/var/lib/clickhouse/ch-backup/restore.db`) on persistent
+local storage in a directory writable only by the restore user. Stop older restores
+before upgrading. The first restore at the default path imports the former
+`/tmp/ch_backup_restore_state.json`. Legacy JSON is preserved at
+`<journal>.legacy.json`. Its table names remain reserved because they lack a backup
+and target identity. Resume with the same journal, including after success.
+Partial restores retain entries for other tables.
+
+Use a single ClickHouse node. Before issuing new ATTACH commands, restore verifies
+that a probe completes in that node's `system.query_log`. Each ATTACH enables
+unsampled query logging with no minimum duration. After a lost response, restore
+waits for the original query and verifies its completion. An unconfirmed outcome,
+including a server error, leaves the part `ATTACHING` and reports the backup, node,
+table, part and query ID even with `--keep-going`.
+
+Restore access to the log and retry. If the record is gone, retain the journal
+and target for investigation. Part names or missing files in `detached/` alone
+cannot identify the attempt. Recover into empty tables with a separate journal.
+Use a separate instance if the original command or workers might still be active.
+For another backup on the same host, prepare empty tables and select a new journal:
+
+```sh
+ch-backup --config-parameter backup.restore_context_path /var/lib/clickhouse/ch-backup/newer.db restore newer
+```
 
 ## Local TAR restore settings
 

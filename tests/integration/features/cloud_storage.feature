@@ -1002,18 +1002,7 @@ Feature: Backup & Clean & Restore
     """
     0
     """
-    When we execute command on clickhouse02
-    """
-    python3 - <<'PY'
-    import json
-    with open('/tmp/ch_backup_restore_state.json') as stream:
-        state = json.load(stream)
-    assert state['databases']['test_db']['restore_retry']['all_1_1_0'] == 'invalid', state
-    error = state['failed']['test_db']['restore_retry']['failed_parts']['all_1_1_0']
-    assert 'clickhouse-disks call failed' in error, error
-    assert 'NO_FILE_IN_DATA_PART' not in error, error
-    PY
-    """
+    Then part "all_1_1_0" of test_db.restore_retry has restore state "invalid" with error "clickhouse-disks call failed" on clickhouse02
     # Leave the destination and restore state intact. Only repair the source.
     When we restore saved S3 objects
     And we restore clickhouse backup #0 to clickhouse02
@@ -1023,16 +1012,7 @@ Feature: Backup & Clean & Restore
     """
     Then the user's data equal to saved one on clickhouse02
     And data part checksums equal to saved ones on clickhouse02
-    When we execute command on clickhouse02
-    """
-    python3 - <<'PY'
-    import json
-    with open('/tmp/ch_backup_restore_state.json') as stream:
-        state = json.load(stream)
-    assert state['databases']['test_db']['restore_retry']['all_1_1_0'] == 'restored', state
-    assert not state['failed'], state
-    PY
-    """
+    Then part "all_1_1_0" of test_db.restore_retry has restore state "restored" on clickhouse02
 
     Examples:
       | mode | keep_going   | error_message                |

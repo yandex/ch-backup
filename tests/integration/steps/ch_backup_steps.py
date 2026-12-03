@@ -374,13 +374,40 @@ def step_get_ch_backup_version(context, node):
 
 
 @then('part "{part}" of {database:w}.{table:w} has restore state "{state}" on {node:w}')
-def step_part_restore_state(context, part, database, table, state, node):
+@then(
+    'part "{part}" of {database:w}.{table:w} has restore state "{state}" with error "{message}" on {node:w}'
+)
+def step_part_restore_state(context, part, database, table, state, node, message=None):
+    """Read the committed row with a separate SQLite connection."""
     # pylint: disable=too-many-positional-arguments
     result = get_container(context, node).exec_run(
-        ["cat", "/tmp/ch_backup_restore_state.json"], user="root"
+        [
+            "python3",
+            "-c",
+            "import json,sqlite3,sys; "
+            "db=sqlite3.connect('file:/var/lib/clickhouse/ch-backup/restore.db?mode=ro',uri=True); "
+            "print(json.dumps(db.execute('SELECT state,attempt,error FROM parts WHERE db=? AND tbl=? AND name=?',sys.argv[1:]).fetchone()))",
+            database,
+            table,
+            part,
+        ],
+        user="root",
     )
     assert result.exit_code == 0, result.output
-    saved = json.loads(result.output)
-    assert saved["databases"][database][table][part] == state, saved
-    failures = saved["failed"].get(database, {}).get(table, {}).get("failed_parts", {})
-    assert (part in failures) == (state == "invalid"), failures
+    row = json.loads(result.output)
+    assert row is not None, f"Missing journal entry for {database}.{table} part {part}"
+    saved_state, attempt, error = row
+    assert saved_state == state and attempt
+    if state == "attaching" and error:
+        assert (
+            f"table {database}.{table}, part {part}, query_id={attempt}"
+            in context.response
+        )
+    elif state == "invalid":
+        assert error, error
+        if message:
+            assert (
+                message.lower() in error.lower() and "NO_FILE_IN_DATA_PART" not in error
+            ), error
+    elif state != "attaching":
+        assert error is None, error

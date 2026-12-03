@@ -46,6 +46,8 @@ _RESTORE_WIRE_FRAME = (
 )
 _RESTORE_BUFFER = parse_size("129 MiB")
 
+DEFAULT_RESTORE_CONTEXT_PATH = "/var/lib/clickhouse/ch-backup/restore.db"
+
 DEFAULT_CONFIG: dict[str, Any] = {
     "clickhouse": {
         "data_path": "/var/lib/clickhouse",
@@ -137,8 +139,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "override_replica_name": "{replica}",
         "force_non_replicated": False,
         "backup_access_control": False,
-        "restore_context_path": "/tmp/ch_backup_restore_state.json",  # nosec
-        "restore_context_sync_threshold_ops": 100,
+        "restore_context_path": DEFAULT_RESTORE_CONTEXT_PATH,
         "validate_part_after_upload": False,
         "restore_fail_on_attach_error": False,
         "fail_on_unparsable_part_metadata": False,
