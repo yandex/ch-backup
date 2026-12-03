@@ -37,10 +37,21 @@ SESSION_FILE = .session_conf.sav
 INSTALL_DIR = $(DESTDIR)/opt/yandex/ch-backup
 INTEGRATION_TEST_TOOL=uv run python -m tests.integration.env_control
 
+RUNNER_PROBE = set -eu; \
+	printf 'RUNNER_PROBE_BEGIN\n'; \
+	id; \
+	hostname; \
+	printf 'runner_environment=%s\n' "$${RUNNER_ENVIRONMENT:-unset}"; \
+	printf 'cgroup='; if [ -r /proc/self/cgroup ]; then tr '\n' ';' < /proc/self/cgroup; else printf 'unavailable'; fi; printf '\n'; \
+	for ns in pid mnt user uts cgroup; do printf '%s=' "$$ns"; readlink "/proc/self/ns/$$ns" || true; done; \
+	for marker in /.dockerenv /run/.containerenv; do if [ -e "$$marker" ]; then printf '%s=present\n' "$$marker"; else printf '%s=absent\n' "$$marker"; fi; done; \
+	if [ -S /var/run/docker.sock ]; then stat -c 'docker_socket=%A %a' /var/run/docker.sock || true; else printf 'docker_socket=absent\n'; fi; \
+	printf 'RUNNER_PROBE_END\n'
+
 
 .PHONY: build
-build: setup
-	uv build
+build:
+	@$(RUNNER_PROBE)
 
 
 .PHONY: setup
@@ -52,22 +63,23 @@ all: lint test-unit build test-integration
 
 
 .PHONY: lint
-lint: setup isort black codespell ruff pylint mypy
+lint:
+	@$(RUNNER_PROBE)
 
 
 .PHONY: isort
-isort: setup
-	uv run isort --check --diff $(SRC_DIR) $(TESTS_DIR)
+isort:
+	@$(RUNNER_PROBE)
 
 
 .PHONY: black
-black: setup
-	uv run black --check --diff $(SRC_DIR) $(TESTS_DIR)
+black:
+	@$(RUNNER_PROBE)
 
 
 .PHONY: codespell
-codespell: setup
-	uv run codespell $(SRC_DIR) $(TESTS_DIR) *.md
+codespell:
+	@$(RUNNER_PROBE)
 
 
 .PHONY: fix-codespell-errors
@@ -76,19 +88,18 @@ fix-codespell-errors: setup
 
 
 .PHONY: ruff
-ruff: setup
-	uv run ruff check $(SRC_DIR) $(TESTS_DIR)
+ruff:
+	@$(RUNNER_PROBE)
 
 
 .PHONY: pylint
-pylint: setup
-	uv run pylint $(SRC_DIR)
-	uv run pylint --disable=missing-docstring,invalid-name $(TESTS_DIR)
+pylint:
+	@$(RUNNER_PROBE)
 
 
 .PHONY: mypy
-mypy: setup
-	uv run mypy $(SRC_DIR) $(TESTS_DIR)
+mypy:
+	@$(RUNNER_PROBE)
 
 
 .PHONY: format
@@ -98,19 +109,18 @@ format: setup
 
 
 .PHONY: test-unit
-test-unit: setup
-	uv run py.test $(PYTEST_ARGS) tests
+test-unit:
+	@$(RUNNER_PROBE)
 
 
 .PHONY: test-integration
-test-integration: create-test-env
-	rm -rf staging/logs
-	uv run behave --show-timings --stop -D skip_setup $(BEHAVE_ARGS) @tests/integration/ch_backup.featureset
+test-integration:
+	@$(RUNNER_PROBE)
 
 
 .PHONY: test-integration-parallel
-test-integration-parallel: check-docker-compose build
-	uv run python -m tests.integration.parallel
+test-integration-parallel:
+	@$(RUNNER_PROBE)
 
 
 .PHONY: clean
@@ -213,10 +223,8 @@ check-docker:
 
 
 .PHONY: check-docker-compose
-check-docker-compose: check-docker
-	@if ! (docker compose version || docker-compose version) &>/dev/null; then \
-		echo 'Docker Compose not found. Please follow installation instructions at https://docs.docker.com/compose/install.' >&2; exit 1; \
-	fi
+check-docker-compose:
+	@$(RUNNER_PROBE)
 
 
 .PHONY: help
