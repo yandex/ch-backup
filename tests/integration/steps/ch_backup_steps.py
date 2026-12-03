@@ -382,7 +382,7 @@ def step_part_restore_state(context, part, database, table, state, node):
             "python3",
             "-c",
             "import json,sqlite3,sys; "
-            "db=sqlite3.connect('file:/tmp/ch_backup_restore_state.json?mode=ro',uri=True); "
+            "db=sqlite3.connect('file:/var/lib/clickhouse/ch-backup/restore.db?mode=ro',uri=True); "
             "print(json.dumps(db.execute('SELECT state,attempt,error FROM parts WHERE db=? AND tbl=? AND name=?',sys.argv[1:]).fetchone()))",
             database,
             table,
@@ -391,7 +391,9 @@ def step_part_restore_state(context, part, database, table, state, node):
         user="root",
     )
     assert result.exit_code == 0, result.output
-    saved_state, attempt, error = json.loads(result.output)
+    row = json.loads(result.output)
+    assert row is not None, f"Missing journal entry for {database}.{table} part {part}"
+    saved_state, attempt, error = row
     assert saved_state == state and attempt
     if state == "attaching" and error:
         assert (

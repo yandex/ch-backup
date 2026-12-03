@@ -6,16 +6,37 @@ import json
 import os
 import sqlite3
 import tempfile
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from enum import Enum
-from fcntl import LOCK_EX, flock
 from pathlib import Path
 from typing import Iterator, NamedTuple
 from uuid import uuid4
 
 from ch_backup.backup.metadata import PartMetadata
-from ch_backup.command_context import restore_workers
+from ch_backup.command_context import restore_file, restore_workers, wait_exclusive
+from ch_backup.config import DEFAULT_RESTORE_CONTEXT_PATH
 from ch_backup.exceptions import ClickhouseBackupError
+
+LEGACY_RESTORE_PATH = Path("/tmp/ch_backup_restore_state.json")  # nosec
+
+
+@contextmanager
+def _publish(path: Path) -> Iterator[Path]:
+    """Publish a complete file and sync its directory before restore proceeds."""
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as staging:
+        stage = Path(staging.name)
+    try:
+        yield stage
+        with stage.open("rb") as completed:
+            os.fsync(completed.fileno())
+        os.replace(stage, path)
+        directory = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    finally:
+        stage.unlink(missing_ok=True)
 
 
 class PartState(str, Enum):
@@ -53,9 +74,41 @@ class RestoreContext:
     @contextmanager
     def open(self) -> Iterator[None]:
         """Serialize restore processes even when cluster locking is disabled."""
-        with open(str(self.path) + ".lock", "a+b") as lock:
-            flock(lock, LOCK_EX)
-            self._prepare_file()
+        default = self.path == Path(DEFAULT_RESTORE_CONTEXT_PATH)
+        if default:
+            self.path.parent.mkdir(mode=0o700, exist_ok=True)
+            directory = self.path.parent.lstat()
+            if (
+                not self.path.parent.is_dir()
+                or self.path.parent.is_symlink()
+                or directory.st_uid != os.geteuid()
+                or directory.st_mode & 0o022
+            ):
+                raise PermissionError(f"Unsafe restore directory: {self.path.parent}")
+            parent = os.open(self.path.parent.parent, os.O_RDONLY)
+            try:
+                os.fsync(parent)
+            finally:
+                os.close(parent)
+        with ExitStack() as locks:
+
+            def lock_journal(path: Path) -> None:
+                """Serialize initialization and migration at this journal path."""
+                path = Path(str(path) + ".lock")
+                lock = locks.enter_context(restore_file(path, os.O_RDWR | os.O_CREAT))
+                wait_exclusive(lock, path)
+
+            lock_journal(self.path)
+            source = self.path
+            if (
+                default
+                and not os.path.lexists(self.path)
+                and os.path.lexists(LEGACY_RESTORE_PATH)
+            ):
+                source = LEGACY_RESTORE_PATH
+                lock_journal(source)
+                locks.enter_context(restore_workers(source))
+            self._prepare_file(source)
             with closing(sqlite3.connect(self.path)) as self._db:
                 self.resuming.clear()
                 self._failed_parts.clear()
@@ -72,45 +125,57 @@ class RestoreContext:
                 with restore_workers(self.path):
                     yield
 
-    def _prepare_file(self) -> None:
-        """Publish a complete database and retain the legacy JSON before replacing it."""
+    def _prepare_file(self, source: Path) -> None:
+        """Migrate the former default or an in-place JSON journal before using it."""
         legacy = None
-        if self.path.exists():
-            with self.path.open("rb") as stream:
-                if stream.read(16) == b"SQLite format 3\x00":
+        sqlite_source = False
+        diagnostic = None
+        if os.path.lexists(source):
+            with restore_file(source, os.O_RDONLY) as stream:
+                sqlite_source = stream.read(16) == b"SQLite format 3\x00"
+                if sqlite_source and source == self.path:
                     return
-                stream.seek(0)
-                try:
-                    legacy = json.load(stream)
-                except (UnicodeError, json.JSONDecodeError) as error:
-                    raise ClickhouseBackupError(
-                        f"Invalid legacy restore journal: {self.path}"
-                    ) from error
-                if not isinstance(legacy, dict) or "databases" not in legacy:
-                    raise ClickhouseBackupError(f"Invalid restore journal: {self.path}")
-        with tempfile.NamedTemporaryFile(dir=self.path.parent, delete=False) as staging:
-            stage = Path(staging.name)
-        try:
+                if sqlite_source:
+                    archive = Path(str(source) + ".legacy.json")
+                    if os.path.lexists(archive):
+                        with restore_file(archive, os.O_RDONLY) as original:
+                            diagnostic = original.read()
+                else:
+                    stream.seek(0)
+                    diagnostic = stream.read()
+                    try:
+                        legacy = json.loads(diagnostic)
+                    except (UnicodeError, json.JSONDecodeError) as error:
+                        raise ClickhouseBackupError(
+                            f"Invalid legacy restore journal: {source}"
+                        ) from error
+                    if not isinstance(legacy, dict) or "databases" not in legacy:
+                        raise ClickhouseBackupError(
+                            f"Invalid restore journal: {source}"
+                        )
+        with _publish(self.path) as stage:
             with closing(sqlite3.connect(stage)) as db:
                 db.execute("PRAGMA fullfsync=ON")
-                self._initialize(db, legacy)
-            if legacy is not None:
-                original = Path(str(self.path) + ".legacy.json")
-                if not original.exists():
-                    os.link(self.path, original)
-                elif not original.samefile(self.path):
-                    raise ClickhouseBackupError(
-                        f"Legacy restore journal already exists: {original}"
-                    )
-            directory = os.open(self.path.parent, os.O_RDONLY)
-            try:
-                os.fsync(directory)
-                os.replace(stage, self.path)
-                os.fsync(directory)
-            finally:
-                os.close(directory)
-        finally:
-            stage.unlink(missing_ok=True)
+                if sqlite_source:
+                    with closing(
+                        sqlite3.connect(
+                            source.absolute().as_uri() + "?mode=ro", uri=True
+                        )
+                    ) as old:
+                        old.backup(db)
+                else:
+                    self._initialize(db, legacy)
+            if diagnostic is not None:
+                archive = Path(str(self.path) + ".legacy.json")
+                if os.path.lexists(archive):
+                    with restore_file(archive, os.O_RDONLY) as original:
+                        if original.read() != diagnostic:
+                            raise ClickhouseBackupError(
+                                f"Legacy restore journal already exists: {archive}"
+                            )
+                else:
+                    with _publish(archive) as copy:
+                        copy.write_bytes(diagnostic)
 
     @staticmethod
     def _initialize(db_conn: sqlite3.Connection, legacy: dict | None) -> None:
@@ -222,6 +287,19 @@ class RestoreContext:
             elif new.state == PartState.RESTORED:
                 self._failed_parts.discard(part.logical_identity)
         return changed
+
+    def finish_attach(
+        self,
+        part: PartMetadata,
+        pending: Progress,
+        state: PartState,
+        error: str | None = None,
+    ) -> None:
+        """Commit a confirmed outcome only for the ATTACH that was sent."""
+        if not self.transition(part, pending, Progress(state, pending.attempt), error):
+            raise ClickhouseBackupError(
+                f"Conflicting ATTACH for {part.name}, query_id={pending.attempt}"
+            )
 
     def note_attach_error(
         self, part: PartMetadata, pending: Progress, error: str

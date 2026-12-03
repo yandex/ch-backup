@@ -215,6 +215,93 @@ def test_legacy_import_and_partial_resume(tmp_path):
     assert Path(str(journal.path) + ".legacy.json").read_bytes() == raw
 
 
+@pytest.mark.parametrize("sqlite_source", [False, True])
+def test_migrate_former_default(tmp_path, monkeypatch, sqlite_source):
+    """Preserve diagnostics or committed WAL entries when switching the default path."""
+    old = tmp_path / "old.json"
+    new = tmp_path / "durable" / "restore.db"
+    monkeypatch.setattr(
+        "ch_backup.backup.restore_context.DEFAULT_RESTORE_CONTEXT_PATH", str(new)
+    )
+    monkeypatch.setattr("ch_backup.backup.restore_context.LEGACY_RESTORE_PATH", old)
+    raw = b'{"databases":{"db":{"tbl":{"all_1_1_0":"restored"}}}}'
+    old.write_bytes(raw)
+    journal = RestoreContext({"restore_context_path": new})
+    with ExitStack() as stack:
+        if sqlite_source:
+            with RestoreContext({"restore_context_path": old}).open():
+                pass
+            writer = stack.enter_context(closing(sqlite3.connect(old)))
+            with writer:
+                writer.execute(
+                    "INSERT INTO parts VALUES('db','tbl','all_1_1_0','checksum','attaching','lost','error')"
+                )
+            assert Path(str(old) + "-wal").stat().st_size > 0
+        with journal.open():
+            assert journal.target("db", "tbl") == ("", "[null]")
+            assert _row(new) == (
+                ("attaching", "lost", "error") if sqlite_source else None
+            )
+            assert journal.transition(
+                _part("other"), None, Progress(PartState.RESTORED, "new")
+            )
+        if not sqlite_source:
+            assert old.read_bytes() == raw
+    with journal.open():
+        assert _row(new, "other") == ("restored", "new", None)
+    assert Path(str(new) + ".legacy.json").read_bytes() == raw
+
+
+def test_attach_logging_preflight_skips_completed_and_schema_only(tmp_path):
+    """Require a readable log only when the selection still needs a new ATTACH."""
+    context, meta = _context(tmp_path)
+    journal = context.restore_context
+    with journal.open():
+        context.ch_ctl.check_attach_log.side_effect = PermissionError("log forbidden")
+        with pytest.raises(PermissionError, match="log forbidden"):
+            prepare_progress(context, [meta], ["db"], (), skipped_disks=())
+        assert journal.target("db", "tbl") is None
+        prepare_progress(context, [meta], ["db"], ())
+        journal.bind(
+            "db",
+            "tbl",
+            journal.scope,
+            table_generation(context.ch_ctl.get_table.return_value),
+        )
+        journal.transition(_part(), None, Progress(PartState.ATTACHING, "original"))
+        context.ch_ctl.attach_outcome.return_value = "restored"
+        prepare_progress(context, [meta], ["db"], (), skipped_disks=())
+        prepare_progress(context, [meta], ["db"], (), skipped_disks=())
+        context.ch_ctl.check_attach_log.assert_called_once_with("node")
+        assert _row(journal.path) == ("restored", "original", None)
+
+
+@pytest.mark.parametrize("recorded", [True, False])
+def test_probe_requires_its_completion_on_the_issuing_node(recorded):
+    """A readable but stale query_log cannot pass the preflight probe."""
+    ctl = object.__new__(ClickhouseCTL)
+    ctl._ch_version = "24.8"
+    ctl._timeout = 0
+    ctl._ch_client = Mock()
+    command = f"SELECT {ctl._restore_node_sql()} FORMAT TSVRaw"
+    finish = {"node": "host/id", "type": "QueryFinish", "query": command}
+    ctl._ch_client.query.side_effect = [
+        "host/id",
+        {"data": [finish] if recorded else []},
+    ]
+    if recorded:
+        ctl.check_attach_log("host/id")
+    else:
+        with pytest.raises(ClickhouseBackupError, match="Cannot verify query logging"):
+            ctl.check_attach_log("host/id")
+    probe, lookup = ctl._ch_client.query.call_args_list
+    assert probe.kwargs["settings"]["log_queries_probability"] == 1
+    assert (
+        lookup.kwargs["settings"]["param_attempt"]
+        == probe.kwargs["settings"]["query_id"]
+    )
+
+
 @pytest.mark.parametrize("failed_state", ["attaching", "restored"])
 def test_sqlite_error_stops_keep_going(tmp_path, failed_state):
     """Do not send ATTACH before commit or clean the cloud marker after a failed commit."""
@@ -271,6 +358,7 @@ def test_sqlite_error_stops_keep_going(tmp_path, failed_state):
     "event",
     [
         "ExceptionWhileProcessing",
+        "ExceptionBeforeStart",
         "missing",
         "unavailable",
         "wrong query",
@@ -306,7 +394,7 @@ def test_uncertain_outcome_preserves_attempt(tmp_path, event):
     if event == "other node":
         rows = [{"type": "QueryFinish", "query": command, "node": "other"}]
     ctl._ch_client.query.side_effect = [
-        {"data": []},
+        {"data": [{"node": "node", "queries": []}]},
         (
             PermissionError("query log forbidden")
             if event == "unavailable"
@@ -350,11 +438,11 @@ def test_wait_for_running_attach_and_check_exact_query(
     ctl._ch_client = Mock()
     table = Table.make_dummy(database, table_name, "uuid")
     command = f"ALTER TABLE {logged_target} ATTACH PART 'all_1_1_0'"
-    running = [{"query": command}]
+    running = [{"node": "node", "queries": [command]}]
     terminal = [{"query": command, "node": "node", "type": "QueryFinish"}]
     ctl._ch_client.query.side_effect = [
         {"data": running},
-        {"data": []},
+        {"data": [{"node": "node", "queries": []}]},
         {"data": terminal},
     ]
     with patch("ch_backup.clickhouse.control.time.sleep") as poll:
@@ -597,7 +685,7 @@ def _lose_attach_response(rows, applied, events, payload):
                 stream.write(payload.read_bytes() if payload else b"1\n2\n3\n")
             raise requests.ConnectionError("lost response")
         assert params["param_attempt"] == [applied[0]]
-        data = []
+        data = [{"node": "node", "queries": []}]
         if "FROM system.query_log " in sql:
             if not events:
                 raise requests.ConnectionError("log unavailable")

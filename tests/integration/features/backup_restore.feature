@@ -350,7 +350,7 @@ Feature: Backup & Restore
     """
     python3 - <<'PY'
     import sqlite3
-    db = sqlite3.connect('file:/tmp/ch_backup_restore_state.json?mode=ro', uri=True)
+    db = sqlite3.connect('file:/var/lib/clickhouse/ch-backup/restore.db?mode=ro', uri=True)
     state, error = db.execute("SELECT state,error FROM parts WHERE db='test_db' AND tbl=? AND name=?", ('test_table', '0_1_1_0')).fetchone()
     assert state == 'invalid', state
     assert 'ciphertext' in error.lower(), error

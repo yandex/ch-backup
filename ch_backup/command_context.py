@@ -1,12 +1,15 @@
 """Current CLI command context, including propagation to worker processes."""
 
 import os
+import stat
 from contextlib import contextmanager
 from contextvars import ContextVar
-from fcntl import LOCK_EX, LOCK_SH, LOCK_UN, flock
+from fcntl import LOCK_EX, LOCK_NB, LOCK_SH, LOCK_UN, flock
 from pathlib import Path
-from typing import Any, Callable, Generator
+from typing import Any, BinaryIO, Callable, Generator
 from uuid import uuid4
+
+from ch_backup import logging
 
 _current_command: ContextVar[str | None] = ContextVar("current_command", default=None)
 
@@ -18,26 +21,48 @@ restore_lease: ContextVar[WorkerLease | None] = ContextVar(
 restore_fds: ContextVar[tuple[int, ...]] = ContextVar("restore_fds", default=())
 
 
+def restore_file(path: Path, flags: int) -> BinaryIO:
+    """Open a regular, privately owned restore file without following symlinks."""
+    fd = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    info = os.fstat(fd)
+    if (
+        not stat.S_ISREG(info.st_mode)
+        or info.st_uid != os.geteuid()
+        or info.st_nlink != 1
+        or info.st_mode & 0o022
+    ):
+        os.close(fd)
+        raise PermissionError(f"Unexpected owner, permissions or links on {path}")
+    if flags & os.O_RDWR:
+        return os.fdopen(fd, "r+b", buffering=0)
+    return os.fdopen(fd, "rb", buffering=0)
+
+
+def wait_exclusive(stream: BinaryIO, path: Path) -> None:
+    """Identify the lock that is waiting for another restore or orphaned workers."""
+    try:
+        flock(stream, LOCK_EX | LOCK_NB)
+    except BlockingIOError:
+        logging.info("Waiting for restore lock {}", path)
+        flock(stream, LOCK_EX)
+
+
 @contextmanager
 def restore_workers(journal: Path) -> Generator[None, None, None]:
     """Wait for orphaned writers and reject queued work from a previous process."""
-    filename = str(journal) + ".workers"
+    filename = Path(str(journal) + ".workers")
     generation = uuid4().bytes
-    fd = os.open(filename, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(fd, "r+b", buffering=0) as gate:
-        stat = os.fstat(fd)
-        if stat.st_nlink != 1 or stat.st_uid != os.geteuid():
-            raise PermissionError(f"Unexpected owner or links on {filename}")
-        flock(gate, LOCK_EX)
+    with restore_file(filename, os.O_RDWR | os.O_CREAT) as gate:
+        wait_exclusive(gate, filename)
         gate.truncate(0)
         gate.write(generation)
         flock(gate, LOCK_UN)
-        token = restore_lease.set((filename, generation))
+        token = restore_lease.set((str(filename), generation))
         try:
             yield
         finally:
             restore_lease.reset(token)
-            flock(gate, LOCK_EX)
+            wait_exclusive(gate, filename)
             gate.truncate(0)
 
 
@@ -64,7 +89,7 @@ def run_with_command_context(
         if lease is None:
             return func()
         filename, expected = lease
-        with open(filename, "rb") as gate:
+        with restore_file(Path(filename), os.O_RDONLY) as gate:
             flock(gate, LOCK_SH)
             if gate.read() != expected:
                 raise RuntimeError("Restore worker belongs to a finished attempt")

@@ -60,22 +60,42 @@ before manually removing obsolete staging directories.
 
 ## Resuming a restore
 
-Restore commits each part's status, attempt and diagnostic to the local SQLite
-journal at `backup.restore_context_path` (the historical default path ends in
-`.json`). Keep it on a durable local filesystem to resume after reboot. A legacy
-JSON file is preserved at `<path>.legacy.json` with its original diagnostics.
-Only its table names are imported into SQLite. The legacy entries
-lack source and target identity. Restore stops if the selection includes such
-entries. A different backup or a recreated table also requires a separate restore.
-Use a fresh target and a new journal path for a new restore. Retain the previous
-journal until its pending operations have been resolved.
+Restore commits each part's status, attempt ID and error together in SQLite.
+The default journal is `/var/lib/clickhouse/ch-backup/restore.db`. Keep it in a
+directory writable only by the restore user on a persistent local filesystem.
+Point the restore endpoint at a single ClickHouse node. On upgrade,
+stop any older restore processes first. The first restore using the new default
+imports the old `/tmp/ch_backup_restore_state.json` if present. An explicit
+`backup.restore_context_path` still takes precedence. The original JSON and its
+diagnostics are preserved at `<journal>.legacy.json`. Its table names are reserved
+because JSON records cannot establish which backup or target they belong to.
 
-An unresolved `ATTACHING` entry identifies the backup, node, table, part and
-ClickHouse query ID. Resume checks the original command in `system.processes`
-and `system.query_log` on that node. If the outcome is unknown, retain the
-journal and restore access to the query log before retrying. A missing log
-record cannot establish that the part was never attached. Journal errors and
-unknown ATTACH outcomes stop the command even with `--keep-going`.
+Reuse the same journal for the same backup and target, including after a
+successful restore. Entries for omitted tables survive a partial restore. A
+local part marked `DOWNLOADED` is downloaded again because the files in
+`detached/` may have changed since publication.
+
+Before changing the target for a data restore, ch-backup sends a probe and
+waits for its completion record in the issuing node's `system.query_log`. Each ATTACH enables query logging without
+sampling or a minimum duration. If the response is lost, restore waits for the
+original query and looks up its completion on that node. A server error can
+leave an ATTACH unresolved. The command keeps `ATTACHING` and reports the backup,
+node, table, part and query ID even with `--keep-going`.
+
+If the log is temporarily inaccessible, restore access and rerun with the
+same journal. If the record was never written or has expired, preserve the
+journal and the affected target for investigation. Recover into a fresh, empty
+target using a separate journal. If the original command or its workers could
+still be active, use a separate ClickHouse instance. A part name in
+`system.parts` or a missing file in `detached/` alone cannot establish the
+outcome of that attempt.
+
+For a different backup on the same host, start with empty target tables and
+a separate journal. For example, after preparing the empty target, run:
+
+```sh
+ch-backup --config-parameter backup.restore_context_path /var/lib/clickhouse/ch-backup/newer.db restore newer
+```
 
 ## Local TAR restore settings
 

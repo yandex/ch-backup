@@ -570,6 +570,11 @@ class ClickhouseBackup:
                         self._context.config["force_non_replicated"],
                         self._context.config.get("override_replica_name"),
                     ),
+                    skipped_disks=(
+                        (cloud.disks if skip_cloud_storage else ())
+                        if sources.data
+                        else None
+                    ),
                     partial=bool(
                         partial_restore_filter and not partial_restore_filter.is_empty()
                     ),

@@ -13,6 +13,7 @@ from hashlib import md5
 from pathlib import Path
 from tarfile import BLOCKSIZE  # type: ignore
 from typing import Any, Callable, Generator, Iterable, Sequence
+from uuid import uuid4
 
 from ch_backup import logging
 from ch_backup.backup.metadata import DetachedPartMetadata, TableMetadata
@@ -23,6 +24,7 @@ from ch_backup.clickhouse.client import (
     ClickhouseClient,
     ClickhouseConnectTimeout,
     ClickhouseError,
+    ClickhouseMissingDependency,
 )
 from ch_backup.clickhouse.ddl import has_query_parameters, replace_ddl_target
 from ch_backup.clickhouse.models import (
@@ -243,6 +245,18 @@ PART_ATTACH_SQL = strip_query(
     ALTER TABLE {{db_name:Identifier}}.{{table_name:Identifier}}
     ATTACH PART {part_name}
 """
+)
+
+ATTACH_LOG_SETTINGS = {
+    "log_queries": 1,
+    "log_queries_probability": 1,
+    "log_queries_min_type": "QUERY_START",
+    "log_queries_min_query_duration_ms": 0,
+}
+
+RUNNING_ATTACH_SQL = (
+    "SELECT {node} AS node, groupArray(query) AS queries FROM system.processes "
+    "WHERE query_id = {{attempt:String}} AND is_initial_query FORMAT JSON"
 )
 
 PART_ATTACH_LOG_SQL = (
@@ -770,6 +784,22 @@ class ClickhouseCTL:
             return "concat(hostName(), '/', toString(serverUUID()))"
         return "hostName()"
 
+    def check_attach_log(self, node: str) -> None:
+        """Require one completed probe in the issuing node's log before target changes."""
+        query_id = str(uuid4())
+        query = f"SELECT {self._restore_node_sql()} FORMAT TSVRaw"
+        actual_node = self._ch_client.query(
+            query,
+            settings={"query_id": query_id, **ATTACH_LOG_SETTINGS},
+            should_retry=False,
+        )
+        if actual_node != node or not self._logged_success(
+            re.compile(re.escape(query)), query_id, node
+        ):
+            raise ClickhouseBackupError(
+                f"Cannot verify query logging on restore node {node} for probe {query_id}"
+            )
+
     @retry(ClickhouseConnectTimeout)
     def attach_part(self, table: Table, part_name: str, query_id: str) -> None:
         """Retry only a pre-send connect timeout and require a complete, empty response."""
@@ -780,6 +810,7 @@ class ClickhouseCTL:
                 "param_table_name": table.name,
                 "query_id": query_id,
                 "wait_end_of_query": 1,
+                **ATTACH_LOG_SETTINGS,
             },
             sensitive=True,
             should_retry=False,
@@ -795,6 +826,7 @@ class ClickhouseCTL:
 
         # ClickHouse logs the substituted identifiers and may omit their backticks.
         def identifier(name: str) -> str:
+            """Match how ClickHouse logs a bound identifier."""
             quoted = re.escape(f"`{escape(name)}`")
             if re.fullmatch(r"[a-zA-Z_][a-zA-Z_0-9]*", name):
                 return f"(?:{quoted}|{name})"
@@ -809,37 +841,48 @@ class ClickhouseCTL:
         deadline = time.monotonic() + self._timeout
         while True:
             running = self._ch_client.query(
-                "SELECT query FROM system.processes WHERE query_id = {attempt:String} AND is_initial_query FORMAT JSON",
+                RUNNING_ATTACH_SQL.format(node=self._restore_node_sql()),
                 settings=settings,
                 should_retry=False,
-            )["data"]
-            if not running:
+            )["data"][0]
+            if running["node"] != node:
+                return "unknown"
+            if not running["queries"]:
                 break
             if (
-                any(not command.fullmatch(row["query"]) for row in running)
+                any(not command.fullmatch(query) for query in running["queries"])
                 or time.monotonic() >= deadline
             ):
                 return "unknown"
             time.sleep(0.25)
-        deadline = min(deadline, time.monotonic() + 10)
+        return (
+            "restored" if self._logged_success(command, query_id, node) else "unknown"
+        )
+
+    def _logged_success(self, command: re.Pattern, query_id: str, node: str) -> bool:
+        """Wait for log flush, including lazy creation of system.query_log."""
+        deadline = time.monotonic() + self._timeout
         while True:
-            rows = self._ch_client.query(
-                PART_ATTACH_LOG_SQL.format(node=self._restore_node_sql()),
-                settings=settings,
-                should_retry=False,
-            )["data"]
+            try:
+                rows = self._ch_client.query(
+                    PART_ATTACH_LOG_SQL.format(node=self._restore_node_sql()),
+                    settings={"param_attempt": query_id},
+                    should_retry=False,
+                )["data"]
+            except ClickhouseMissingDependency as error:
+                if not error.has_error_name("UNKNOWN_TABLE"):
+                    raise
+                rows = []
             if any(
                 not command.fullmatch(row["query"]) or row["node"] != node
                 for row in rows
             ):
-                return "unknown"
+                return False
             events = sorted(row["type"] for row in rows)
             if events in (["QueryFinish"], ["QueryFinish", "QueryStart"]):
-                return "restored"
-            if events == ["ExceptionBeforeStart"]:
-                return "rejected"
+                return True
             if events not in ([], ["QueryStart"]) or time.monotonic() >= deadline:
-                return "unknown"
+                return False
             time.sleep(0.25)
 
     def attach_table(self, table: TableMetadata | Table) -> None:

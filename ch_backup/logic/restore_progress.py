@@ -5,7 +5,7 @@ import os
 import sqlite3
 from hashlib import sha256
 from itertools import chain
-from typing import Sequence
+from typing import Collection, Sequence
 
 from ch_backup import logging
 from ch_backup.backup.metadata import PartMetadata, TableMetadata
@@ -30,10 +30,18 @@ def prepare_progress(
     cloud_source: tuple,
     *,
     partial: bool = False,
+    skipped_disks: Collection[str] | None = None,
 ) -> dict[tuple[str, str], Table]:
     """Check the entire selection under the restore lock before any target mutations."""
     try:
-        return _check_selection(context, tables, databases, cloud_source, partial)
+        return _check_selection(
+            context,
+            tables,
+            databases,
+            cloud_source,
+            partial=partial,
+            skipped_disks=skipped_disks,
+        )
     except sqlite3.Error:
         raise
     except Exception:
@@ -58,7 +66,9 @@ def _check_selection(
     tables: Sequence[TableMetadata],
     databases: Sequence[str],
     cloud_source: tuple,
+    *,
     partial: bool,
+    skipped_disks: Collection[str] | None,
 ) -> dict[tuple[str, str], Table]:
     """Bind the selected backup and server before inspecting live table identities."""
     journal = context.restore_context
@@ -104,13 +114,17 @@ def _check_selection(
         if targets
         else set()
     )
+    needs_attach = False
     for meta in tables:
         key = (meta.database, meta.name)
         if meta.uuid in owners and owners[meta.uuid] != key:
             raise ClickhouseBackupError(
                 f"Restore UUID conflicts with journaled table {owners[meta.uuid]}"
             )
-        _check_table(context, meta, key in readonly)
+        if _check_table(context, meta, key in readonly, skipped_disks):
+            needs_attach = True
+    if needs_attach:
+        context.ch_ctl.check_attach_log(journal.node)
     return views
 
 
@@ -153,7 +167,12 @@ def _check_live_owners(context, tables, targets, owners):
     return protected_databases, views
 
 
-def _check_table(context: BackupContext, meta: TableMetadata, readonly: bool) -> None:
+def _check_table(
+    context: BackupContext,
+    meta: TableMetadata,
+    readonly: bool,
+    skipped_disks: Collection[str] | None,
+) -> bool:
     """Check every saved part before the selected table can be touched."""
     journal = context.restore_context
     target = journal.target(meta.database, meta.name)
@@ -164,8 +183,21 @@ def _check_table(context: BackupContext, meta: TableMetadata, readonly: bool) ->
             raise ClickhouseBackupError(
                 f"Missing backup checksum for {meta.database}.{meta.name} part {part.name}"
             )
+    issued = {
+        name
+        for name, _, state, _ in records
+        if state in (PartState.ATTACHING, PartState.RESTORED)
+    }
+    needs_attach = (
+        skipped_disks is not None
+        and not meta.data_skipped_reason
+        and any(
+            p.name not in issued and p.disk_name not in skipped_disks
+            for p in parts.values()
+        )
+    )
     if not records and target is None:
-        return
+        return bool(needs_attach)
     pending = [
         (name, token)
         for name, _, state, token in records
@@ -190,6 +222,7 @@ def _check_table(context: BackupContext, meta: TableMetadata, readonly: bool) ->
         reconcile_attach(
             context, table, parts[name], Progress(PartState.ATTACHING, token)
         )
+    return bool(needs_attach)
 
 
 def reconcile_attach(
@@ -198,8 +231,8 @@ def reconcile_attach(
     part: PartMetadata,
     pending: Progress,
     error: str | None = None,
-) -> PartState:
-    """Change ATTACHING only with affirmative evidence about this exact attempt."""
+) -> None:
+    """Commit RESTORED only when ClickHouse confirms this exact attempt succeeded."""
     journal = context.restore_context
     message = (
         f"Unknown ATTACH outcome for backup {context.backup_meta.name}, node {journal.node}, "
@@ -220,15 +253,7 @@ def reconcile_attach(
     except Exception as exc:
         journal.note_attach_error(part, pending, error or str(exc))
         raise ClickhouseBackupError(message) from exc
-    if outcome == "restored":
-        new = Progress(PartState.RESTORED, pending.attempt)
-        error = None
-    elif outcome == "rejected":
-        new = Progress(PartState.INVALID, pending.attempt)
-        error = error or "ClickHouse rejected ATTACH before execution"
-    else:
+    if outcome != "restored":
         journal.note_attach_error(part, pending, error or message)
         raise ClickhouseBackupError(message)
-    if not journal.transition(part, pending, new, error):
-        raise ClickhouseBackupError(message)
-    return new.state
+    journal.finish_attach(part, pending, PartState.RESTORED)

@@ -23,7 +23,11 @@ from ch_backup.backup.metadata import DetachedPartMetadata, PartMetadata, TableM
 from ch_backup.backup.metadata.table_metadata import DataSkippedReason, split_part_name
 from ch_backup.backup.restore_context import PartState, Progress
 from ch_backup.backup_context import BackupContext
-from ch_backup.clickhouse.client import ClickhouseError, ClickhouseMissingDependency
+from ch_backup.clickhouse.client import (
+    ClickhouseConnectTimeout,
+    ClickhouseError,
+    ClickhouseMissingDependency,
+)
 from ch_backup.clickhouse.disks import ClickHouseBackupDisks, ClickHouseTemporaryDisks
 from ch_backup.clickhouse.metadata_cleaner import MetadataCleaner
 from ch_backup.clickhouse.models import Database, Disk, FrozenPart, Table
@@ -2033,19 +2037,19 @@ class TableBackup(BackupManager):
                 pending = journal.start(part, ready, PartState.ATTACHING)
                 try:
                     context.ch_ctl.attach_part(table, part.name, pending.attempt)
+                except ClickhouseConnectTimeout as error:
+                    logging.warning(
+                        "ATTACH for {} part {} was not sent: {}",
+                        table.qualified_name,
+                        part.name,
+                        error,
+                    )
+                    journal.finish_attach(part, pending, PartState.INVALID, repr(error))
+                    continue
                 except Exception as error:
-                    if (
-                        reconcile_attach(context, table, part, pending, repr(error))
-                        != PartState.RESTORED
-                    ):
-                        continue
+                    reconcile_attach(context, table, part, pending, repr(error))
                 else:
-                    if not journal.transition(
-                        part, pending, Progress(PartState.RESTORED, pending.attempt)
-                    ):
-                        raise ClickhouseBackupError(
-                            f"Conflicting ATTACH for {part.name}, query_id={pending.attempt}"
-                        )
+                    journal.finish_attach(part, pending, PartState.RESTORED)
                 if part.disk_name in context.backup_meta.cloud_storage.disks:
                     disks.remove_part_copy_marker(table, part)
 

@@ -17,6 +17,7 @@ from ch_backup.backup.layout import BackupLayout
 from ch_backup.backup.metadata import BackupState
 from ch_backup.backup.restore_context import PartState, RestoreContext
 from ch_backup.cli import cli
+from ch_backup.clickhouse.client import ClickhouseConnectTimeout
 from ch_backup.clickhouse.control import ClickhouseCTL
 from ch_backup.clickhouse.disks import (
     ClickHouseDisksException,
@@ -160,26 +161,13 @@ def fail_part_attach(database: str, table_name: str, arguments: list[str]) -> No
     """Let copying finish, then fail before ATTACH consumes the detached part."""
     attach = ClickhouseCTL.attach_part
 
-    unsent = set()
-    resolve = ClickhouseCTL.attach_outcome
-
     def fail_attach(controller, table, part_name, query_id):
-        """Record which command the injected fault prevented from being sent."""
+        """Fail before sending the selected request to ClickHouse."""
         if (table.database, table.name) == (database, table_name):
-            unsent.add(query_id)
-            raise RuntimeError("injected ATTACH failure after copying")
+            raise ClickhouseConnectTimeout("injected ATTACH failure after copying")
         return attach(controller, table, part_name, query_id)
 
-    def outcome(controller, table, part_name, query_id, node):
-        """Supply proof only for the command intercepted before dispatch."""
-        if query_id in unsent:
-            return "rejected"
-        return resolve(controller, table, part_name, query_id, node)
-
-    with (
-        patch.object(ClickhouseCTL, "attach_part", fail_attach),
-        patch.object(ClickhouseCTL, "attach_outcome", outcome),
-    ):
+    with patch.object(ClickhouseCTL, "attach_part", fail_attach):
         _run_patched_cli(arguments)
 
 
@@ -194,6 +182,13 @@ def attach_response_fault(mode: str, arguments: list[str]) -> None:
             body = body.encode()
         if mode == "offline" and b"FROM system.query_log " in body:
             raise HttpConnectionError("query_log unavailable during restore")
+        if mode == "server_error" and b" ATTACH PART " in body:
+            request.prepare_url(request.url, {"allow_ddl": "0"})
+            response = send(session, request, **kwargs)
+            assert response.status_code >= 400 and response.headers.get(
+                "X-ClickHouse-Exception-Code"
+            ), response.content
+            return response
         response = send(session, request, **kwargs)
         if mode == "interrupt" and b" ATTACH PART " in body:
             assert (
@@ -236,7 +231,9 @@ if __name__ == "__main__":
     attach_part.add_argument("table")
     attach_part.add_argument("arguments", nargs=argparse.REMAINDER)
     response_fault = subparsers.add_parser("attach-response")
-    response_fault.add_argument("mode", choices=("interrupt", "online", "offline"))
+    response_fault.add_argument(
+        "mode", choices=("interrupt", "online", "offline", "server_error")
+    )
     response_fault.add_argument("arguments", nargs=argparse.REMAINDER)
     options = parser.parse_args()
     if options.fault == "corrupt-file":

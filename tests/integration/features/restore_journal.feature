@@ -1,7 +1,7 @@
 @restore_journal
 Feature: Resume a committed ClickHouse ATTACH after a lost response
 
-  Scenario Outline: Resume with query_log <mode>
+  Scenario Outline: Resume after <first_fault> with query_log <mode>
     Given default configuration
     And a working s3
     And a working zookeeper on zookeeper01
@@ -11,7 +11,7 @@ Feature: Resume a committed ClickHouse ATTACH after a lost response
     """
     clickhouse:
       settings:
-        log_queries: 1
+        log_queries: 0
         log_comment: journal_attach
     """
     When we execute queries on clickhouse01
@@ -25,11 +25,11 @@ Feature: Resume a committed ClickHouse ATTACH after a lost response
     name: lost_attach
     tables: [journal.events]
     """
-    And we run restore with ATTACH response fault interrupt on clickhouse02
+    And we run restore with ATTACH response fault <first_fault> on clickhouse02
     """
     -c /etc/yandex/ch-backup/ch-backup.conf restore lost_attach
     """
-    Then command exits with code 86
+    Then command exits with code <first_exit>
     And part "all_1_1_0" of journal.events has restore state "attaching" on clickhouse02
     When we execute query on clickhouse02
     """
@@ -43,11 +43,11 @@ Feature: Resume a committed ClickHouse ATTACH after a lost response
     And part "all_1_1_0" of journal.events has restore state "<state>" on clickhouse02
     When we execute query on clickhouse02
     """
-    SELECT count(), uniqExact(n), min(n), max(n) FROM journal.events FORMAT CSV
+    SELECT count(), uniqExact(n), sum(n) FROM journal.events FORMAT CSV
     """
     Then we get response
     """
-    100,100,0,99
+    <expected_rows>
     """
     When we execute query on clickhouse02
     """
@@ -55,7 +55,7 @@ Feature: Resume a committed ClickHouse ATTACH after a lost response
     """
     And we execute query on clickhouse02
     """
-    SELECT count() FROM system.query_log WHERE log_comment='journal_attach' AND type='QueryStart'
+    SELECT count() FROM system.query_log WHERE log_comment='journal_attach' AND type IN ('QueryStart', 'ExceptionBeforeStart')
       AND startsWith(query,'ALTER TABLE') AND position(query,' ATTACH PART ')>0
     """
     Then we get response
@@ -64,6 +64,7 @@ Feature: Resume a committed ClickHouse ATTACH after a lost response
     """
 
     Examples:
-      | mode    | exit_code | state     |
-      | online  | 0         | restored  |
-      | offline | 1         | attaching |
+      | first_fault  | first_exit | mode    | exit_code | state     | expected_rows |
+      | interrupt    | 86         | online  | 0         | restored  | 100,100,4950  |
+      | interrupt    | 86         | offline | 1         | attaching | 100,100,4950  |
+      | server_error | 1          | online  | 1         | attaching | 0,0,0         |

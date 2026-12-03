@@ -30,6 +30,7 @@ from ch_backup.backup.restore_context import PartState
 from ch_backup.backup.sources import BackupSources
 from ch_backup.backup_context import BackupContext
 from ch_backup.ch_backup import ClickhouseBackup
+from ch_backup.clickhouse.client import ClickhouseConnectTimeout
 from ch_backup.clickhouse.config import ClickhouseConfig
 from ch_backup.clickhouse.disks import (
     CH_DISK_CONFIG_PATH,
@@ -1369,10 +1370,9 @@ def test_restore_keeps_copy_ownership_until_attach_succeeds(
 
     def attach(_table, _name, _query_id):
         if manager._ch_ctl.attach_part.call_count == 1:
-            raise RuntimeError("injected ATTACH failure")
+            raise ClickhouseConnectTimeout("injected ATTACH failure")
         target.rename(tmp_path / "active-part")
 
-    manager._ch_ctl.attach_outcome.return_value = "rejected"
     manager._ch_ctl.attach_part.side_effect = attach
     journal = context.restore_context
     journal.scope, journal.node = "source", "target"

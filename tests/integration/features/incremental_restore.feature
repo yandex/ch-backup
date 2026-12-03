@@ -60,10 +60,19 @@ Feature: Incremental backup restore
     """
     And the user's data equal to saved one on clickhouse02
     When we drop all databases at clickhouse02
-    And we drop restore context at clickhouse02
-    And we restore clickhouse backup #0 to clickhouse02
+    Given ch-backup configuration on clickhouse02
+    """
+    backup:
+        restore_context_path: /var/lib/clickhouse/ch-backup/newer.db
+    """
+    When we restore clickhouse backup #0 to clickhouse02
     Then we got same clickhouse data at clickhouse01 clickhouse02
 
-  Scenario: Repeated restore do nothing
+  Scenario: Repeat the newer restore on the same target
+    Given ch-backup configuration on clickhouse02
+    """
+    backup:
+        restore_context_path: /var/lib/clickhouse/ch-backup/newer.db
+    """
     When we restore clickhouse backup #0 to clickhouse02
     Then we got same clickhouse data at clickhouse01 clickhouse02
