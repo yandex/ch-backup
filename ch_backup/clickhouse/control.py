@@ -24,7 +24,7 @@ from ch_backup.clickhouse.client import (
     ClickhouseConnectTimeout,
     ClickhouseError,
 )
-from ch_backup.clickhouse.ddl import CreateQuery, has_query_parameters
+from ch_backup.clickhouse.ddl import has_query_parameters, replace_ddl_target
 from ch_backup.clickhouse.models import (
     DETACH_REASONS,
     Database,
@@ -1111,7 +1111,7 @@ class ClickhouseCTL:
         Restore database.
         """
         self._execute_ddl(
-            CreateQuery(database_schema).sql(target="{db_name:Identifier}"),
+            replace_ddl_target(database_schema, "{db_name:Identifier}"),
             db_name=db.name,
         )
 
@@ -1258,13 +1258,12 @@ class ClickhouseCTL:
             and not self.ch_version_ge("26.6")
         ) or (table.engine == "WindowView" and not self.ch_version_ge("23.8")):
             self._execute_ddl(
-                CreateQuery(statement).sql(target=table.qualified_name),
-                settings=settings,
+                replace_ddl_target(statement, table.qualified_name), settings=settings
             )
             return
 
-        query = CreateQuery(statement).sql(
-            target="{db_name:Identifier}.{table_name:Identifier}"
+        query = replace_ddl_target(
+            statement, "{db_name:Identifier}.{table_name:Identifier}"
         )
         identifiers = {"db_name": table.database, "table_name": table.name}
         try:

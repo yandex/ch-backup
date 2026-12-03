@@ -8,14 +8,9 @@ blanked out; replacements use the corresponding spans of the original SQL.
 import re
 from dataclasses import dataclass
 
+from ch_backup.clickhouse.ddl import SQL_QUOTED_OR_COMMENT, SQL_STRING
 from ch_backup.exceptions import ClickhouseBackupError
 
-SQL_STRING = re.compile(r"'(?:\\.|''|[^'\\])*'", re.DOTALL)
-SQL_QUOTED_IDENTIFIER = r'"(?:\\.|""|[^"\\])*"|`(?:\\.|``|[^`\\])*`'
-SQL_QUOTED_OR_COMMENT = re.compile(
-    rf"{SQL_STRING.pattern}|{SQL_QUOTED_IDENTIFIER}" r"|--[^\n]*|#[^\n]*|/\*.*?\*/",
-    re.DOTALL,
-)
 _INNER_BRACKETS = re.compile(r"\([^()[\]]*\)|\[[^()[\]]*\]")
 # Engine and clause boundaries are searched in masked ClickHouse-generated DDL,
 # so a keyword inside an expression cannot be mistaken for a clause boundary.
