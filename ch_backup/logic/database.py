@@ -126,14 +126,14 @@ class DatabaseBackup(BackupManager):
                 if db.is_atomic() or db.has_embedded_metadata():
                     logging.debug(f"Going to restore database `{db.name}` using CREATE")
                     db_sql = to_create_query(db_sql)
-                    db_sql = rewrite_database_schema(
+                    schema = rewrite_database_schema(
                         db,
                         db_sql,
                         context.config["force_non_replicated"],
                         context.config["override_replica_name"],
                     )
                     logging.debug(f"Creating database `{db.name}`")
-                    context.ch_ctl.restore_database(db_sql)
+                    context.ch_ctl.restore_database(db, schema)
                 else:
                     logging.debug(f"Going to restore database `{db.name}` using ATTACH")
                     db_sql = to_attach_query(db_sql)

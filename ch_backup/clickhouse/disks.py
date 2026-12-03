@@ -17,7 +17,7 @@ from pathlib import Path
 from subprocess import PIPE, Popen
 from types import TracebackType
 from typing import IO, Any, Callable, Iterator, Literal, Sequence
-from urllib.parse import urlparse
+from urllib.parse import ParseResult, urlparse
 
 import xmltodict
 
@@ -44,7 +44,11 @@ from ch_backup.encryption import validate_cloud_storage_data_encryption_config
 from ch_backup.exceptions import StorageError
 from ch_backup.storage.async_pipeline.base_pipeline.exec_pool import ThreadExecPool
 from ch_backup.storage.engine.s3 import S3RetryingError
-from ch_backup.storage.object_copy import DEFAULT_S3_ENDPOINT, normalize_s3_endpoint
+from ch_backup.storage.object_copy import (
+    DEFAULT_S3_ENDPOINT,
+    normalize_s3_endpoint,
+    s3_origin,
+)
 from ch_backup.util import (
     is_equal_s3_endpoints,
     s3_uri_from_path_style_to_virtual_hosted,
@@ -549,39 +553,22 @@ class ClickHouseTemporaryDisks(ClickHouseDiskManager):
                 source_path,
             )
         if source_endpoint_url:
-            source_endpoint = urlparse(
-                source_endpoint_url
-                if "://" in source_endpoint_url
-                else f"//{source_endpoint_url}"
+
+            def parse_endpoint(value: str) -> ParseResult:
+                return urlparse(
+                    value if "://" in value else f"{endpoint.scheme}://{value}"
+                )
+
+            source_endpoint = parse_endpoint(source_endpoint_url)
+            backup_endpoint = normalize_s3_endpoint(
+                self._storage_config["credentials"]["endpoint_url"]
             )
-            trusted_endpoints = [
-                disk_config["endpoint"],
-                normalize_s3_endpoint(
-                    self._storage_config["credentials"]["endpoint_url"]
-                ),
-            ]
+            trusted = {s3_origin(endpoint), s3_origin(parse_endpoint(backup_endpoint))}
             if self._source_endpoint:
-                trusted_endpoints.append(self._source_endpoint)
-            trusted_origins = set()
-            for configured_endpoint in trusted_endpoints:
-                parsed_endpoint = urlparse(
-                    configured_endpoint
-                    if "://" in configured_endpoint
-                    else f"//{configured_endpoint}"
-                )
-                trusted_origins.add(
-                    (
-                        parsed_endpoint.scheme or endpoint.scheme,
-                        parsed_endpoint.netloc.lower(),
-                    )
-                )
-            source_origin = (
-                source_endpoint.scheme or endpoint.scheme,
-                source_endpoint.netloc.lower(),
-            )
+                trusted.add(s3_origin(source_endpoint))
             if (
-                source_origin not in trusted_origins
-                or source_origin[0] not in ("http", "https")
+                s3_origin(source_endpoint) not in trusted
+                or source_endpoint.scheme not in ("http", "https")
                 or not source_endpoint.hostname
                 or source_endpoint.username is not None
                 or source_endpoint.password is not None
@@ -590,10 +577,7 @@ class ClickHouseTemporaryDisks(ClickHouseDiskManager):
                     f'Cloud storage source endpoint in backup "{backup_meta.name}" does not match '
                     "a configured endpoint. Set --cloud-storage-source-endpoint explicitly"
                 )
-            endpoint = endpoint._replace(
-                scheme=source_origin[0],
-                netloc=source_endpoint.netloc,
-            )
+            endpoint = source_endpoint
         disk_config["endpoint"] = os.path.join(
             f"{endpoint.scheme}://{endpoint.netloc}",
             source_bucket,

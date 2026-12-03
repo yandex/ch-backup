@@ -55,9 +55,24 @@ def _restore_disk_config(stored_endpoint: str | None) -> dict:
     return disks._source_disk_config(meta, "s3")
 
 
-def test_restore_rejects_unconfigured_metadata_endpoint() -> None:
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        "https://unconfigured.example",
+        "http://configured.example:443",
+        "https://configured.example:444",
+    ],
+)
+def test_restore_rejects_unconfigured_metadata_endpoint(endpoint: str) -> None:
     with pytest.raises(ClickHouseDisksException, match="endpoint"):
-        _restore_disk_config("https://unconfigured.example")
+        _restore_disk_config(endpoint)
+
+
+def test_restore_trusts_equivalent_metadata_endpoint() -> None:
+    disk = _restore_disk_config("https://CONFIGURED.EXAMPLE:443")
+    assert (
+        disk["endpoint"] == "https://CONFIGURED.EXAMPLE:443/copied-disk/copies/backup1/"
+    )
 
 
 def test_restore_null_endpoint_selects_aws_default() -> None:

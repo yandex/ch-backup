@@ -70,6 +70,7 @@ from ch_backup.logic.restore_progress import prepare_progress
 from ch_backup.logic.table import TableBackup
 from ch_backup.logic.udf import UDFBackup
 from ch_backup.logic.workload_entities import WorkloadEntitiesBackup
+from ch_backup.storage.async_pipeline.restore import local_restore_options
 from ch_backup.storage.async_pipeline.stages import EncryptStage
 from ch_backup.storage.engine import delete_key_batches, get_storage_engine
 from ch_backup.storage.engine.s3 import validate_s3_retry_config
@@ -134,6 +135,9 @@ class ClickhouseBackup:
     @staticmethod
     def _validate_config(config: Config, aws_config: dict | None = None) -> None:
         """Validate operation settings and explicit destructive policies."""
+        if isinstance(config, Config):
+            config.validate_restore_buffers()
+        local_restore_options(config)
         if not isinstance(config["backup"].get("delete_unreadable", False), bool):
             raise ValueError("backup.delete_unreadable must be true or false")
         parse_server_side_copy_mode(config["copy"]["server_side_copy_mode"])
@@ -1084,6 +1088,7 @@ class ClickhouseBackup:
                 self._context.backup_layout.delete_backup(
                     backup.name,
                     lambda: self._system_unfreeze(backup),
+                    full_backup=None if metadata_is_light else backup,
                 )
                 return backup.name, None
 

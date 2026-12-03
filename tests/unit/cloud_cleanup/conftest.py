@@ -115,7 +115,7 @@ def fixture_cleanup(monkeypatch, cloud_layout):
     }.items():
         monkeypatch.setattr(layout, name, MagicMock(side_effect=operation))
 
-    def delete_backup(name, unfreeze):
+    def delete_backup(name, unfreeze, **_):
         assert BackupMetadata.load_json(records[name]).cloud_storage.source is None
         records.pop(name)
         unfreeze()

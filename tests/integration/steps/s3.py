@@ -8,8 +8,12 @@ from hamcrest import assert_that, equal_to
 from ch_backup.clickhouse.object_storage_metadata import parse_object_storage_metadata
 from ch_backup.util import CLOUD_STORAGE_EXCLUDE_FILE_NAMES
 from tests.integration.modules import s3
-from tests.integration.modules.clickhouse import ClickhouseClient, get_part_path
-from tests.integration.modules.docker import get_container
+from tests.integration.modules.clickhouse import (
+    ClickhouseClient,
+    get_part_path,
+    restart_clickhouse_and_wait,
+)
+from tests.integration.modules.docker import get_container, put_file
 from tests.integration.modules.steps import get_step_data
 from tests.integration.modules.templates import render_template
 
@@ -21,6 +25,28 @@ def step_wait_for_s3_alive(context):
     the buckets specified in the config are created.
     """
     s3.wait_for_s3_buckets(context)
+
+
+@given("the s3 disk on {node:w} can access only bucket {bucket}")
+def step_restrict_disk_credentials(context, node, bucket):
+    server = get_container(context, context.conf["s3"]["container"])
+    command = (
+        "s3.configure -user=restore-disk -access_key=disk-key -secret_key=disk-secret "
+        f"-actions=Read,Write,List,Tagging -buckets={bucket} -apply"
+    )
+    status, output = server.exec_run(
+        ["sh", "-c", 'echo "$1" | weed shell', "sh", command]
+    )
+    assert status == 0, output
+    put_file(
+        get_container(context, node),
+        b"""<clickhouse><storage_configuration><disks><s3>
+            <access_key_id>disk-key</access_key_id>
+            <secret_access_key>disk-secret</secret_access_key>
+        </s3></disks></storage_configuration></clickhouse>""",
+        "/etc/clickhouse-server/config.d/zz-scoped-disk.xml",
+    )
+    restart_clickhouse_and_wait(context, node)
 
 
 @then("s3 contains {count:d} objects")

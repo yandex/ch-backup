@@ -58,7 +58,6 @@ their destination automatically. After workers have stopped,
 inspect legacy `.ch-backup-<uuid>.previous` directories for old parts to recover
 before manually removing obsolete staging directories.
 
-
 ## Resuming a restore
 
 Restore commits each part's status, attempt and diagnostic to the local SQLite
@@ -77,6 +76,32 @@ and `system.query_log` on that node. If the outcome is unknown, retain the
 journal and restore access to the query log before retrying. A missing log
 record cannot establish that the part was never attached. Journal errors and
 unknown ATTACH outcomes stop the command even with `--keep-going`.
+
+## Local TAR restore settings
+
+Defaults for restoring local parts:
+
+```yaml
+restore:
+  largest_parts_first: true  # Download larger parts first.
+  local_data:
+    encryption_queue_size: 2  # Items per decryption queue.
+    filesystem_queue_size: 4  # Items per filesystem queue.
+    direct_chunks: true       # Buffer only partial chunks.
+    direct_write: true        # Write file payload directly across TAR chunk boundaries.
+    download_range_size: 134218368  # 16 encrypted 8 MiB frames per S3 GET. Use 0 for a GET per read.
+    decrypt_threads: 2        # Threads per archive. Use auto to share the CPU budget across workers.
+```
+
+By default, `ch-backup restore` uses two worker processes. For local part TARs it reads 8,388,648 bytes
+per chunk (8 MiB plus 40 bytes of NaCl metadata), and writes 8 MiB chunks.
+Only local part TARs default to 129 MiB encryption and filesystem buffers. A smaller
+filesystem buffer also limits the default write chunk. Config files and
+`--config-parameter` override these defaults. For an existing backup, keep
+`encryption.chunk_size` equal to the value used when it was created.
+With `decrypt_threads: auto`, each archive gets its share of the CPUs allowed by
+affinity and the visible cgroup quota, with at least one thread per archive.
+Python callers can load the same defaults with `Config(path, restore=True)`.
 
 ## Restore without cloud storage
 
@@ -599,7 +624,10 @@ Behavior and limitations:
   For version-5 metadata containing full object keys, a source path override replaces the original
   prefix from stored source metadata or disk configuration. Copy fails before writing if that prefix
   is unknown or a key is outside it. Without a path override, full keys are read as stored.
-  Restore of the copy uses its recorded objects with credentials from the destination host's object storage disk.
+  Restore reads encrypted external objects in the backup bucket with backup-storage credentials.
+  Other external reads use the destination disk credentials. To restrict backup-credential reads,
+  set `restore.cloud_storage.allowed_backup_prefix` to a nonempty prefix such as `cloud-data/shard1`.
+  Restore rejects sources outside that directory before staging. The default `null` allows any prefix.
   A recorded endpoint must match a configured disk or backup-storage endpoint. To use another endpoint,
   set `--cloud-storage-source-endpoint` explicitly. A null endpoint selects the AWS default.
   Restore preserves the selected endpoint's scheme. The override accepts an HTTP(S) URL

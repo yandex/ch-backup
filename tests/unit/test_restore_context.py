@@ -123,10 +123,11 @@ def _context(tmp_path):
         {"restore_context_path": tmp_path / "state"}
     )
     context.config_root = {
+        "restore": DEFAULT_CONFIG["restore"],
         "storage": {
             "type": "s3",
             "credentials": {"endpoint_url": "https://s3", "bucket": "backups"},
-        }
+        },
     }
     context.config = {"path_root": "root"}
     context.ch_ctl_conf = {"host": "target", "port": 8123}
@@ -273,6 +274,7 @@ def test_sqlite_error_stops_keep_going(tmp_path, failed_state):
         "missing",
         "unavailable",
         "wrong query",
+        "wrong table",
         "other node",
         "QueryStart",
     ],
@@ -287,12 +289,20 @@ def test_uncertain_outcome_preserves_attempt(tmp_path, event):
     ctl._ch_client = Mock()
     table = context.ch_ctl.get_table.return_value
     part = _part()
-    command = ctl._attach_sql(table, part.name)
+    command = f"ALTER TABLE {table.qualified_name} ATTACH PART '{part.name}'"
     rows = [{"type": event, "query": command, "node": "node"}]
     if event == "missing":
         rows = []
     if event == "wrong query":
         rows = [{"type": "QueryFinish", "query": "SELECT 1", "node": "node"}]
+    if event == "wrong table":
+        rows = [
+            {
+                "type": "QueryFinish",
+                "query": command.replace("`tbl`", "other"),
+                "node": "node",
+            }
+        ]
     if event == "other node":
         rows = [{"type": "QueryFinish", "query": command, "node": "other"}]
     ctl._ch_client.query.side_effect = [
@@ -322,14 +332,24 @@ def test_uncertain_outcome_preserves_attempt(tmp_path, event):
     context.ch_ctl.attach_part.assert_not_called()
 
 
-def test_wait_for_running_attach_and_check_exact_query():
+@pytest.mark.parametrize(
+    "database,table_name,logged_target",
+    [
+        ("db", "tbl", "`db`.`tbl`"),
+        ("db", "tbl", "db.tbl"),
+        ("db.with.dot", "table`name", r"`db.with.dot`.`table\`name`"),
+    ],
+)
+def test_wait_for_running_attach_and_check_exact_query(
+    database, table_name, logged_target
+):
     """The running request must finish before its terminal event can be used."""
     ctl = object.__new__(ClickhouseCTL)
     ctl._timeout = 60
     ctl._ch_version = "24.8"
     ctl._ch_client = Mock()
-    table = Table.make_dummy("db", "tbl", "uuid")
-    command = "ALTER TABLE `db`.`tbl` ATTACH PART 'all_1_1_0'"
+    table = Table.make_dummy(database, table_name, "uuid")
+    command = f"ALTER TABLE {logged_target} ATTACH PART 'all_1_1_0'"
     running = [{"query": command}]
     terminal = [{"query": command, "node": "node", "type": "QueryFinish"}]
     ctl._ch_client.query.side_effect = [
@@ -557,14 +577,19 @@ def test_public_restore_rejects_foreign_state_before_ddl(tmp_path):
     assert _row(journal.path) == ("restored", "old", None)
 
 
-def _lose_attach_response(command, rows, applied, events, payload):
+def _lose_attach_response(rows, applied, events, payload):
     """Build a transport that records visible writes and exposes a controlled query log."""
 
     def send(request, **options):
         """Apply a non-idempotent insert and disconnect before delivering the reply."""
         sql = request.body.decode()
         params = parse_qs(urlsplit(request.url).query)
-        if sql == command:
+        if (
+            sql
+            == "ALTER TABLE {db_name:Identifier}.{table_name:Identifier} ATTACH PART 'all_1_1_0'"
+        ):
+            assert params["param_db_name"] == ["db"]
+            assert params["param_table_name"] == ["tbl"]
             assert options["allow_redirects"] is False
             assert params["wait_end_of_query"] == ["1"]
             applied.append(params["query_id"][0])
@@ -636,9 +661,9 @@ def test_lost_attach_response_is_never_replayed(tmp_path, log_available, disk):
     applied: list[str] = []
     rows = tmp_path / "rows"
     disks = Mock()
-    command = ctl._attach_sql(table, "all_1_1_0")
+    command = "ALTER TABLE db.tbl ATTACH PART 'all_1_1_0'"
     events: list[dict[str, str]] = []
-    send = _lose_attach_response(command, rows, applied, events, payload)
+    send = _lose_attach_response(rows, applied, events, payload)
 
     part = meta.get_parts()[0]
     with patch.object(ctl._ch_client._session, "send", send):

@@ -6,6 +6,7 @@ import os
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Literal, Sequence
+from urllib.parse import urlparse
 
 from ch_backup import logging
 from ch_backup.backup.layout import BackupLayout
@@ -31,8 +32,10 @@ from ch_backup.storage.object_copy import (
     CopyEntry,
     get_s3_disk_location,
     make_storage_config,
+    normalize_s3_endpoint,
     physical_storage_id,
     prefixes_overlap,
+    s3_origin,
     same_storage,
 )
 
@@ -47,6 +50,40 @@ class DecryptionLocation:
     source_path: str
     staging_storage: dict
     staging_path: str
+
+
+def _endpoint_id(endpoint: str | None) -> tuple:
+    url = urlparse(normalize_s3_endpoint(endpoint))
+    return s3_origin(url), url.path, url.params, url.query, url.fragment
+
+
+def _external_source_storage(
+    config: Config | dict, disk: dict, endpoint: str, bucket: str, path: str
+) -> dict:
+    storage = config["storage"]
+    credentials = storage["credentials"]
+    if bucket != credentials["bucket"] or _endpoint_id(endpoint) != _endpoint_id(
+        credentials["endpoint_url"]
+    ):
+        return make_storage_config(
+            storage,
+            endpoint,
+            bucket,
+            disk.get("access_key_id"),
+            disk.get("secret_access_key"),
+        )
+    allowed = config["restore"]["cloud_storage"].get("allowed_backup_prefix")
+    if allowed is not None:
+        if not isinstance(allowed, str) or not allowed.strip("/"):
+            raise ConfigurationError(
+                "allowed_backup_prefix must be a nonempty S3 key prefix"
+            )
+        prefix = _normalize_prefix(allowed)
+        if path != prefix and not path.startswith(prefix + "/"):
+            raise ConfigurationError(
+                f'Encrypted source "{path}" is outside allowed_backup_prefix "{prefix}"'
+            )
+    return storage
 
 
 # pylint: disable=too-many-locals
@@ -84,12 +121,8 @@ def resolve_restore_decryption_locations(
                     f'Cannot determine encrypted source of disk "{disk_name}"'
                 )
             endpoint, bucket, source_path = source
-            source_storage = make_storage_config(
-                config["storage"],
-                endpoint,
-                bucket,
-                source_disk.get("access_key_id"),
-                source_disk.get("secret_access_key"),
+            source_storage = _external_source_storage(
+                config, source_disk, endpoint, bucket, source_path
             )
         staging_storage, staging_path = resolve_decryption_staging(
             config,

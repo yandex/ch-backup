@@ -33,6 +33,30 @@ class ClickhouseErrorNotRetriable(ClickhouseError):
     """
 
 
+class ClickhouseConnectTimeout(ClickhouseError):
+    """The connection timed out before the client could send the query."""
+
+
+class ClickhouseMissingDependency(ClickhouseErrorNotRetriable):
+    """ClickHouse could not resolve an object used by the query."""
+
+    @staticmethod
+    def matches(code: str | None, message: str) -> bool:
+        """Older servers report a missing dictGet dictionary as BAD_ARGUMENTS."""
+        # UNKNOWN_FUNCTION, UNKNOWN_TABLE, UNKNOWN_DATABASE, DICTIONARIES_WAS_NOT_LOADED
+        if code in {"46", "60", "81", "156"}:
+            return True
+        return (
+            code == "36"
+            and re.match(
+                r"Code: 36\. DB::Exception: Dictionary \(.+?\) not found\b",
+                message,
+                re.DOTALL,
+            )
+            is not None
+        )
+
+
 class ClickhouseErrorRetriable(ClickhouseError):
     """
     ClickHouse interaction error.
@@ -108,12 +132,16 @@ class ClickhouseClient:
             response.raise_for_status()
             if not allow_redirects and 300 <= response.status_code < 400:
                 raise ClickhouseErrorNotRetriable("ClickHouse query was redirected")
-        except requests.exceptions.ConnectionError as e:
+        except (requests.ConnectionError, requests.ReadTimeout) as e:
             if should_retry:
                 raise
+            if isinstance(e, requests.ConnectTimeout):
+                raise ClickhouseConnectTimeout(
+                    "Connection to ClickHouse timed out"
+                ) from None
             raise ClickhouseErrorNotRetriable(
-                "ClickHouse connection failed; query was not retried"
-            ) from e
+                "ClickHouse connection failed. The query outcome is unknown."
+            ) from None
         except requests.exceptions.HTTPError as e:
             error_text = e.response.text.strip()
             code = re.match(r"Code: [0-9]{1,6}\.", error_text)
@@ -121,6 +149,12 @@ class ClickhouseClient:
             message += "ClickHouse query failed; server response hidden"
             if should_retry:
                 raise ClickhouseErrorRetriable(
+                    message, server_message=error_text
+                ) from None
+            if ClickhouseMissingDependency.matches(
+                e.response.headers.get("X-ClickHouse-Exception-Code"), error_text
+            ):
+                raise ClickhouseMissingDependency(
                     message, server_message=error_text
                 ) from None
             raise ClickhouseErrorNotRetriable(
