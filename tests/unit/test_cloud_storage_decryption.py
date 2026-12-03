@@ -98,6 +98,51 @@ def test_aws_default_endpoint_cannot_hide_staging_source_overlap():
         resolve_decryption_staging(config, source, "copies/backup", disk)
 
 
+@pytest.mark.parametrize(
+    "location,allowed,expected_key",
+    [
+        ("https://s3.example/backups", None, "backup"),
+        ("https://S3.EXAMPLE:443/backups", "copies/", "backup"),
+        ("https://s3.example/backups", "copies/export", "backup"),
+        ("https://s3.example/backups", "copies/exp", None),
+        ("https://s3.example/backups", "copies/export/child", None),
+        ("https://s3.example/backups", "/", None),
+        ("http://s3.example:443/backups", None, "disk"),
+        ("https://s3.example:444/backups", None, "disk"),
+        ("https://s3.example/external", "other", "disk"),
+        ("https://other.example/backups", "other", "disk"),
+    ],
+)
+def test_decryption_credentials_for_external_payload(location, allowed, expected_key):
+    config = copy.deepcopy(DEFAULT_CONFIG)
+    config["restore"]["cloud_storage"]["allowed_backup_prefix"] = allowed
+    config["storage"] = make_storage_config(
+        config["storage"], "https://s3.example/", "backups", "backup", "secret"
+    )
+    config["encryption"]["key"] = "a" * 32
+    owner = BackupMetadata("export", "2", "26.3", "%Y-%m-%d")
+    owner.cloud_storage.data_encryption = get_cloud_storage_data_encryption_metadata(
+        config["encryption"]
+    )
+    disk = {
+        "endpoint": "https://s3.example/live/data",
+        "access_key_id": "disk",
+        "secret_access_key": "secret",
+    }
+    source = dict(disk, endpoint=f"{location}/copies/export/")
+    disks = [(owner, "s3", source, disk)]
+    if expected_key is None:
+        with pytest.raises(ConfigurationError, match="allowed_backup_prefix"):
+            resolve_restore_decryption_locations(config, MagicMock(), owner, disks)
+        return
+    locations = resolve_restore_decryption_locations(config, MagicMock(), owner, disks)
+    result = locations[owner.name, "s3"]
+    assert result.source_storage["credentials"]["access_key_id"] == expected_key
+    assert result.source_path == result.staging_path == "copies/export"
+    assert result.staging_storage["credentials"]["bucket"] == "live"
+    assert result.staging_storage["credentials"]["access_key_id"] == "disk"
+
+
 @pytest.mark.parametrize("mode", ["unique", "shared", "configured"])
 def test_decryption_separates_owners_and_disks_and_cleans_only_allocations(mode):
     """Equal relative keys must coexist; cleanup must leave the staging root's other data."""

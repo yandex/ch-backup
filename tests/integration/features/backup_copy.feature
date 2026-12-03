@@ -1696,8 +1696,9 @@ Feature: Copy backups to another storage
     """
 
   @require_version_24.9
-  Scenario Outline: Restore a reencrypted export after removing the source
-    Given we have executed queries on clickhouse01
+  Scenario Outline: Restore a reencrypted export from <payload_bucket> after removing the source
+    Given the s3 disk on clickhouse02 can access only bucket cloud-storage-02
+    And we have executed queries on clickhouse01
     """
     CREATE DATABASE export_db;
     CREATE TABLE export_db.local_data (n UInt32) ENGINE = MergeTree ORDER BY n;
@@ -1728,6 +1729,9 @@ Feature: Copy backups to another storage
         bucket: ch-backup-copy
     encryption:
       key: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+    restore:
+      cloud_storage:
+        allowed_backup_prefix: export
     """
     When we execute command on clickhouse01
     """
@@ -1735,7 +1739,7 @@ Feature: Copy backups to another storage
         --target-config-parameter copy.reencrypt true \
         --target-config-parameter storage.credentials.bucket '"ch-backup-copy"' \
         --target-config-parameter encryption.key '"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"' \
-        --target-cloud-storage-bucket cloud-storage-02 --target-cloud-storage-path export
+        --target-cloud-storage-bucket <payload_bucket> --target-cloud-storage-path export
     """
     And we delete all objects in s3 bucket ch-backup
     And we execute command on clickhouse01
@@ -1747,7 +1751,7 @@ Feature: Copy backups to another storage
         --target-config-parameter copy.reencrypt true \
         --target-config-parameter storage.credentials.bucket '"ch-backup-copy"' \
         --target-config-parameter encryption.key '"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"' \
-        --target-cloud-storage-bucket cloud-storage-02 --target-cloud-storage-path export
+        --target-cloud-storage-bucket <payload_bucket> --target-cloud-storage-path export
     """
     And we delete all objects in s3 bucket cloud-storage-01
     And we restore clickhouse backup #0 to clickhouse02
@@ -1765,6 +1769,7 @@ Feature: Copy backups to another storage
     """
 
     Examples:
-      | embedded | scope         |
-      | false    | --scope files |
-      | true     |               |
+      | embedded | scope         | payload_bucket   |
+      | false    | --scope files | cloud-storage-02 |
+      | true     |               | cloud-storage-02 |
+      | false    |               | ch-backup-copy   |
