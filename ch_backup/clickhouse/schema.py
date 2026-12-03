@@ -7,7 +7,11 @@ from dataclasses import dataclass, replace
 from typing import Literal
 
 from ch_backup import logging
-from ch_backup.clickhouse.ddl import ddl_target, replace_ddl_target
+from ch_backup.clickhouse.ddl import (
+    SQL_QUOTED_OR_COMMENT,
+    ddl_target,
+    replace_ddl_target,
+)
 from ch_backup.clickhouse.models import Database, Table
 from ch_backup.clickhouse.storage_schema import find_merge_tree_engine, top_level_sql
 from ch_backup.util import escape, sql_string_literal
@@ -30,6 +34,13 @@ class CreateQuery:
             statement[name.end() :],
             name["database"] is not None,
         )
+
+    def same_definition(self, other: "CreateQuery") -> bool:
+        """Compare definitions for the same target, preserving UUIDs and literal values."""
+        tokens = re.compile(rf"{SQL_QUOTED_OR_COMMENT.pattern}|\w+|[^\s]", re.DOTALL)
+        return tokens.findall(
+            self.with_command("CREATE").sql(target="_")
+        ) == tokens.findall(other.with_command("CREATE").sql(target="_"))
 
     def with_command(self, command: Literal["CREATE", "ATTACH"]) -> "CreateQuery":
         """Change the leading CREATE or ATTACH keyword."""

@@ -19,6 +19,7 @@ from ch_backup.backup.metadata import PartMetadata, TableMetadata
 from ch_backup.backup.restore_context import PartState, Progress, RestoreContext
 from ch_backup.backup.sources import BackupSources
 from ch_backup.ch_backup import ClickhouseBackup
+from ch_backup.clickhouse.control import ClickhouseCTL
 from ch_backup.clickhouse.models import Database, Table
 from ch_backup.clickhouse.storage_schema import StoragePolicy
 from ch_backup.command_context import (
@@ -34,11 +35,9 @@ from ch_backup.logic.restore_progress import prepare_progress
 from ch_backup.logic.table import TableBackup
 
 
-def _part(table="tbl"):
+def _part(table="tbl", *, name="all_1_1_0"):
     """Return a part with the same name across different tables."""
-    return PartMetadata(
-        "db", table, "all_1_1_0", "checksum", 512, ["checksums.txt"], True
-    )
+    return PartMetadata("db", table, name, "checksum", 512, ["checksums.txt"], True)
 
 
 def _row(path, name="tbl"):
@@ -85,6 +84,144 @@ def test_crash_at_commit(tmp_path, after):
         if after
         else ("not_downloaded", "one", None)
     )
+
+
+def _record_dispatch(path, part_name, query_id):
+    """Apply a visible row only after a separate reader sees the authorized attempt."""
+    with closing(sqlite3.connect(path)) as db:
+        assert db.execute(
+            "SELECT state, attempt FROM parts WHERE name=?", (part_name,)
+        ).fetchone() == ("attaching", query_id)
+        assert db.execute(
+            "SELECT count(*) FROM parts WHERE state='attaching'"
+        ).fetchone() == (1,)
+    with path.with_suffix(".rows").open("a", encoding="utf-8") as rows:
+        rows.write(f"{part_name} {query_id}\n")
+
+
+def _crash_between_attaches(path, cut):
+    """Crash just before the paired COMMIT, after it, or after the second dispatch."""
+    journal = RestoreContext({"restore_context_path": path})
+    with journal.open():
+        first, second = _part(), _part(name="all_2_2_0")
+        ready = Progress(PartState.DOWNLOADED, "copy")
+        pending = journal.begin_attach(first, ready, None)
+        _record_dispatch(path, first.name, pending.attempt)
+        if cut == "before_commit":
+
+            def stop(sql):
+                """Interrupt the two writes before either becomes durable."""
+                if sql == "COMMIT":
+                    os._exit(74)
+
+            journal._db.set_trace_callback(stop)
+        pending = journal.begin_attach(second, ready, (first, pending))
+        if cut == "after_dispatch":
+            _record_dispatch(path, second.name, pending.attempt)
+        os._exit(74)
+
+
+@pytest.mark.parametrize("cut", ["before_commit", "before_dispatch", "after_dispatch"])
+def test_crash_between_two_attaches(tmp_path, cut):
+    """Recover the one dispatched request or stop at the one whose log is missing."""
+    context, meta = _context(tmp_path)
+    journal = context.restore_context
+    names = [_part().name, "all_2_2_0"]
+    meta.add_part(_part(name=names[1]))
+    with journal.open():
+        prepare_progress(context, [meta], ["db"], ())
+        journal.bind(context.ch_ctl.get_table.return_value)
+        for part in meta.get_parts():
+            meta.raw_metadata["parts"][part.name]["disk_name"] = "cloud"
+            journal.transition(part, None, Progress(PartState.DOWNLOADED, "copy"))
+    process = get_context("spawn").Process(
+        target=_crash_between_attaches, args=(journal.path, cut)
+    )
+    process.start()
+    process.join(15)
+    assert process.exitcode == 74
+
+    rows = journal.path.with_suffix(".rows")
+    context.ch_ctl.attach_succeeded.side_effect = (
+        lambda _table, name, attempt, _node: f"{name} {attempt}"
+        in rows.read_text(encoding="utf-8").splitlines()
+    )
+    context.ch_ctl.attach_part.side_effect = (
+        lambda _table, name, attempt: _record_dispatch(journal.path, name, attempt)
+    )
+    for _ in range(2):
+        with journal.open():
+            if cut == "before_dispatch":
+                with pytest.raises(
+                    ClickhouseBackupError, match="Unknown ATTACH outcome"
+                ):
+                    prepare_progress(context, [meta], ["db"], ())
+            else:
+                prepare_progress(context, [meta], ["db"], ())
+                TableBackup._restore_data(context, [meta], Mock(), False, True)
+    assert [
+        row.split()[0] for row in rows.read_text(encoding="utf-8").splitlines()
+    ] == (names[:1] if cut == "before_dispatch" else names)
+
+
+@pytest.mark.parametrize("reject_next", [False, True])
+def test_pair_commits_before_next_dispatch(tmp_path, reject_next):
+    """Reuse one commit per boundary and keep an acknowledged result if the next intent fails."""
+    context, meta = _context(tmp_path)
+    journal = context.restore_context
+    names = [_part().name, "all_2_2_0"]
+    meta.add_part(_part(name=names[1]))
+    for name in names:
+        meta.raw_metadata["parts"][name]["disk_name"] = "cloud"
+    context.ch_ctl.attach_part.side_effect = (
+        lambda _table, name, attempt: _record_dispatch(journal.path, name, attempt)
+    )
+    disks = Mock()
+
+    def cleanup(_table, _part):
+        """A marker can be removed only after the result is visible to a new reader."""
+        with closing(sqlite3.connect(journal.path)) as db:
+            assert db.execute(
+                "SELECT COUNT(*) FROM parts WHERE state='restored'"
+            ).fetchone() == (2,)
+
+    disks.remove_part_copy_marker.side_effect = cleanup
+    with journal.open():
+        prepare_progress(context, [meta], ["db"], ())
+        journal.bind(context.ch_ctl.get_table.return_value)
+        for part in meta.get_parts():
+            journal.advance(part, None, PartState.DOWNLOADED)
+        journal.flush()
+        if reject_next:
+            journal._db.execute(
+                """
+                CREATE TRIGGER reject_next BEFORE UPDATE ON parts
+                WHEN NEW.name='all_2_2_0' AND NEW.state='attaching'
+                BEGIN SELECT RAISE(ABORT,'cannot start next'); END
+            """
+            )
+        statements: list[str] = []
+        journal._db.set_trace_callback(statements.append)
+        if reject_next:
+            with pytest.raises(sqlite3.IntegrityError, match="cannot start next"):
+                TableBackup._restore_data(context, [meta], disks, False, True)
+            assert _row(journal.path)[0] == "restored"
+            assert context.ch_ctl.attach_part.call_count == 1
+            journal._db.execute("DROP TRIGGER reject_next")
+            disks.remove_part_copy_marker.side_effect = None
+        else:
+            TableBackup._restore_data(context, [meta], disks, False, True)
+            assert statements.count("COMMIT") == 3
+            assert disks.remove_part_copy_marker.call_count == 2
+    with journal.open():
+        prepare_progress(context, [meta], ["db"], ())
+        TableBackup._restore_data(context, [meta], disks, False, True)
+    assert [
+        row.split()[0]
+        for row in journal.path.with_suffix(".rows")
+        .read_text(encoding="utf-8")
+        .splitlines()
+    ] == names
 
 
 def test_stale_and_duplicate_callbacks(tmp_path):
@@ -253,8 +390,41 @@ def test_attach_logging_preflight_skips_completed_and_schema_only(tmp_path):
         assert _row(journal.path) == ("restored", "original", None)
 
 
-@pytest.mark.parametrize("failed_state", ["attaching", "restored"])
-def test_sqlite_error_stops_keep_going(tmp_path, failed_state):
+def _crash_downloads(path):
+    """Stop after 102 download transitions and duplicate completion callbacks."""
+    journal = RestoreContext({"restore_context_path": path})
+    with journal.open():
+        parts = [_part(name=f"all_{i}_{i}_0") for i in range(1, 52)]
+        attempts = [
+            journal.advance(part, None, PartState.NOT_DOWNLOADED) for part in parts
+        ]
+        for part, attempt in zip(parts, attempts):
+            ready = Progress(PartState.DOWNLOADED, attempt.attempt)
+            assert journal.transition(part, attempt, ready)
+            assert not journal.transition(part, attempt, ready)
+        os._exit(73)
+
+
+def test_crash_loses_only_uncommitted_downloads(tmp_path):
+    """The first 49 completions survive and the last two remain retryable."""
+    path = tmp_path / "progress"
+    process = get_context("spawn").Process(target=_crash_downloads, args=(path,))
+    process.start()
+    process.join(15)
+    assert process.exitcode == 73
+    with closing(sqlite3.connect(path)) as db:
+        saved = dict(db.execute("SELECT name,state FROM parts"))
+    assert saved == {
+        f"all_{i}_{i}_0": "downloaded" if i <= 49 else "not_downloaded"
+        for i in range(1, 52)
+    }
+
+
+@pytest.mark.parametrize(
+    "failed_state,committed_state",
+    [("downloaded", None), ("attaching", "downloaded"), ("restored", "attaching")],
+)
+def test_sqlite_error_stops_keep_going(tmp_path, failed_state, committed_state):
     """Do not send ATTACH before commit or clean the cloud marker after a failed commit."""
     context, meta = _context(tmp_path)
     journal = context.restore_context
@@ -277,19 +447,22 @@ def test_sqlite_error_stops_keep_going(tmp_path, failed_state):
     disks.copy_parts.side_effect = copied
     disks.remove_part_copy_marker.side_effect = lambda *_args: marker.unlink()
     context.ch_ctl.attach_part.side_effect = attach
-    with journal.open():
+    with pytest.raises(sqlite3.IntegrityError, match="FOREIGN KEY"), journal.open():
         prepare_progress(context, [meta], ["db"], ())
-        with closing(sqlite3.connect(journal.path)) as db:
-            db.execute(
-                "CREATE TRIGGER fail_commit BEFORE UPDATE ON parts WHEN NEW.state = '"
-                + failed_state
-                + "' BEGIN SELECT RAISE(ABORT, 'injected journal failure'); END"
-            )
-        with pytest.raises(sqlite3.IntegrityError, match="injected journal failure"):
-            TableBackup._restore_data(context, [meta], disks, False, True)
+        journal._db.executescript(
+            f"""
+            PRAGMA foreign_keys=ON;
+            CREATE TABLE allowed (id INTEGER PRIMARY KEY);
+            CREATE TABLE rejected (id INTEGER REFERENCES allowed(id) DEFERRABLE INITIALLY DEFERRED);
+            CREATE TRIGGER fail_commit AFTER UPDATE ON parts WHEN NEW.state='{failed_state}'
+            BEGIN INSERT INTO rejected VALUES (1); END;
+            """
+        )
+        TableBackup._restore_data(context, [meta], disks, False, True)
     assert marker.exists()
     assert active.exists() == (failed_state == "restored")
-    assert _row(journal.path)[0] == ("attaching" if active.exists() else "downloaded")
+    row = _row(journal.path)
+    assert (row[0] if row else None) == committed_state
     with closing(sqlite3.connect(journal.path)) as db:
         db.execute("DROP TRIGGER fail_commit")
     context.ch_ctl.attach_succeeded.return_value = True
@@ -413,13 +586,20 @@ def _api(tmp_path, context, tables):
 
 
 @pytest.mark.parametrize("skip_cloud", [False, True])
-@pytest.mark.parametrize("different", [False, True])
+@pytest.mark.parametrize(
+    "different", ["", "inner_uuid", "view_uuid", "literal", "select"]
+)
 def test_protect_materialized_view_inner_table(tmp_path, different, skip_cloud):
     """Pin the owner of an excluded inner table or stop before replacing it."""
     context, _ = _context(tmp_path)
     journal = context.restore_context
     context.config.update(force_non_replicated=False, override_replica_name=None)
-    ddl = "CREATE MATERIALIZED VIEW db.view ENGINE=MergeTree ORDER BY n SETTINGS storage_policy = 's3' AS SELECT n FROM db.src"
+    ddl = (
+        "ATTACH MATERIALIZED VIEW db.view UUID 'uuid' TO INNER UUID 'inner-uuid' "
+        "(`d` DateTime, `id` UInt64) ENGINE=MergeTree ORDER BY id "
+        "TTL d + toIntervalDay(100) SETTINGS storage_policy = 's3', index_granularity = 8192 "
+        "AS SELECT d, id FROM db.src WHERE tag = 'Foo  Bar'"
+    )
     context.ch_config.config = {}
     context.ch_ctl.get_storage_policies.return_value = {
         "default": StoragePolicy("default", ("default",), ("default",), ("default",))
@@ -427,16 +607,46 @@ def test_protect_materialized_view_inner_table(tmp_path, different, skip_cloud):
     context.backup_meta.get_database.return_value.is_replicated_db_engine.return_value = (
         False
     )
-    view = Table.make_dummy("db", "view", "uuid")
-    view.engine = "MaterializedView"
-    view.create_statement = ddl.replace("'s3'", "'default'") if skip_cloud else ddl
+    live_ddl = ddl.replace("ATTACH", "CREATE").replace("ENGINE=", "ENGINE = ")
+    if skip_cloud:
+        live_ddl = live_ddl.replace("'s3'", "'default'")
     meta = TableMetadata("db", "view", "MaterializedView", "uuid")
-    context.ch_ctl.get_tables.return_value = [view]
+
+    def catalog(sql, settings=None):
+        """system.tables hides both UUID clauses unless the caller requests them."""
+        assert "create_table_query" in sql
+        definition = live_ddl
+        if not (settings or {}).get("show_table_uuid_in_table_create_query_if_not_nil"):
+            definition = definition.replace(
+                " UUID 'uuid' TO INNER UUID 'inner-uuid'", ""
+            )
+        return {
+            "data": [
+                dict(
+                    database="db",
+                    name="view",
+                    engine="MaterializedView",
+                    uuid="uuid",
+                    create_table_query=definition,
+                )
+            ]
+        }
+
+    ctl = ClickhouseCTL.__new__(ClickhouseCTL)
+    ctl._disks = {}
+    ctl._ch_client = Mock()
+    ctl._ch_client.query.side_effect = catalog
+    context.ch_ctl.get_tables.side_effect = ctl.get_tables
     context.ch_ctl.get_detached_tables.return_value = []
     context.backup_meta.get_database.return_value.is_atomic.return_value = False
-    read_schema = Mock(
-        return_value=[("view", ddl.replace("db.src", "db.other") if different else ddl)]
-    )
+    saved_ddl = {
+        "": ddl,
+        "select": ddl.replace("db.src", "db.other"),
+        "inner_uuid": ddl.replace("'inner-uuid'", "'other-inner'"),
+        "view_uuid": ddl.replace("'uuid'", "'other-view'"),
+        "literal": ddl.replace("'Foo  Bar'", "'foo bar'"),
+    }[different]
+    read_schema = Mock(return_value=[("view", saved_ddl)])
     context.backup_layout.get_table_create_statements = read_schema
     database = context.backup_meta.get_database.return_value
     database.name = "db"
@@ -482,7 +692,9 @@ def test_protect_materialized_view_inner_table(tmp_path, different, skip_cloud):
             )
             restore.assert_called_once()
     read_schema.assert_called_once()
-    context.ch_ctl.get_tables.assert_called_once_with(short_query=True)
+    context.ch_ctl.get_tables.assert_called_once_with(
+        short_query=True, include_uuids=True
+    )
     assert _row(journal.path, ".inner_id.uuid") == ("restored", "inner", None)
 
 

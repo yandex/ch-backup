@@ -15,7 +15,7 @@ from requests.exceptions import ConnectionError as HttpConnectionError
 
 from ch_backup.backup.layout import BackupLayout
 from ch_backup.backup.metadata import BackupState
-from ch_backup.backup.restore_context import PartState, RestoreContext
+from ch_backup.backup.restore_context import RestoreContext
 from ch_backup.cli import cli
 from ch_backup.clickhouse.client import ClickhouseConnectTimeout
 from ch_backup.clickhouse.control import ClickhouseCTL
@@ -130,15 +130,15 @@ def interrupt_inplace_copy(filename: str, arguments: list[str]) -> None:
 
 def interrupt_before_attach(part_name: str, arguments: list[str]) -> None:
     """Stop after publication, just before recording the selected ATTACH attempt."""
-    advance = RestoreContext.advance
+    begin_attach = RestoreContext.begin_attach
 
-    def stop_before_attach(journal, part, previous, state, error=None):
-        """Pass download attempts through the real journal."""
-        if state == PartState.ATTACHING and part.name == part_name:
+    def stop_before_attach(journal, part, ready, confirmed):
+        """Stop just before the transaction that would authorize this part."""
+        if part.name == part_name:
             os._exit(86)
-        return advance(journal, part, previous, state, error)
+        return begin_attach(journal, part, ready, confirmed)
 
-    with patch.object(RestoreContext, "advance", stop_before_attach):
+    with patch.object(RestoreContext, "begin_attach", stop_before_attach):
         _run_patched_cli(arguments)
 
 

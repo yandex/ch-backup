@@ -20,6 +20,7 @@ from ch_backup.command_context import restore_file, restore_workers, wait_exclus
 from ch_backup.config import DEFAULT_RESTORE_CONTEXT_PATH
 from ch_backup.exceptions import ClickhouseBackupError
 
+DOWNLOAD_BATCH_SIZE = 100
 LEGACY_RESTORE_PATH = Path("/tmp/ch_backup_restore_state.json")  # nosec
 
 
@@ -76,6 +77,7 @@ class RestoreContext:
         self.resuming: set[tuple[str, str]] = set()
         self.node: str
         self._db: sqlite3.Connection
+        self._download_changes: int
         self._failed_parts: set[tuple[str, str, str]] = set()
         self._chown_failed = False
 
@@ -132,7 +134,9 @@ class RestoreContext:
                 )
             }
             locks.enter_context(restore_workers(self.path))
-            yield
+            self._download_changes = 0
+            with self._db:
+                yield
 
     def _prepare_file(self, source: Path) -> None:
         """Migrate the former default or an in-place JSON journal before using it."""
@@ -266,35 +270,77 @@ class RestoreContext:
                     attempt,
                 )
 
+    def flush(self) -> None:
+        """Commit remaining downloads before the first ATTACH for a table."""
+        self._db.commit()
+        self._download_changes = 0
+
+    def _write(
+        self,
+        part: PartMetadata,
+        previous: Progress | None,
+        new: Progress,
+        error: str | None = None,
+        *,
+        required: bool = False,
+    ) -> bool:
+        """Apply one compare-and-swap inside the current transaction."""
+        key = (*part.logical_identity, part.checksum)
+        if previous is None:
+            cursor = self._db.execute(
+                "INSERT OR IGNORE INTO parts VALUES(?,?,?,?,?,?,?)",
+                (*key, *new, error),
+            )
+        else:
+            cursor = self._db.execute(
+                "UPDATE parts SET state=?,attempt=?,error=? "
+                "WHERE db=? AND tbl=? AND name=? AND checksum=? AND state=? AND attempt=? "
+                "AND (? OR error IS NULL)",
+                (*new, error, *key, *previous, new != previous),
+            )
+        if cursor.rowcount:
+            return True
+        if required:
+            row = self._db.execute(
+                "SELECT state,attempt,error FROM parts WHERE db=? AND tbl=? AND name=? AND checksum=?",
+                key,
+            ).fetchone()
+            if row != (*new, error):
+                raise ClickhouseBackupError(
+                    f"Conflicting restore attempt for {part.database}.{part.table} part {part.name}, attempt={new.attempt}"
+                )
+        return False
+
     def transition(
         self,
         part: PartMetadata,
         previous: Progress | None,
         new: Progress,
         error: str | None = None,
+        *,
+        required: bool = False,
     ) -> bool:
-        """Commit a compare-and-swap. Only the winning callback schedules further work."""
-        key = (*part.logical_identity, part.checksum)
-        with self._db:
-            if previous is None:
-                cursor = self._db.execute(
-                    "INSERT OR IGNORE INTO parts VALUES(?,?,?,?,?,?,?)",
-                    (*key, *new, error),
-                )
-            else:
-                cursor = self._db.execute(
-                    "UPDATE parts SET state=?,attempt=?,error=? "
-                    "WHERE db=? AND tbl=? AND name=? AND checksum=? AND state=? AND attempt=? "
-                    "AND (? OR error IS NULL)",
-                    (*new, error, *key, *previous, new != previous),
-                )
-            changed = cursor.rowcount == 1
-        if changed:
-            if new.state == PartState.INVALID:
-                self._failed_parts.add(part.logical_identity)
-            elif new.state == PartState.RESTORED:
-                self._failed_parts.discard(part.logical_identity)
-        return changed
+        """Batch replayable downloads. Commit errors and ATTACH transitions immediately."""
+        try:
+            if not self._write(part, previous, new, error, required=required):
+                return False
+            if error is None and new.state in (
+                PartState.NOT_DOWNLOADED,
+                PartState.DOWNLOADED,
+            ):
+                self._download_changes += 1
+                if self._download_changes < DOWNLOAD_BATCH_SIZE:
+                    return True
+            self.flush()
+        except sqlite3.Error:
+            self._db.rollback()
+            self._download_changes = 0
+            raise
+        if new.state == PartState.INVALID:
+            self._failed_parts.add(part.logical_identity)
+        elif new.state == PartState.RESTORED:
+            self._failed_parts.discard(part.logical_identity)
+        return True
 
     def advance(
         self,
@@ -309,16 +355,35 @@ class RestoreContext:
         else:
             attempt = previous.attempt
         new = Progress(state, attempt)
-        if not self.transition(part, previous, new, error):
-            row = self._db.execute(
-                "SELECT state,attempt,error FROM parts WHERE db=? AND tbl=? AND name=? AND checksum=?",
-                (*part.logical_identity, part.checksum),
-            ).fetchone()
-            if row != (*new, error):
-                raise ClickhouseBackupError(
-                    f"Conflicting restore attempt for {part.database}.{part.table} part {part.name}, attempt={attempt}"
-                )
+        self.transition(part, previous, new, error, required=True)
         return new
+
+    def begin_attach(
+        self,
+        part: PartMetadata,
+        ready: Progress,
+        confirmed: tuple[PartMetadata, Progress] | None,
+    ) -> Progress:
+        """Commit the previous success and the next query ID together before dispatch."""
+        pending = Progress(PartState.ATTACHING, str(uuid4()))
+        try:
+            with self._db:
+                if confirmed:
+                    done, prior = confirmed
+                    self._write(
+                        done,
+                        prior,
+                        Progress(PartState.RESTORED, prior.attempt),
+                        required=True,
+                    )
+                self._write(part, ready, pending, required=True)
+        except (sqlite3.Error, ClickhouseBackupError):
+            if confirmed:
+                self.advance(*confirmed, PartState.RESTORED)
+            raise
+        if confirmed:
+            self._failed_parts.discard(confirmed[0].logical_identity)
+        return pending
 
     def add_failed_chown(self, database: str, table: str, path: str) -> None:
         """

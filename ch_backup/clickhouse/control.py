@@ -1089,6 +1089,8 @@ class ClickhouseCTL:
         db_name: str = None,
         tables: Sequence[str] | None = None,
         short_query: bool = False,
+        *,
+        include_uuids: bool = False,
     ) -> Sequence[Table]:
         """
         Get database tables.
@@ -1116,7 +1118,12 @@ class ClickhouseCTL:
             tables_condition=tables_condition,
         )
         result: list[Table] = []
-        for row in self._ch_client.query(query_sql)["data"]:
+        settings = (
+            {"show_table_uuid_in_table_create_query_if_not_nil": 1}
+            if include_uuids
+            else None
+        )
+        for row in self._ch_client.query(query_sql, settings=settings)["data"]:
             result.append(self._make_table(row))
 
         return result

@@ -61,7 +61,13 @@ before manually removing obsolete staging directories.
 
 ## Resuming a restore
 
-Restore commits each part's status, attempt ID and error together in SQLite.
+Restore stores each part's status, attempt ID and error together in SQLite.
+Download progress is committed every 100 changes and before the table's first
+ATTACH. After a crash, downloads in the unfinished batch may run again.
+Each ATTACH runs after its query ID is committed. For consecutive successful
+requests, the same transaction confirms the previous part and records the next
+query ID. Restore commits the last result before clearing cloud copy markers.
+Errors are recorded immediately.
 Keep the journal (default `/var/lib/clickhouse/ch-backup/restore.db`) on persistent
 local storage in a directory writable only by the restore user. Stop older restores
 before upgrading. The first restore at the default path imports the former

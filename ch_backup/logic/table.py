@@ -33,6 +33,7 @@ from ch_backup.clickhouse.metadata_cleaner import MetadataCleaner
 from ch_backup.clickhouse.models import Database, Disk, FrozenPart, Table
 from ch_backup.clickhouse.part_checksums import check_part_files
 from ch_backup.clickhouse.schema import (
+    CreateQuery,
     rewrite_table_schema,
     to_attach_query,
     to_create_query,
@@ -1791,8 +1792,12 @@ class TableBackup(BackupManager):
                 self._rewrite_table_schema(
                     context, context.backup_meta.get_database(view.database), view, True
                 )
-            if view is None or not compare_schema(
-                live.create_statement, view.create_statement
+            if (
+                view is None
+                or live.uuid != view.uuid
+                or not CreateQuery.parse(live.create_statement).same_definition(
+                    CreateQuery.parse(view.create_statement)
+                )
             ):
                 raise ClickhouseBackupError(
                     f"Cannot replace materialized view {live.database}.{live.name} with restored inner table"
@@ -2007,6 +2012,7 @@ class TableBackup(BackupManager):
                 )
                 downloads.pop_all()
                 local_parts.wait()
+                journal.flush()
 
                 context.ch_ctl.chown_detached_table_parts(
                     table, context.restore_context
@@ -2014,6 +2020,8 @@ class TableBackup(BackupManager):
                 # Downloads finish out of order, but ATTACH assigns new block
                 # numbers. Preserve the original order for ReplacingMergeTree.
                 attach_parts.sort(key=lambda part: split_part_name(part.name))
+                confirmed: tuple[PartMetadata, Progress] | None = None
+                copied_markers = []
                 for part in attach_parts:
                     logging.debug(
                         'Attaching "{}.{}" part: {}',
@@ -2024,7 +2032,8 @@ class TableBackup(BackupManager):
                     ready = Progress(
                         PartState.DOWNLOADED, saved[part.name, part.checksum].attempt
                     )
-                    pending = journal.advance(part, ready, PartState.ATTACHING)
+                    pending = journal.begin_attach(part, ready, confirmed)
+                    confirmed = None
                     try:
                         context.ch_ctl.attach_part(table, part.name, pending.attempt)
                     except ClickhouseConnectTimeout as error:
@@ -2039,9 +2048,13 @@ class TableBackup(BackupManager):
                     except Exception as error:
                         reconcile_attach(context, table, part, pending, repr(error))
                     else:
-                        journal.advance(part, pending, PartState.RESTORED)
+                        confirmed = (part, pending)
                     if part.disk_name in context.backup_meta.cloud_storage.disks:
-                        disks.remove_part_copy_marker(table, part)
+                        copied_markers.append(part)
+                if confirmed:
+                    journal.advance(*confirmed, PartState.RESTORED)
+                for part in copied_markers:
+                    disks.remove_part_copy_marker(table, part)
 
         logging.info("Restoring tables data completed")
 

@@ -103,7 +103,7 @@ def _check_live_owners(context, tables, targets, owners):
         selected = {(t.database, t.name): t for t in tables}
         by_uuid = {t.uuid: t for t in tables if t.uuid}
         for live in chain(
-            context.ch_ctl.get_tables(short_query=True),
+            context.ch_ctl.get_tables(short_query=True, include_uuids=True),
             context.ch_ctl.get_detached_tables(),
         ):
             key = (live.database, live.name)

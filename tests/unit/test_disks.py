@@ -1388,6 +1388,20 @@ def test_restore_keeps_copy_ownership_until_attach_succeeds(
             "ch_backup.clickhouse.disks._ch_disks_remove", side_effect=remove_objects
         ) as remove,
     ):
+        with (
+            pytest.raises(InterruptedError, match="after cloud copy"),
+            journal.open(),
+            unittest.mock.patch.object(
+                context.backup_layout,
+                "wait",
+                side_effect=InterruptedError("after cloud copy"),
+            ),
+        ):
+            TableBackup._restore_data(context, [table_meta], manager, False, False)
+        assert (target / "id.bin").read_text() == "complete part"
+        assert mode_file.read_text() == ("inplace" if inplace else "copy")
+        manager._ch_ctl.attach_part.assert_not_called()
+        (target / "id.bin").write_text("stale after interruption")
         with journal.open():
             TableBackup._restore_data(context, [table_meta], manager, False, False)
             assert context.restore_context.has_failed_parts()
@@ -1428,7 +1442,7 @@ def test_restore_keeps_copy_ownership_until_attach_succeeds(
 
     assert not (local_detached / staged.parent).exists()
     assert (detached / staged).is_dir()
-    assert remove.call_count == (0 if inplace else 1)
+    assert remove.call_count == (0 if inplace else 2)
     assert manager._ch_ctl.attach_part.call_count == 2
     with journal.open():
         progress = journal.progress(part.database, part.table)[part.name, part.checksum]
