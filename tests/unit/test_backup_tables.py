@@ -20,7 +20,7 @@ from ch_backup.backup.layout import BackupLayout
 from ch_backup.backup.metadata import BackupMetadata, PartMetadata, TableMetadata
 from ch_backup.backup.metadata.detached_part_metadata import DetachedPartMetadata
 from ch_backup.backup.metadata.table_metadata import DataSkippedReason
-from ch_backup.backup.restore_context import PartState, Progress
+from ch_backup.backup.restore_context import PartState
 from ch_backup.backup_context import BackupContext
 from ch_backup.calculators import calc_aligned_files_size, calc_tarball_size
 from ch_backup.clickhouse.client import ClickhouseError, ClickhouseMissingDependency
@@ -128,12 +128,7 @@ def test_restore_attaches_parts_in_source_order(tmp_path, newest_source, largest
         )
     elif newest_source == "downloaded":
         with journal.open():
-            downloading = journal.start(parts[-1], None, PartState.NOT_DOWNLOADED)
-            journal.transition(
-                parts[-1],
-                downloading,
-                Progress(PartState.DOWNLOADED, downloading.attempt),
-            )
+            journal.advance(parts[-1], None, PartState.DOWNLOADED)
         saved = tmp_path / names[-1]
         saved.mkdir()
         (saved / "checksums.txt").write_bytes(b"checksums")
@@ -174,9 +169,8 @@ def test_restore_attaches_parts_in_source_order(tmp_path, newest_source, largest
     if newest_source == "downloaded":
         assert (tmp_path / names[-1] / "data.bin").read_bytes() == payloads[names[-1]]
     with journal.open():
-        for part in parts:
-            progress = journal.progress(part)
-            assert progress and progress.state == PartState.RESTORED
+        saved = journal.progress(table.database, table.name)
+        assert all(saved[p.name, p.checksum].state == PartState.RESTORED for p in parts)
 
 
 @pytest.mark.parametrize(

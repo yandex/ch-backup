@@ -346,18 +346,8 @@ Feature: Backup & Restore
     """
     0	<attached>
     """
-    When we execute command on clickhouse02
-    """
-    python3 - <<'PY'
-    import sqlite3
-    db = sqlite3.connect('file:/var/lib/clickhouse/ch-backup/restore.db?mode=ro', uri=True)
-    state, error = db.execute("SELECT state,error FROM parts WHERE db='test_db' AND tbl=? AND name=?", ('test_table', '0_1_1_0')).fetchone()
-    assert state == 'invalid', state
-    assert 'ciphertext' in error.lower(), error
-    assert 'NO_FILE_IN_DATA_PART' not in error, error
-    PY
-    """
-    And we drop restore context at clickhouse02
+    Then part "0_1_1_0" of test_db.test_table has restore state "invalid" with error "ciphertext" on clickhouse02
+    When we drop restore context at clickhouse02
 
     Examples:
       | mode    | keep_going   | fail_on_error | exit_code | rows | attached |

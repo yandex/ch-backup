@@ -1002,17 +1002,7 @@ Feature: Backup & Clean & Restore
     """
     0
     """
-    When we execute command on clickhouse02
-    """
-    python3 - <<'PY'
-    import sqlite3
-    db = sqlite3.connect('file:/var/lib/clickhouse/ch-backup/restore.db?mode=ro', uri=True)
-    state, error = db.execute("SELECT state,error FROM parts WHERE db='test_db' AND tbl=? AND name=?", ('restore_retry', 'all_1_1_0')).fetchone()
-    assert state == 'invalid', state
-    assert 'clickhouse-disks call failed' in error, error
-    assert 'NO_FILE_IN_DATA_PART' not in error, error
-    PY
-    """
+    Then part "all_1_1_0" of test_db.restore_retry has restore state "invalid" with error "clickhouse-disks call failed" on clickhouse02
     # Leave the destination and restore state intact. Only repair the source.
     When we restore saved S3 objects
     And we restore clickhouse backup #0 to clickhouse02

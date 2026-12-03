@@ -5,14 +5,17 @@ Backup restoring context.
 import json
 import os
 import sqlite3
+import stat
 import tempfile
 from contextlib import ExitStack, closing, contextmanager
 from enum import Enum
 from pathlib import Path
-from typing import Iterator, NamedTuple
+from typing import Iterable, Iterator, NamedTuple
 from uuid import uuid4
 
-from ch_backup.backup.metadata import PartMetadata
+from ch_backup import logging
+from ch_backup.backup.metadata import PartMetadata, TableMetadata
+from ch_backup.clickhouse.models import Table
 from ch_backup.command_context import restore_file, restore_workers, wait_exclusive
 from ch_backup.config import DEFAULT_RESTORE_CONTEXT_PATH
 from ch_backup.exceptions import ClickhouseBackupError
@@ -20,23 +23,27 @@ from ch_backup.exceptions import ClickhouseBackupError
 LEGACY_RESTORE_PATH = Path("/tmp/ch_backup_restore_state.json")  # nosec
 
 
+def _sync_directory(path: Path) -> None:
+    """Persist changes to directory entries."""
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 @contextmanager
 def _publish(path: Path) -> Iterator[Path]:
     """Publish a complete file and sync its directory before restore proceeds."""
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as staging:
         stage = Path(staging.name)
-    try:
-        yield stage
-        with stage.open("rb") as completed:
-            os.fsync(completed.fileno())
-        os.replace(stage, path)
-        directory = os.open(path.parent, os.O_RDONLY)
         try:
-            os.fsync(directory)
+            yield stage
+            os.fsync(staging.fileno())
+            os.replace(stage, path)
+            _sync_directory(path.parent)
         finally:
-            os.close(directory)
-    finally:
-        stage.unlink(missing_ok=True)
+            stage.unlink(missing_ok=True)
 
 
 class PartState(str, Enum):
@@ -65,6 +72,7 @@ class RestoreContext:
         """Keep the configured journal path across upgrades."""
         self.path = Path(config["restore_context_path"])
         self.scope: str
+        self.targets: dict[tuple[str, str], tuple[str, str]]
         self.resuming: set[tuple[str, str]] = set()
         self.node: str
         self._db: sqlite3.Connection
@@ -79,17 +87,12 @@ class RestoreContext:
             self.path.parent.mkdir(mode=0o700, exist_ok=True)
             directory = self.path.parent.lstat()
             if (
-                not self.path.parent.is_dir()
-                or self.path.parent.is_symlink()
+                not stat.S_ISDIR(directory.st_mode)
                 or directory.st_uid != os.geteuid()
                 or directory.st_mode & 0o022
             ):
                 raise PermissionError(f"Unsafe restore directory: {self.path.parent}")
-            parent = os.open(self.path.parent.parent, os.O_RDONLY)
-            try:
-                os.fsync(parent)
-            finally:
-                os.close(parent)
+            _sync_directory(self.path.parent.parent)
         with ExitStack() as locks:
 
             def lock_journal(path: Path) -> None:
@@ -109,25 +112,31 @@ class RestoreContext:
                 lock_journal(source)
                 locks.enter_context(restore_workers(source))
             self._prepare_file(source)
-            with closing(sqlite3.connect(self.path)) as self._db:
-                self.resuming.clear()
-                self._failed_parts.clear()
-                self._chown_failed = False
-                version = self._db.execute("PRAGMA user_version").fetchone()[0]
-                if version != 1:
-                    raise ClickhouseBackupError(
-                        f"Unsupported restore journal version {version}"
-                    )
-                self._db.execute("PRAGMA synchronous=FULL")
-                self._db.execute("PRAGMA fullfsync=ON")
-                if self._db.execute("PRAGMA journal_mode=WAL").fetchone()[0] != "wal":
-                    raise ClickhouseBackupError("Cannot enable WAL for restore journal")
-                with restore_workers(self.path):
-                    yield
+            self._db = locks.enter_context(closing(sqlite3.connect(self.path)))
+            self.resuming.clear()
+            self._failed_parts.clear()
+            self._chown_failed = False
+            version = self._db.execute("PRAGMA user_version").fetchone()[0]
+            if version != 1:
+                raise ClickhouseBackupError(
+                    f"Unsupported restore journal version {version}"
+                )
+            self._db.execute("PRAGMA synchronous=FULL")
+            self._db.execute("PRAGMA fullfsync=ON")
+            if self._db.execute("PRAGMA journal_mode=WAL").fetchone()[0] != "wal":
+                raise ClickhouseBackupError("Cannot enable WAL for restore journal")
+            self.targets = {
+                (db, tbl): (scope, generation)
+                for db, tbl, scope, generation in self._db.execute(
+                    "SELECT db,tbl,scope,generation FROM targets"
+                )
+            }
+            locks.enter_context(restore_workers(self.path))
+            yield
 
     def _prepare_file(self, source: Path) -> None:
         """Migrate the former default or an in-place JSON journal before using it."""
-        legacy = None
+        legacy: dict = {}
         sqlite_source = False
         diagnostic = None
         if os.path.lexists(source):
@@ -178,86 +187,84 @@ class RestoreContext:
                         copy.write_bytes(diagnostic)
 
     @staticmethod
-    def _initialize(db_conn: sqlite3.Connection, legacy: dict | None) -> None:
-        """Create the schema and import unbound legacy state in one transaction."""
-        with db_conn:
-            db_conn.execute("BEGIN IMMEDIATE")
-            db_conn.execute(
-                "CREATE TABLE targets (db TEXT, tbl TEXT, scope TEXT NOT NULL, "
-                "generation TEXT NOT NULL, PRIMARY KEY(db,tbl)) WITHOUT ROWID"
+    def _initialize(db: sqlite3.Connection, legacy: dict) -> None:
+        """Reserve legacy table names until their ownership can be established."""
+        with db:
+            db.executescript(
+                """
+                BEGIN IMMEDIATE;
+                CREATE TABLE targets (db TEXT, tbl TEXT, scope TEXT NOT NULL, generation TEXT NOT NULL,
+                    PRIMARY KEY(db,tbl)) WITHOUT ROWID;
+                CREATE TABLE parts (db TEXT, tbl TEXT, name TEXT, checksum TEXT NOT NULL, state TEXT NOT NULL,
+                    attempt TEXT NOT NULL, error TEXT, PRIMARY KEY(db,tbl,name)) WITHOUT ROWID;
+                CREATE TABLE path_errors (db TEXT, tbl TEXT, path TEXT, PRIMARY KEY(db,tbl,path)) WITHOUT ROWID;
+                PRAGMA user_version=1;
+            """
             )
-            db_conn.execute(
-                "CREATE TABLE parts (db TEXT, tbl TEXT, name TEXT, checksum TEXT NOT NULL, "
-                "state TEXT NOT NULL, attempt TEXT NOT NULL, error TEXT, "
-                "PRIMARY KEY(db,tbl,name)) WITHOUT ROWID"
-            )
-            db_conn.execute(
-                "CREATE TABLE path_errors (db TEXT, tbl TEXT, path TEXT, PRIMARY KEY(db,tbl,path)) WITHOUT ROWID"
-            )
-            if legacy is not None:
-                # Legacy JSON has no ownership information. Keep diagnostics in
-                # the original file and reserve its table names until resolved.
-                tables = {
-                    (db, tbl)
-                    for section in ("databases", "failed")
-                    for db, entries in legacy.get(section, {}).items()
-                    for tbl in entries
-                }
-                db_conn.executemany(
-                    "INSERT INTO targets VALUES(?,?,'','[null]')", tables
+            tables = {
+                (database, table)
+                for section in ("databases", "failed")
+                for database, entries in legacy.get(section, {}).items()
+                for table in entries
+            }
+            db.executemany("INSERT INTO targets VALUES(?,?,'','[null]')", tables)
+
+    def identity(self, table: Table) -> tuple[str, str]:
+        """Include the metadata inode to distinguish recreated tables even with a reused UUID."""
+        info = os.stat(table.metadata_path)
+        return self.scope, json.dumps(
+            (table.uuid, info.st_dev, info.st_ino, info.st_ctime_ns)
+        )
+
+    def bind(self, table: Table) -> None:
+        """Bind the live table or reject progress from another restore."""
+        key = (table.database, table.name)
+        identity = self.identity(table)
+        if key not in self.targets:
+            with self._db:
+                self._db.execute(
+                    "INSERT INTO targets VALUES(?,?,?,?)", (*key, *identity)
                 )
-            db_conn.execute("PRAGMA user_version=1")
-
-    def target(self, db: str, tbl: str) -> tuple[str, str] | None:
-        """Read the source and destination identity for this table."""
-        return self._db.execute(
-            "SELECT scope,generation FROM targets WHERE db=? AND tbl=?", (db, tbl)
-        ).fetchone()
-
-    def targets(self) -> Iterator[tuple[str, str, str]]:
-        """List bound tables and their incarnations before destructive schema work."""
-        yield from self._db.execute("SELECT db,tbl,generation FROM targets")
-
-    def bind(self, db: str, tbl: str, scope: str, generation: str) -> None:
-        """Bind a new table or refuse to use progress belonging to another restore."""
-        with self._db:
-            self._db.execute(
-                "INSERT OR IGNORE INTO targets VALUES(?,?,?,?)",
-                (db, tbl, scope, generation),
+            self.targets[key] = identity
+        elif self.targets[key] != identity:
+            raise ClickhouseBackupError(
+                f"Incompatible restore journal for {table.database}.{table.name}"
             )
-            if self.target(db, tbl) != (scope, generation):
-                raise ClickhouseBackupError(
-                    f"Incompatible restore journal for {db}.{tbl}"
-                )
 
-    def records(self, db: str, tbl: str) -> Iterator[tuple]:
-        """Read only the selected table during preflight."""
-        yield from self._db.execute(
+    def progress(self, db: str, tbl: str) -> dict[tuple[str, str], Progress]:
+        """Read the selected table's attempts in one indexed scan."""
+        rows = self._db.execute(
             "SELECT name,checksum,state,attempt FROM parts WHERE db=? AND tbl=?",
             (db, tbl),
         )
+        saved = {}
+        for name, checksum, state, attempt in rows:
+            if not attempt or not checksum:
+                raise ClickhouseBackupError(
+                    f"Incompatible restore journal for {db}.{tbl} part {name}"
+                )
+            saved[name, checksum] = Progress(PartState(state), attempt)
+        return saved
 
-    def pending(self, db: str, tbl: str) -> Iterator[tuple[str, str, str]]:
-        """Identify the issuing restore even when the server cannot be reached."""
-        yield from self._db.execute(
-            "SELECT name,attempt,scope FROM parts JOIN targets USING(db,tbl) "
-            "WHERE db=? AND tbl=? AND state='attaching'",
-            (db, tbl),
-        )
-
-    def progress(self, part: PartMetadata) -> Progress | None:
-        """Read a part only if its checksum still matches."""
-        row = self._db.execute(
-            "SELECT state,attempt,checksum FROM parts WHERE db=? AND tbl=? AND name=?",
-            part.logical_identity,
-        ).fetchone()
-        if row is None:
-            return None
-        if not row[1] or row[2] != part.checksum:
-            raise ClickhouseBackupError(
-                f"Incompatible restore journal for {part.database}.{part.table} part {part.name}"
+    def report_pending(self, tables: Iterable[TableMetadata]) -> None:
+        """Report the original attempts even when the restore endpoint is unreachable."""
+        for table in tables:
+            rows = self._db.execute(
+                "SELECT name,attempt,scope FROM parts JOIN targets USING(db,tbl) "
+                "WHERE db=? AND tbl=? AND state='attaching'",
+                (table.database, table.name),
             )
-        return Progress(PartState(row[0]), row[1])
+            for name, attempt, scope in rows:
+                backup, node, _ = json.loads(scope)
+                logging.error(
+                    "Pending ATTACH for backup {}, node {}, table {}.{}, part {}, query_id={}",
+                    backup,
+                    node,
+                    table.database,
+                    table.name,
+                    name,
+                    attempt,
+                )
 
     def transition(
         self,
@@ -277,8 +284,9 @@ class RestoreContext:
             else:
                 cursor = self._db.execute(
                     "UPDATE parts SET state=?,attempt=?,error=? "
-                    "WHERE db=? AND tbl=? AND name=? AND checksum=? AND state=? AND attempt=?",
-                    (*new, error, *key, *previous),
+                    "WHERE db=? AND tbl=? AND name=? AND checksum=? AND state=? AND attempt=? "
+                    "AND (? OR error IS NULL)",
+                    (*new, error, *key, *previous, new != previous),
                 )
             changed = cursor.rowcount == 1
         if changed:
@@ -288,39 +296,28 @@ class RestoreContext:
                 self._failed_parts.discard(part.logical_identity)
         return changed
 
-    def finish_attach(
+    def advance(
         self,
         part: PartMetadata,
-        pending: Progress,
+        previous: Progress | None,
         state: PartState,
         error: str | None = None,
-    ) -> None:
-        """Commit a confirmed outcome only for the ATTACH that was sent."""
-        if not self.transition(part, pending, Progress(state, pending.attempt), error):
-            raise ClickhouseBackupError(
-                f"Conflicting ATTACH for {part.name}, query_id={pending.attempt}"
-            )
-
-    def note_attach_error(
-        self, part: PartMetadata, pending: Progress, error: str
-    ) -> None:
-        """Keep the first diagnostic while the same ATTACH attempt is unresolved."""
-        with self._db:
-            self._db.execute(
-                "UPDATE parts SET error=? WHERE db=? AND tbl=? AND name=? AND checksum=? "
-                "AND state=? AND attempt=? AND error IS NULL",
-                (error, *part.logical_identity, part.checksum, *pending),
-            )
-
-    def start(
-        self, part: PartMetadata, previous: Progress | None, state: PartState
     ) -> Progress:
-        """Reserve a unique token before scheduling a download or sending ATTACH."""
-        new = Progress(state, str(uuid4()))
-        if not self.transition(part, previous, new):
-            raise ClickhouseBackupError(
-                f"Conflicting restore attempt for {part.database}.{part.table} part {part.name}"
-            )
+        """Reserve a new attempt before dispatch. Confirm its outcome with the same token."""
+        if previous is None or state in (PartState.NOT_DOWNLOADED, PartState.ATTACHING):
+            attempt = str(uuid4())
+        else:
+            attempt = previous.attempt
+        new = Progress(state, attempt)
+        if not self.transition(part, previous, new, error):
+            row = self._db.execute(
+                "SELECT state,attempt,error FROM parts WHERE db=? AND tbl=? AND name=? AND checksum=?",
+                (*part.logical_identity, part.checksum),
+            ).fetchone()
+            if row != (*new, error):
+                raise ClickhouseBackupError(
+                    f"Conflicting restore attempt for {part.database}.{part.table} part {part.name}, attempt={attempt}"
+                )
         return new
 
     def add_failed_chown(self, database: str, table: str, path: str) -> None:

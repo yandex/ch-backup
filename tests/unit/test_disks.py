@@ -1391,8 +1391,10 @@ def test_restore_keeps_copy_ownership_until_attach_succeeds(
         with journal.open():
             TableBackup._restore_data(context, [table_meta], manager, False, False)
             assert context.restore_context.has_failed_parts()
-            progress = journal.progress(part)
-            assert progress and progress.state == PartState.INVALID
+            progress = journal.progress(part.database, part.table)[
+                part.name, part.checksum
+            ]
+            assert progress.state == PartState.INVALID
             assert (target / "id.bin").read_text() == "complete part"
             assert mode_file.read_text() == ("inplace" if inplace else "copy")
         if cleanup_fails:
@@ -1409,8 +1411,10 @@ def test_restore_keeps_copy_ownership_until_attach_succeeds(
                         context, [table_meta], manager, False, False
                     )
             with journal.open():
-                progress = journal.progress(part)
-                assert progress and progress.state == PartState.RESTORED
+                progress = journal.progress(part.database, part.table)[
+                    part.name, part.checksum
+                ]
+                assert progress.state == PartState.RESTORED
             assert not context.restore_context.has_failed_parts()
             assert mode_file.exists()
         local = Disk("unused", str(tmp_path / "unused"), "local")
@@ -1427,8 +1431,8 @@ def test_restore_keeps_copy_ownership_until_attach_succeeds(
     assert remove.call_count == (0 if inplace else 1)
     assert manager._ch_ctl.attach_part.call_count == 2
     with journal.open():
-        progress = journal.progress(part)
-        assert progress and progress.state == PartState.RESTORED
+        progress = journal.progress(part.database, part.table)[part.name, part.checksum]
+        assert progress.state == PartState.RESTORED
     assert not context.restore_context.has_failed_parts()
     assert (tmp_path / "active-part/id.bin").read_text() == "complete part"
     assert (source / "id.bin").read_text() == "complete part"

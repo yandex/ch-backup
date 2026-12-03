@@ -130,15 +130,15 @@ def interrupt_inplace_copy(filename: str, arguments: list[str]) -> None:
 
 def interrupt_before_attach(part_name: str, arguments: list[str]) -> None:
     """Stop after publication, just before recording the selected ATTACH attempt."""
-    start = RestoreContext.start
+    advance = RestoreContext.advance
 
-    def stop_before_attach(journal, part, previous, state):
+    def stop_before_attach(journal, part, previous, state, error=None):
         """Pass download attempts through the real journal."""
         if state == PartState.ATTACHING and part.name == part_name:
             os._exit(86)
-        return start(journal, part, previous, state)
+        return advance(journal, part, previous, state, error)
 
-    with patch.object(RestoreContext, "start", stop_before_attach):
+    with patch.object(RestoreContext, "advance", stop_before_attach):
         _run_patched_cli(arguments)
 
 

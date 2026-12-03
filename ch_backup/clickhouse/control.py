@@ -254,14 +254,9 @@ ATTACH_LOG_SETTINGS = {
     "log_queries_min_query_duration_ms": 0,
 }
 
-RUNNING_ATTACH_SQL = (
-    "SELECT {node} AS node, groupArray(query) AS queries FROM system.processes "
-    "WHERE query_id = {{attempt:String}} AND is_initial_query FORMAT JSON"
-)
-
-PART_ATTACH_LOG_SQL = (
-    "SELECT type, query, {node} AS node FROM system.query_log "
-    "WHERE query_id = {{attempt:String}} AND is_initial_query FORMAT JSON"
+RESTORE_QUERY_EVENTS_SQL = (
+    "SELECT {node} AS node, groupArray(query) AS queries, groupArray({event}) AS events "
+    "FROM system.{source} WHERE query_id = {{attempt:String}} AND is_initial_query FORMAT JSON"
 )
 
 TABLE_ATTACH_SQL = strip_query(
@@ -793,18 +788,24 @@ class ClickhouseCTL:
             settings={"query_id": query_id, **ATTACH_LOG_SETTINGS},
             should_retry=False,
         )
-        if actual_node != node or not self._logged_success(
-            re.compile(re.escape(query)), query_id, node
+        if actual_node != node or not self._wait_query(
+            re.compile(re.escape(query)), query_id, node, running=False
         ):
             raise ClickhouseBackupError(
                 f"Cannot verify query logging on restore node {node} for probe {query_id}"
             )
 
     @retry(ClickhouseConnectTimeout)
-    def attach_part(self, table: Table, part_name: str, query_id: str) -> None:
-        """Retry only a pre-send connect timeout and require a complete, empty response."""
+    def attach_part(
+        self, table: Table, part_name: str, query_id: str | None = None
+    ) -> None:
+        """Use a tracked, single-dispatch request when restoring a journaled attempt."""
+        sql = PART_ATTACH_SQL.format(part_name=sql_string_literal(part_name))
+        if query_id is None:
+            self._execute_ddl(sql, db_name=table.database, table_name=table.name)
+            return
         result = self._ch_client.query(
-            PART_ATTACH_SQL.format(part_name=sql_string_literal(part_name)),
+            sql,
             settings={
                 "param_db_name": table.database,
                 "param_table_name": table.name,
@@ -819,9 +820,9 @@ class ClickhouseCTL:
         if result != "":
             raise ClickhouseBackupError("Unexpected response to ATTACH PART")
 
-    def attach_outcome(
+    def attach_succeeded(
         self, table: Table, part_name: str, query_id: str, node: str
-    ) -> str:
+    ) -> bool:
         """Wait for a terminal event on the issuing node, including the log flush delay."""
 
         # ClickHouse logs the substituted identifiers and may omit their backticks.
@@ -836,52 +837,42 @@ class ClickhouseCTL:
             rf"ALTER TABLE {identifier(table.database)}\.{identifier(table.name)}"
             rf"\s+ATTACH PART {re.escape(sql_string_literal(part_name))}"
         )
-        settings = {"param_attempt": query_id}
+        return self._wait_query(
+            command, query_id, node, running=True
+        ) and self._wait_query(command, query_id, node, running=False)
 
-        deadline = time.monotonic() + self._timeout
-        while True:
-            running = self._ch_client.query(
-                RUNNING_ATTACH_SQL.format(node=self._restore_node_sql()),
-                settings=settings,
-                should_retry=False,
-            )["data"][0]
-            if running["node"] != node:
-                return "unknown"
-            if not running["queries"]:
-                break
-            if (
-                any(not command.fullmatch(query) for query in running["queries"])
-                or time.monotonic() >= deadline
-            ):
-                return "unknown"
-            time.sleep(0.25)
-        return (
-            "restored" if self._logged_success(command, query_id, node) else "unknown"
+    def _wait_query(
+        self, command: re.Pattern, query_id: str, node: str, *, running: bool
+    ) -> bool:
+        """Wait for the request to leave processes or its exact completion to reach the log."""
+        sql = RESTORE_QUERY_EVENTS_SQL.format(
+            node=self._restore_node_sql(),
+            source="processes" if running else "query_log",
+            event="'Running'" if running else "toString(type)",
         )
-
-    def _logged_success(self, command: re.Pattern, query_id: str, node: str) -> bool:
-        """Wait for log flush, including lazy creation of system.query_log."""
         deadline = time.monotonic() + self._timeout
         while True:
             try:
-                rows = self._ch_client.query(
-                    PART_ATTACH_LOG_SQL.format(node=self._restore_node_sql()),
-                    settings={"param_attempt": query_id},
-                    should_retry=False,
-                )["data"]
+                row = self._ch_client.query(
+                    sql, settings={"param_attempt": query_id}, should_retry=False
+                )["data"][0]
             except ClickhouseMissingDependency as error:
-                if not error.has_error_name("UNKNOWN_TABLE"):
+                if running or not error.has_error_name("UNKNOWN_TABLE"):
                     raise
-                rows = []
-            if any(
-                not command.fullmatch(row["query"]) or row["node"] != node
-                for row in rows
-            ):
-                return False
-            events = sorted(row["type"] for row in rows)
-            if events in (["QueryFinish"], ["QueryFinish", "QueryStart"]):
-                return True
-            if events not in ([], ["QueryStart"]) or time.monotonic() >= deadline:
+            else:
+                if row["node"] != node or any(
+                    not command.fullmatch(q) for q in row["queries"]
+                ):
+                    return False
+                events = sorted(row["events"])
+                if running:
+                    if not events:
+                        return True
+                elif events in (["QueryFinish"], ["QueryFinish", "QueryStart"]):
+                    return True
+                elif events not in ([], ["QueryStart"]):
+                    return False
+            if time.monotonic() >= deadline:
                 return False
             time.sleep(0.25)
 

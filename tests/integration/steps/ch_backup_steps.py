@@ -374,7 +374,10 @@ def step_get_ch_backup_version(context, node):
 
 
 @then('part "{part}" of {database:w}.{table:w} has restore state "{state}" on {node:w}')
-def step_part_restore_state(context, part, database, table, state, node):
+@then(
+    'part "{part}" of {database:w}.{table:w} has restore state "{state}" with error "{message}" on {node:w}'
+)
+def step_part_restore_state(context, part, database, table, state, node, message=None):
     """Read the committed row with a separate SQLite connection."""
     # pylint: disable=too-many-positional-arguments
     result = get_container(context, node).exec_run(
@@ -402,5 +405,9 @@ def step_part_restore_state(context, part, database, table, state, node):
         )
     elif state == "invalid":
         assert error, error
+        if message:
+            assert (
+                message.lower() in error.lower() and "NO_FILE_IN_DATA_PART" not in error
+            ), error
     elif state != "attaching":
         assert error is None, error
