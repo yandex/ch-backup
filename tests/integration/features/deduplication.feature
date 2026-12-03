@@ -88,6 +88,15 @@ Feature: Deduplication
       | 0   | created  | 15         | 40           |
       | 1   | created  | 38         | 2            |
       | 2   | created  | 2          | 0            |
+    When we execute query on clickhouse02
+    """
+    DROP DATABASE test_db1 SYNC
+    """
+    Given ch-backup configuration on clickhouse02
+    """
+    backup:
+        restore_context_path: /var/lib/clickhouse/ch-backup/newer.db
+    """
     When we restore clickhouse backup #0 to clickhouse02
     Then we got same clickhouse data at clickhouse01 clickhouse02
 
