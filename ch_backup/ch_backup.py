@@ -1764,7 +1764,13 @@ class ClickhouseBackup:
         if not force and interval:
             for backup in backups:
                 confirmed = self._context.backup_layout.resolve_backup_state(backup)
-                if confirmed is None or not confirmed.state.is_known:
+                if confirmed is None:
+                    logging.warning(
+                        "Ignoring backup.min_interval because full metadata for {} is unavailable",
+                        backup.name,
+                    )
+                    return None
+                if not confirmed.state.is_known:
                     continue
                 if backup.end_time and utcnow() - backup.end_time < timedelta(
                     **interval
