@@ -414,8 +414,7 @@ class BackupCopier:
                 (self._storage, self._config["backup"]["path_root"]),
                 (self._target_storage, self._target_config["backup"]["path_root"]),
             ]
-            if CopyScope.FILES not in self._scopes and backup.copied_from:
-                source = backup.copied_from
+            for source in _copy_source_roots(backup):
                 roots.append(
                     (
                         {"type": self._storage["type"], "credentials": source},
@@ -1481,6 +1480,12 @@ class BackupCopier:
                 "bucket": self._storage["credentials"]["bucket"],
                 "path_root": self._config["backup"]["path_root"],
             }
+            if backup.cloud_storage.requires_source_bucket:
+                target_meta.prior_copy_sources = [
+                    source
+                    for source in _copy_source_roots(backup)
+                    if source != target_meta.copied_from
+                ]
         target_meta.state = BackupState.CREATING
         target_meta.exception = None
         return target_meta
@@ -4048,6 +4053,13 @@ def _cloud_storage_object_paths(
 
     _validate_relative_key(relative_key)
     return src_path, relative_key
+
+
+def _copy_source_roots(backup: BackupMetadata) -> Iterator[dict]:
+    """Yield the recorded backup locations without copying credentials."""
+    for source in (backup.copied_from, *backup.prior_copy_sources):
+        if source:
+            yield {key: source[key] for key in ("endpoint_url", "bucket", "path_root")}
 
 
 def _locations_overlap(
