@@ -939,7 +939,13 @@ empty cloud prefix with `.cloud_storage_owner.json`. Legacy cloud data without
 proven ownership remains pending. Dependent cloud restore/copy requires readable
 manifests or the descriptor; settings are never guessed from object names.
 
-For a pre-upgrade cloud backup with readable full metadata, use
+During full or partial deletion, an original legacy backup with an alphanumeric
+name, readable full metadata and no cloud descriptor can release its cloud files
+without adoption. The table and disk names must account for its archives, and
+the archives must account for every copied blob on its disk. During partial
+deletion, retained cloud parts still protect the cloud files.
+
+For other pre-upgrade cloud backups with readable full metadata, use
 `ch-backup adopt-cloud-storage BACKUP --confirm-owner` before delete/purge.
 Enable the shared `lock.zk_flock` first. The flag asserts that the entire sanitized
 prefix belongs exclusively to this backup, including historical objects; verify
@@ -949,5 +955,4 @@ historical ownership from LIST; leave ambiguous prefixes unclaimed. A successful
 adoption unblocks strict inventory and permits later cleanup of that cloud prefix.
 
 Writers also refuse nonempty cloud prefixes without an owner claim. Before
-resuming a legacy copy or deleting legacy cloud data, adopt its verified owner;
-readable manifests alone do not bypass the ownership check.
+resuming a legacy copy, adopt its verified owner.

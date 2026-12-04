@@ -1382,9 +1382,14 @@ class ClickhouseBackup:
         if retained_part_references and (historical or not backup.cloud_storage.source):
             # Whole-backup deletion removes these files with the rest of the backup.
             # A partially retained backup needs this separate, prepared operation.
-            delete_backup_cloud_files = partial(
-                layout.delete_backup_cloud_files, backup.name
-            )
+            if layout.cloud_storage_owned(backup.name):
+                delete_backup_cloud_files = partial(
+                    layout.delete_backup_cloud_files, backup.name
+                )
+            else:
+                delete_backup_cloud_files = layout.prepare_legacy_cloud_file_deletion(
+                    backup, retained_part_references
+                )
         return _CloudCleanupPlan(
             empty_link_disks=empty_link_disks,
             delete_external_payload=delete_payload if historical else None,

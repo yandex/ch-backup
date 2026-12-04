@@ -1954,7 +1954,7 @@ class BackupLayout:
             backup is None
             or backup.name != backup_name
             or not backup_name.isalnum()
-            or f"{root}/{CLOUD_STORAGE_INFO_FNAME}" in keys
+            or self._storage_loader.path_exists(f"{root}/{CLOUD_STORAGE_INFO_FNAME}")
         ):
             raise error
         expected = _legacy_archive_disks(backup, root)
@@ -2032,12 +2032,8 @@ class BackupLayout:
             if path.lstrip("/") not in metadata_paths
             and path.lstrip("/") not in deferred_archives
         ]
-        if payload_files:
-            self._delete_files(payload_files)
+        self._delete_cloud_archives_last(payload_files, deferred_archives)
         self.wait()
-        if deferred_archives:
-            self._delete_files(list(deferred_archives))
-            self.wait()
         unfreeze()
         if owns_cloud:
             owner_path = os.path.join(
@@ -2114,6 +2110,41 @@ class BackupLayout:
             self._delete_files(deleting)
         self.wait()
         return False
+
+    def _delete_cloud_archives_last(
+        self, files: Sequence[str], deferred_archives: set[str]
+    ) -> None:
+        """Keep the archives used to verify legacy blobs until their deletion succeeds."""
+        if files:
+            self._delete_files(files)
+        if deferred_archives:
+            self.wait()
+            self._delete_files(sorted(deferred_archives))
+
+    def prepare_legacy_cloud_file_deletion(
+        self, backup: BackupMetadata, references: dict[str, dict[str, set[str]]]
+    ) -> Callable[[], None]:
+        """Verify cloud files before partial deletion changes the owner's manifest."""
+        files = self._list_backup_cloud_files(backup.name)
+        deferred_archives: set[str] = set()
+        if files:
+            # A missing part has no disk in the manifest. Its dependent may still
+            # need cloud files, even if every object belongs to this backup.
+            for database, tables in references.items():
+                for table, names in tables.items():
+                    for name in names:
+                        if backup.find_part(database, table, name) is None:
+                            raise InvalidBackupStruct(
+                                f"Referenced part {database}.{table}/{name} is missing from {backup.name}"
+                            )
+            deferred_archives = self._legacy_cloud_archives(
+                backup.name, backup, [path.lstrip("/") for path in files]
+            )
+        if deferred_archives:
+            files = [
+                path for path in files if path.lstrip("/") not in deferred_archives
+            ]
+        return partial(self._delete_cloud_archives_last, files, deferred_archives)
 
     def delete_backup_cloud_files(self, backup_name: str) -> None:
         """Remove disk-metadata archives and payload held in backup storage.
