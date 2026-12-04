@@ -27,6 +27,7 @@ from ch_backup.backup.deduplication import (
     DedupReferences,
     collect_dedup_info,
     collect_dedup_references_for_batch_backup_deletion,
+    iter_part_references,
 )
 from ch_backup.backup.layout import BackupLayout
 from ch_backup.backup.metadata import (
@@ -1245,17 +1246,15 @@ class ClickhouseBackup:
 
         retained_cloud_parts = []
         if backup.cloud_storage.enabled:
-            for database, tables in references.items():
-                for table, names in tables.items():
-                    for name in names:
-                        part = backup.find_part(database, table, name)
-                        if part is None:
-                            if delete_external and source and not incomplete:
-                                raise InvalidBackupStruct(
-                                    f"Referenced part {database}.{table}/{name} is missing from {backup.name}"
-                                )
-                        elif part.disk_name in backup.cloud_storage.disks:
-                            retained_cloud_parts.append(part)
+            for database, table, name in iter_part_references(references):
+                part = backup.find_part(database, table, name)
+                if part is None:
+                    if delete_external and source and not incomplete:
+                        raise InvalidBackupStruct(
+                            f"Referenced part {database}.{table}/{name} is missing from {backup.name}"
+                        )
+                elif part.disk_name in backup.cloud_storage.disks:
+                    retained_cloud_parts.append(part)
         retained_cloud_disks = {part.disk_name for part in retained_cloud_parts}
         empty_link_disks: frozenset[str] = frozenset()
         if references and source and not incomplete:
@@ -1380,10 +1379,8 @@ class ClickhouseBackup:
 
         delete_backup_cloud_files = None
         if retained_part_references and (historical or not backup.cloud_storage.source):
-            # Whole-backup deletion removes these files with the rest of the backup.
-            # A partially retained backup needs this separate, prepared operation.
-            delete_backup_cloud_files = partial(
-                layout.delete_backup_cloud_files, backup.name
+            delete_backup_cloud_files = layout.prepare_cloud_file_deletion(
+                backup, iter_part_references(retained_part_references)
             )
         return _CloudCleanupPlan(
             empty_link_disks=empty_link_disks,

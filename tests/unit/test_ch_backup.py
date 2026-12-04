@@ -306,7 +306,7 @@ def test_delete_keeps_cloud_storage_data_in_use_by_other_backups():
     """
     layout = _delete_backup_with_cloud_storage(referenced_parts=["all_1_1_0"])
 
-    layout.delete_backup_cloud_files.assert_not_called()
+    layout.prepare_cloud_file_deletion.assert_not_called()
 
 
 def test_delete_removes_cloud_storage_data_that_is_not_referenced():
@@ -315,7 +315,7 @@ def test_delete_removes_cloud_storage_data_that_is_not_referenced():
     """
     layout = _delete_backup_with_cloud_storage(referenced_parts=["all_2_2_0"])
 
-    layout.delete_backup_cloud_files.assert_called_once_with("backup")
+    layout.prepare_cloud_file_deletion.return_value.assert_called_once_with()
 
 
 def _create_backup_next_to(existing_name: str, name: str) -> None:
