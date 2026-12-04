@@ -133,19 +133,6 @@ def local_files_published(backup: BackupMetadata) -> bool:
     )
 
 
-def same_local_owner(
-    previous: BackupMetadata,
-    target: BackupMetadata,
-    part: PartMetadata,
-    stored: PartMetadata,
-) -> bool:
-    """Check that the referenced physical part keeps its contents, format and key."""
-    encryption = previous.local_part_encryption(part)
-    return encryption == target.local_part_encryption(stored) and _part_key(
-        part
-    ) == _part_key(stored)
-
-
 class CopyDeduplication:
     """Index verified physical local parts without keeping full metadata in the index."""
 

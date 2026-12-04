@@ -34,7 +34,6 @@ from ch_backup.backup.copy_deduplication import (
     StoredCopyPart,
     copy_deduplication_cutoff,
     local_files_published,
-    same_local_owner,
 )
 from ch_backup.backup.copy_index import CopyEntries, EntryIndex
 from ch_backup.backup.copy_report import BackupCopyResult, CopyReport
@@ -284,8 +283,6 @@ class BackupCopier:
         # Metadata of backups in target storage used to resolve deduplication links.
         self._target_backups: dict[str, BackupMetadata | None] = {}
         self._existing_targets: set[str] = set()
-        self._unchecked_targets: set[str] = set()
-        self._local_referrers: dict[str, set[str]] = {}
         self._target_table_files: StoredFiles = {}
         # Files of backups in source storage used to resolve deduplication links.
         self._source_backup_files: dict[str, TemporaryDiskIndex] = {}
@@ -326,8 +323,6 @@ class BackupCopier:
         self._report = report if report is not None else CopyReport()
         self._report.error = None
         self._report.backups.clear()
-        self._unchecked_targets.clear()
-        self._local_referrers.clear()
         self._materialized_parts.clear()
         self._target_table_files.clear()
         self._cloud_storage_parts.clear()
@@ -454,7 +449,6 @@ class BackupCopier:
                     backup = read.result()
                     if backup is None:
                         continue
-                    self._unchecked_targets.add(name)
                     if backup.name != name:
                         raise ClickhouseBackupError(
                             f'Target backup metadata name does not match "{name}"'
@@ -467,7 +461,6 @@ class BackupCopier:
                     ):
                         candidates.append(backup)
                 except Exception as e:
-                    self._unchecked_targets.add(name)
                     if name not in results:
                         results[name] = BackupCopyResult(name)
                         self._report.backups.append(results[name])
@@ -789,6 +782,16 @@ class BackupCopier:
         plan, target_meta = self._plan_and_validate_copy_scopes(
             backup, pending_meta, previous, result
         )
+        if (
+            CopyScope.FILES in self._scopes
+            and target_backup
+            and target_backup.local_data_encryption is not None
+            and target_backup.local_data_encryption
+            != pending_meta.local_data_encryption
+        ):
+            raise ClickhouseBackupError(
+                f"Conflicting local data encryption for backup {backup.name}"
+            )
         pending_meta.copy_journal_id = target_meta.copy_journal_id = (
             self._copy_context.select_local_journal(
                 pending_meta,
@@ -848,159 +851,8 @@ class BackupCopier:
             plan,
             previous,
             result,
-            target_backup,
         )
         return True
-
-    def _check_local_retry(
-        self,
-        source: BackupMetadata,
-        previous: BackupMetadata | None,
-        target: BackupMetadata,
-        entries: CopyEntries,
-    ) -> None:
-        """Protect physical parts before publishing metadata or overwriting data."""
-        if CopyScope.FILES not in self._scopes:
-            return
-        if (
-            previous
-            and previous.local_data_encryption is not None
-            and previous.local_data_encryption != target.local_data_encryption
-        ):
-            raise ClickhouseBackupError(
-                f"Conflicting local data encryption for backup {target.name}"
-            )
-
-        if self._unchecked_targets.issubset(
-            {target.name}
-        ) and not self._local_referrers.get(target.name):
-            return
-        if previous is None and target.name not in self._existing_targets:
-            data_root = (
-                _key(self._target_layout.get_backup_path(target.name)).rstrip("/")
-                + "/data/"
-            )
-            if not any(
-                not part.link and part.disk_name not in target.cloud_storage.disks
-                for part in target.get_parts()
-            ) and not any(
-                same_storage(entry.dst_storage, self._target_storage)
-                and _key(entry.dst_path).startswith(data_root)
-                for entry in entries
-            ):
-                return
-        risks = (
-            self._local_retry_risks(source, previous, target, entries)
-            if previous
-            else None
-        )
-        if risks is None or risks:
-            for ref in self._retained_local_parts(target.name):
-                if risks is None:
-                    raise ClickhouseBackupError(
-                        f"Cannot replace referenced parts of backup {target.name} without its metadata"
-                    )
-                if any(
-                    risks.contains(directory)
-                    for directory in get_data_part_relative_dirs(ref)
-                ):
-                    raise ClickhouseBackupError(
-                        f"Cannot replace referenced part {ref.stored_identity} in backup {target.name}"
-                    )
-
-    def _local_retry_risks(
-        self,
-        source: BackupMetadata,
-        previous: BackupMetadata,
-        target: BackupMetadata,
-        entries: CopyEntries,
-    ) -> TemporaryDiskIndex:
-        """Find physical addresses whose ownership or stored bytes could change."""
-        risks, allowed = self._local_retry_owners(source, previous, target)
-        root = _key(self._target_layout.get_backup_path(target.name)).rstrip("/") + "/"
-        for entry in entries:
-            path = _key(entry.dst_path)
-            if not path.startswith(root + "data/") or not same_storage(
-                entry.dst_storage, self._target_storage
-            ):
-                continue
-            relative = PurePosixPath(path.removeprefix(root))
-            parents = (relative, *relative.parents)
-            if same_storage(entry.src_storage, self._storage) and (
-                any(
-                    (prefixes := allowed.get(str(parent))) is not None
-                    and _key(entry.src_path).startswith(tuple(json.loads(prefixes)))
-                    for parent in parents
-                )
-                or (
-                    not entry.encrypt
-                    and not entry.decrypt
-                    and self._same_raw_object(entry.src_path, path)
-                )
-            ):
-                continue
-            for parent in parents:
-                risks.put(str(parent), b"")
-        return risks
-
-    def _local_retry_owners(
-        self, source: BackupMetadata, previous: BackupMetadata, target: BackupMetadata
-    ) -> tuple[TemporaryDiskIndex, TemporaryDiskIndex]:
-        """Index changed ownership and verified source directories of unchanged owners."""
-        risks = TemporaryDiskIndex()
-        allowed = TemporaryDiskIndex()
-        for part in previous.get_parts():
-            if part.link or part.disk_name in previous.cloud_storage.disks:
-                continue
-            stored = target.find_local_owner_part(part)
-            original = source.find_part(*part.stored_identity)
-            dirs = get_data_part_relative_dirs(part)
-            if not (
-                stored and original and same_local_owner(previous, target, part, stored)
-            ):
-                for directory in dirs:
-                    risks.put(directory, b"")
-                continue
-            if previous.local_part_encryption(part) is not None:
-                root = _key(self._layout.get_backup_path(original.link or source.name))
-                sources = json.dumps(
-                    [
-                        os.path.join(root, directory) + "/"
-                        for directory in get_data_part_relative_dirs(original)
-                    ]
-                ).encode()
-                for directory in dirs:
-                    existing = allowed.put_if_absent(directory, sources)
-                    if existing is not None and existing != sources:
-                        risks.put(directory, b"")
-        for part in target.get_parts():
-            if (
-                not part.link
-                and part.disk_name not in target.cloud_storage.disks
-                and not previous.find_local_owner_part(part)
-            ):
-                for directory in get_data_part_relative_dirs(part):
-                    risks.put(directory, b"")
-        return risks, allowed
-
-    def _retained_local_parts(self, name: str) -> Iterator[PartMetadata]:
-        """Read incoming part links from backups discovered during target selection."""
-        for neighbor in self._unchecked_targets | self._local_referrers.get(
-            name, set()
-        ):
-            if neighbor == name:
-                continue
-            backup = self._target_layout.get_backup(neighbor)
-            if backup is None:
-                raise StorageError(
-                    f"Missing full metadata for retained backup {neighbor}"
-                )
-            for part in backup.get_parts():
-                if part.link and part.disk_name not in backup.cloud_storage.disks:
-                    self._local_referrers.setdefault(part.link, set()).add(neighbor)
-                    if part.link == name:
-                        yield part
-            self._unchecked_targets.discard(neighbor)
 
     def _resume_export_publication(
         self,
@@ -1381,7 +1233,6 @@ class BackupCopier:
         plan: _CopyPlan,
         previous: dict[CopyScope, CopyScopeStatus],
         result: BackupCopyResult,
-        previous_meta: BackupMetadata | None,
     ) -> None:
         """
         Copy selected scopes, publishing CREATED only when every scope is confirmed.
@@ -1389,14 +1240,11 @@ class BackupCopier:
         Statuses of scopes saved by previous runs are not trusted. Failures during cleanup
         are preserved.
         """
+        if backup.cloud_storage.enabled:
+            self._target_layout.claim_cloud_storage(backup.name)
         files = plan[CopyScope.FILES].entries
         cloud_entries = plan[CopyScope.CLOUD_STORAGE].entries
         self._leave_out_confirmed_objects(pending_meta, plan, result)
-        self._check_local_retry(
-            backup, previous_meta, pending_meta, plan[CopyScope.FILES].entries
-        )
-        if backup.cloud_storage.enabled:
-            self._target_layout.claim_cloud_storage(backup.name)
         statuses = self._scope_statuses(backup.name, plan, previous)
         if (
             self._reencrypt
@@ -1524,7 +1372,6 @@ class BackupCopier:
         if target_meta.state == BackupState.CREATED:
             result.backup_state = None
         self._existing_targets.add(target_meta.name)
-        self._unchecked_targets.add(target_meta.name)
         self._target_layout.upload_backup_metadata(target_meta)
         result.backup_state = target_meta.state.value
 
