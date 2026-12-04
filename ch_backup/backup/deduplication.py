@@ -5,7 +5,7 @@ Data part deduplication.
 from collections import defaultdict
 from copy import copy
 from datetime import timedelta
-from typing import Sequence
+from typing import Callable, Sequence
 
 from ch_backup import logging
 from ch_backup.backup.layout import BackupLayout
@@ -444,6 +444,7 @@ def collect_dedup_references_for_batch_backup_deletion(
     retained_backups_light_meta: list[BackupMetadata],
     deleting_backup_names: set[str],
     referenced_by: dict[str, set[str]] | None = None,
+    validate_retained: Callable[[BackupMetadata], None] | None = None,
 ) -> dict[str, DedupReferences]:
     """Collect protected parts and their retaining backups in one full scan."""
     dedup_references: dict[str, DedupReferences] = defaultdict(
@@ -454,6 +455,8 @@ def collect_dedup_references_for_batch_backup_deletion(
         backup = layout.reload_backup(light_metadata, use_light_meta=False)
         if backup.name in deleting_backup_names:
             raise StorageError("Deleting backup cannot be retained")
+        if validate_retained is not None:
+            validate_retained(backup)
         referenced_parts: dict[str, int] = defaultdict(int)
         for table in backup.get_tables():
             for part in table.get_parts():

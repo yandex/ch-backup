@@ -5,6 +5,8 @@ Backup metadata for Cloud Storage.
 from dataclasses import dataclass
 from typing import Any, TypedDict
 
+from ch_backup.exceptions import InvalidBackupStruct
+
 
 class CloudStorageSource(TypedDict):
     """Recorded cloud location. A null endpoint selects the AWS default."""
@@ -96,6 +98,8 @@ class CloudStorageMetadata:
         """
         Return True if Cloud Storage data is copied into the backup.
         """
+        if not isinstance(self._data_copied, bool):
+            raise InvalidBackupStruct("cloud_storage.data_copied must be a boolean")
         return self._data_copied
 
     @data_copied.setter
@@ -110,7 +114,7 @@ class CloudStorageMetadata:
         """
         Return True if restore needs the bucket of the source installation.
         """
-        return self.enabled and not self._data_copied
+        return self.enabled and not self.data_copied
 
     @property
     def source(self) -> CloudStorageSource | None:
@@ -174,6 +178,7 @@ class CloudStorageBackup:
 
     name: str
     cloud_storage: CloudStorageMetadata
+    table_archives: frozenset[str] = frozenset()
 
     def get_sanitized_name(self) -> str:
         """Return the directory name ClickHouse uses for frozen cloud data."""

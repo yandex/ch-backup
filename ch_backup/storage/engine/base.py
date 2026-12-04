@@ -139,6 +139,16 @@ class PipeLineCompatibleStorageEngine(StorageEngine):
             if continuation is None:
                 return result
 
+    def prefix_has_files(self, remote_path: str) -> bool:
+        """Find a stored file while ignoring zero-byte S3 directory markers."""
+        continuation = None
+        while True:
+            page, continuation = self.read_listing_page(remote_path, continuation)
+            if any(size or not key.endswith("/") for key, size in page):
+                return True
+            if continuation is None:
+                return False
+
     @abstractmethod
     def read_listing_page(
         self, remote_path: str, continuation: str | None = None

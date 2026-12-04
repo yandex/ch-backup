@@ -147,7 +147,7 @@ Feature: Check of backups
     """
     ch-backup -c /etc/yandex/ch-backup/ch-backup.conf check --all --deep
     """
-    And we delete objects with prefix "ch_backup/test_backup/cloud_storage/s3/" in s3 bucket ch-backup
+    And we delete objects with prefix "ch_backup/test-backup/cloud_storage/s3/" in s3 bucket ch-backup
     And we try to execute command on clickhouse01
     """
     ch-backup -c /etc/yandex/ch-backup/ch-backup.conf check test-backup

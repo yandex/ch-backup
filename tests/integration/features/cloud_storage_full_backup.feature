@@ -23,17 +23,15 @@ Feature: Full backup of cloud storage data
 
     INSERT INTO test_db.table_s3 SELECT 0, number FROM system.numbers LIMIT 100;
     """
-    # ClickHouse writes cloud storage data under a name with '-' replaced by '_',
-    # so a dashed name is the case where deletion can miss the data.
     When we create clickhouse01 clickhouse backup
     """
     name: test-backup
     copy_cloud_storage_data: true
     """
-    Then s3 bucket ch-backup contains objects with prefix "ch_backup/test_backup/cloud_storage/s3/"
+    Then s3 bucket ch-backup contains objects with prefix "ch_backup/test-backup/cloud_storage/s3/"
+    And s3 bucket ch-backup contains no objects with prefix "ch_backup/test_backup/"
     When we delete clickhouse01 clickhouse backup #0
-    Then s3 bucket ch-backup contains no objects with prefix "ch_backup/test_backup/"
-    And s3 bucket ch-backup contains no objects with prefix "ch_backup/test-backup/"
+    Then s3 bucket ch-backup contains no objects with prefix "ch_backup/test-backup/"
 
   @object_storage_copy
   @require_version_22.8

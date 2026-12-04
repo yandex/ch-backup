@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from enum import Enum
 from functools import partial
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Collection, Mapping, Sequence
 
 import requests
 
@@ -72,7 +72,7 @@ from ch_backup.logic.workload_entities import WorkloadEntitiesBackup
 from ch_backup.storage.async_pipeline.restore import local_restore_options
 from ch_backup.storage.async_pipeline.stages import EncryptStage
 from ch_backup.storage.engine import delete_key_batches, get_storage_engine
-from ch_backup.storage.engine.s3 import validate_s3_retry_config
+from ch_backup.storage.engine.s3 import S3RetryingError, validate_s3_retry_config
 from ch_backup.storage.engine.s3.s3_config import validate_s3_module_config
 from ch_backup.storage.object_copy import (
     make_storage_config,
@@ -82,6 +82,7 @@ from ch_backup.storage.object_copy import (
     same_storage,
     validate_aws_config,
 )
+from ch_backup.storage.temporary_disk_index import TemporaryDiskIndex
 from ch_backup.util import cached_property, now, utcnow
 from ch_backup.version import get_version
 
@@ -109,7 +110,7 @@ class _CloudCleanupPlan:
     keep_frozen_data: bool = False
     prune_external_payload: Callable[[], None] | None = None
     delete_external_payload: Callable[[], None] | None = None
-    delete_backup_cloud_files: Callable[[], None] | None = None
+    delete_backup_cloud_files: bool = False
 
 
 # pylint: disable=too-many-instance-attributes
@@ -244,7 +245,7 @@ class ClickhouseBackup:
                 raise ClickhouseBackupError(
                     f"Backup with name {name} conflicts with existing backup "
                     f"{backup_name}: names that differ only in '-' and '_' share "
-                    "the same cloud storage path"
+                    "the same ClickHouse shadow directory"
                 )
 
         logging.info(f"Backup sources: {sources}")
@@ -295,7 +296,7 @@ class ClickhouseBackup:
             encrypted=self._config.get(EncryptStage.stype, {}).get("enabled", True),
         )
 
-        skip_lock = self._check_schema_only_backup_skip_lock(sources)
+        skip_lock = self._check_schema_only_backup_skip_lock(sources, name)
 
         with self._context.locker(disabled=skip_lock, operation="BACKUP"):
             if not force or self._context.config.get("deduplicate_parts"):
@@ -652,15 +653,6 @@ class ClickhouseBackup:
                 f"Availability check through ClickHouse failed: {error}"
             ) from error
 
-    def adopt_cloud_storage(self, backup_name: str) -> None:
-        """Record operator-confirmed legacy ownership under the shared writer lock."""
-        if self._context.lock_conf.get("zk_flock") is not True:
-            raise StorageError(
-                "Legacy adoption requires lock.zk_flock shared by all writers"
-            )
-        with self._context.locker(operation="ADOPT"):
-            self._context.backup_layout.claim_cloud_storage(backup_name, adopt=True)
-
     def delete(
         self,
         backup_name: str,
@@ -737,6 +729,7 @@ class ClickhouseBackup:
                 broken,
                 delete_unreadable,
                 delete_cloud_storage_data,
+                retained_pending=set(pending) - pending_names,
             )
             result = results.get(backup_name, (None, None))
 
@@ -983,6 +976,7 @@ class ClickhouseBackup:
         backups_to_delete: Sequence[BackupMetadata],
         dedup_references: dict[str, DedupReferences],
         delete_cloud_storage_data: bool,
+        deleting_names: set[str] | None = None,
     ) -> builtins.list[tuple[BackupMetadata, bool, _CloudCleanupPlan]]:
         """Prepare each backup's deletion before changing any backup in the batch.
 
@@ -997,7 +991,7 @@ class ClickhouseBackup:
                 light_metadata, references
             )
             cloud_cleanup_action = self._prepare_backup_cloud_cleanup(
-                backup, references, delete_cloud_storage_data
+                backup, references, delete_cloud_storage_data, deleting_names
             )
             prepared_deletions.append((backup, metadata_is_light, cloud_cleanup_action))
         logging.info(
@@ -1022,6 +1016,8 @@ class ClickhouseBackup:
         dedup_references: DedupReferences,
         metadata_is_light: bool,
         cloud_cleanup: _CloudCleanupPlan,
+        *,
+        verified: TemporaryDiskIndex | None = None,
     ) -> tuple[str | None, str | None]:
         """
         Delete a backup, keeping the parts other backups link to.
@@ -1057,7 +1053,7 @@ class ClickhouseBackup:
                 self._context.backup_layout.delete_backup(
                     backup.name,
                     lambda: self._system_unfreeze(backup),
-                    full_backup=None if metadata_is_light else backup,
+                    verified=verified,
                 )
                 return backup.name, None
 
@@ -1075,7 +1071,9 @@ class ClickhouseBackup:
                     self._delete_detached_parts(backup, table)
 
             if cloud_cleanup.delete_backup_cloud_files:
-                cloud_cleanup.delete_backup_cloud_files()
+                self._context.backup_layout.delete_backup_cloud_files(
+                    backup.name, verified=verified
+                )
             self._context.backup_layout.wait()
             if not cloud_cleanup.keep_frozen_data:
                 self._system_unfreeze(backup)
@@ -1106,6 +1104,8 @@ class ClickhouseBackup:
         unreadable: dict[str, str],
         delete_unreadable: bool,
         delete_cloud_storage_data: bool = False,
+        *,
+        retained_pending: Collection[str] = (),
     ) -> dict[str, tuple[str | None, str | None]]:
         """Validate all retained references before changing deletion targets or intents."""
         layout = self._context.backup_layout
@@ -1123,8 +1123,6 @@ class ClickhouseBackup:
             else:
                 normal.append(backup)
         if delete_cloud_storage_data and (unreadable or pending):
-            # Pending deletion can recover backup-owned data from its ownership
-            # records, but cannot establish an unreadable copy's external target.
             raise InvalidBackupStruct(
                 "Cannot delete external cloud storage data without readable backup metadata"
             )
@@ -1138,24 +1136,47 @@ class ClickhouseBackup:
                     "Pending deletion requires lock.zk_flock shared by all backup/copy/delete writers"
                 )
         pending |= set(unreadable)
-        for name in pending:
-            descriptor = layout.get_cloud_storage_backup(name)
-            if descriptor and descriptor.cloud_storage.source:
-                self._check_cloud_deletion_overlap(
-                    name, descriptor.cloud_storage.source
-                )
-            for location, _keys in layout.read_cloud_copy_manifest(name):
-                self._check_cloud_deletion_overlap(name, location)
+        deleting_names = {backup.name for backup in normal} | pending
+        if not deleting_names:
+            return {}
+        for light in retained + deleting:
+            if source := light.cloud_storage.source:
+                self._check_cloud_deletion_overlap(deleting_names, source)
         referenced_by: dict[str, set[str]] = {}
         references = collect_dedup_references_for_batch_backup_deletion(
             layout=layout,
             retained_backups_light_meta=retained,
-            deleting_backup_names={backup.name for backup in normal} | pending,
+            deleting_backup_names=deleting_names,
             referenced_by=referenced_by,
+            validate_retained=partial(
+                self._check_retained_cloud_locations, deleting_names
+            ),
         )
+        for name in pending | set(retained_pending):
+            self._check_pending_cloud_sources(
+                deleting_names,
+                name,
+                allow_unreadable=deleting_names == {name}
+                and not referenced_by.get(name),
+            )
+            if name in pending:
+                locations = [
+                    location for location, _ in layout.read_cloud_copy_manifest(name)
+                ]
+            else:
+                locations = layout.get_cloud_copy_locations(name)
+            for location in locations:
+                self._check_cloud_deletion_overlap(deleting_names, location)
         prepared_deletions = self._prepare_deletion_batch(
-            normal, references, delete_cloud_storage_data
+            normal, references, delete_cloud_storage_data, deleting_names
         )
+        verified = TemporaryDiskIndex()
+        for backup, _, plan in prepared_deletions:
+            if not references[backup.name] or plan.delete_backup_cloud_files:
+                layout.verify_backup_cloud_files(backup.name, verified, backup)
+        for name in pending:
+            if not referenced_by.get(name):
+                layout.verify_backup_cloud_files(name, verified)
         for name, reason in unreadable.items():
             layout.save_delete_pending(
                 name,
@@ -1173,11 +1194,15 @@ class ClickhouseBackup:
                 references[backup.name],
                 metadata_is_light,
                 cloud_cleanup,
+                verified=verified,
             )
         for name in sorted(pending):
             try:
                 complete = layout.clean_pending_backup(
-                    name, references[name], referenced_by.get(name, set())
+                    name,
+                    references[name],
+                    referenced_by.get(name, set()),
+                    verified=verified,
                 )
             except (Exception, TerminatingSignal) as error:
                 with suppress(Exception):
@@ -1211,13 +1236,20 @@ class ClickhouseBackup:
         )
 
     def _prepare_backup_cloud_cleanup(
-        self, backup: BackupMetadata, references: DedupReferences, delete_external: bool
+        self,
+        backup: BackupMetadata,
+        references: DedupReferences,
+        delete_external: bool,
+        deleting_names: set[str] | None = None,
     ) -> _CloudCleanupPlan:
+        """Prepare cleanup after checking recorded cloud locations against the batch."""
+        targets = deleting_names or {backup.name}
+        data_copied = backup.cloud_storage.data_copied
         # Until every scope completes, the backup retains the source installation's
         # location for resume. Only the transfer manifest identifies destination keys.
         incomplete = bool(
             backup.copied_from
-            and not backup.cloud_storage.data_copied
+            and not data_copied
             and backup.copy_scopes
             and any(
                 backup.copy_scopes.get(scope) != CopyScopeStatus.COMPLETED
@@ -1225,23 +1257,22 @@ class ClickhouseBackup:
             )
         )
         source = backup.cloud_storage.source
-        if source and not incomplete:
-            self._check_cloud_deletion_overlap(backup.name, source)
+        if source:
+            self._check_cloud_deletion_overlap(targets, source)
         history = (
             self._context.backup_layout.read_cloud_copy_manifest(backup.name)
             if backup.copied_from
-            and not backup.cloud_storage.data_copied
+            and not data_copied
             and (backup.cloud_storage.enabled or source)
             else []
         )
         destinations = []
         for location, keys in history:
+            self._check_cloud_deletion_overlap(targets, location)
             if delete_external:
                 target = self._resolve_external_cloud_deletion_target(backup, location)
                 assert target is not None
                 destinations.append((target[0], keys))
-            else:
-                self._check_cloud_deletion_overlap(backup.name, location)
 
         retained_cloud_parts = []
         if backup.cloud_storage.enabled:
@@ -1268,7 +1299,7 @@ class ClickhouseBackup:
                 disk
                 for disk in link_only - retained_cloud_disks
                 if not self._context.backup_layout.list_cloud_storage_metadata_archives(
-                    backup.get_sanitized_name(),
+                    backup.name,
                     disk,
                     backup.cloud_storage.compressed,
                     "all",
@@ -1278,7 +1309,7 @@ class ClickhouseBackup:
         if (
             delete_external
             and not incomplete
-            and not (retained_cloud_disks and backup.cloud_storage.data_copied)
+            and not (retained_cloud_disks and data_copied)
         ):
             external_target = self._resolve_external_cloud_deletion_target(backup)
         if retained_cloud_disks:
@@ -1294,8 +1325,7 @@ class ClickhouseBackup:
             return _CloudCleanupPlan(
                 prune_external_payload=prune,
                 empty_link_disks=empty_link_disks,
-                keep_frozen_data=not backup.copied_from
-                and not backup.cloud_storage.data_copied,
+                keep_frozen_data=not backup.copied_from and not data_copied,
             )
         if not delete_external and source and not incomplete:
             logging.warning(
@@ -1312,12 +1342,58 @@ class ClickhouseBackup:
             empty_link_disks=empty_link_disks,
         )
 
-    def _check_cloud_deletion_overlap(
-        self, name: str, location: Mapping[str, Any]
+    def _check_pending_cloud_sources(
+        self, deleting_names: set[str], name: str, *, allow_unreadable: bool
     ) -> None:
-        """Recursive removal of either backup directory also removes external keys below it."""
+        """Protect locations recorded in each surviving manifest of a devalued backup."""
+        layout = self._context.backup_layout
+        descriptor = layout.get_cloud_storage_backup(name)
+        if descriptor and descriptor.cloud_storage.source:
+            self._check_cloud_deletion_overlap(
+                deleting_names, descriptor.cloud_storage.source
+            )
+        for light in (True, False):
+            try:
+                backup = layout.get_backup(
+                    name,
+                    use_light_meta=light,
+                    allow_pending=True,
+                    fallback_to_full=False,
+                )
+            except (StorageError, S3RetryingError) as error:
+                if (
+                    not allow_unreadable
+                    and self._metadata_failure_reason(error) != "corrupt_metadata"
+                ):
+                    raise
+                continue
+            if backup and backup.cloud_storage.source:
+                self._check_cloud_deletion_overlap(
+                    deleting_names, backup.cloud_storage.source
+                )
+
+    def _check_retained_cloud_locations(
+        self, deleting_names: set[str], backup: BackupMetadata
+    ) -> None:
+        """Protect the external data of a retained backup, including interrupted copies."""
+        if source := backup.cloud_storage.source:
+            self._check_cloud_deletion_overlap(deleting_names, source)
+        if backup.copied_from:
+            for location in self._context.backup_layout.get_cloud_copy_locations(
+                backup.name
+            ):
+                self._check_cloud_deletion_overlap(deleting_names, location)
+
+    def _check_cloud_deletion_overlap(
+        self, names: Collection[str], location: Mapping[str, Any]
+    ) -> None:
+        """Reject external payload locations overlapping the backup directory."""
+        root = self._context.backup_layout.get_backup_path("").strip("/")
+        path = location["path"].strip("/")
+        if not prefixes_overlap(root, path):
+            return
         storage = self._config["storage"]
-        if same_storage(
+        if not same_storage(
             storage,
             {
                 "type": storage["type"],
@@ -1327,15 +1403,12 @@ class ClickhouseBackup:
                 },
             },
         ):
-            root = self._config["backup"]["path_root"]
-            for directory in (name, sanitize_backup_name(name)):
-                if prefixes_overlap(
-                    location["path"].strip("/"),
-                    os.path.join(root, directory).strip("/"),
-                ):
-                    raise ConfigurationError(
-                        "External cloud storage prefix overlaps backup metadata"
-                    )
+            return
+        for name in names:
+            if prefixes_overlap(path, os.path.join(root, name)):
+                raise ConfigurationError(
+                    f"External cloud storage prefix {path!r} overlaps backup metadata for {name}"
+                )
 
     def _prepare_cloud_cleanup_plan(
         self,
@@ -1378,17 +1451,13 @@ class ClickhouseBackup:
             for storage, planned_keys in historical:
                 self._delete_external_cloud_payload(backup.name, storage, planned_keys)
 
-        delete_backup_cloud_files = None
-        if retained_part_references and (historical or not backup.cloud_storage.source):
-            # Whole-backup deletion removes these files with the rest of the backup.
-            # A partially retained backup needs this separate, prepared operation.
-            delete_backup_cloud_files = partial(
-                layout.delete_backup_cloud_files, backup.name
-            )
         return _CloudCleanupPlan(
             empty_link_disks=empty_link_disks,
             delete_external_payload=delete_payload if historical else None,
-            delete_backup_cloud_files=delete_backup_cloud_files,
+            delete_backup_cloud_files=bool(
+                retained_part_references
+                and (historical or not backup.cloud_storage.source)
+            ),
         )
 
     def _resolve_external_cloud_deletion_target(
@@ -1438,7 +1507,7 @@ class ClickhouseBackup:
             raise ConfigurationError(
                 "Cloud storage bucket in backup metadata does not match copy.cloud_storage.target.bucket"
             )
-        self._check_cloud_deletion_overlap(backup.name, recorded_location)
+        self._check_cloud_deletion_overlap((backup.name,), recorded_location)
 
         credentials = (
             configured_copy_target
@@ -1497,12 +1566,14 @@ class ClickhouseBackup:
         )
 
     def _system_unfreeze(self, backup: BackupMetadata) -> None:
-        # Copied backups don't own frozen data, it belongs to the original backup.
+        """Release the frozen data of an original data backup."""
+        if backup.schema_only:
+            return
         if backup.copied_from:
             logging.info("Skipping unfreeze for the copied backup {}", backup.name)
             return
 
-        self._context.ch_ctl.system_unfreeze(backup.name)
+        self._context.ch_ctl.system_unfreeze(backup.get_sanitized_name())
 
     def _delete_data_parts(
         self,
@@ -1740,8 +1811,11 @@ class ClickhouseBackup:
 
         return False
 
-    def _check_schema_only_backup_skip_lock(self, sources: BackupSources) -> bool:
-        if not sources.schema_only:
+    def _check_schema_only_backup_skip_lock(
+        self, sources: BackupSources, name: str
+    ) -> bool:
+        """Keep the writer lock for names that can share a ClickHouse shadow."""
+        if not sources.schema_only or "-" in name or "_" in name:
             return False
 
         skip_lock = self._context.config.get("skip_lock_for_schema_only", None)
