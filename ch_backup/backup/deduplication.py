@@ -5,7 +5,7 @@ Data part deduplication.
 from collections import defaultdict
 from copy import copy
 from datetime import timedelta
-from typing import Sequence
+from typing import Iterator, Sequence
 
 from ch_backup import logging
 from ch_backup.backup.layout import BackupLayout
@@ -102,6 +102,14 @@ DedupReferences = dict[str, DatabaseDedupReferences]
 
 TableFiles = dict[str, dict[str, int]]
 StoredFiles = dict[tuple[str, str, str], TableFiles]
+
+
+def iter_part_references(references: DedupReferences) -> Iterator[tuple[str, str, str]]:
+    """Yield the database, table and stored part name of each reference."""
+    for database, tables in references.items():
+        for table, names in tables.items():
+            for name in names:
+                yield database, table, name
 
 
 def _create_empty_dedup_references() -> DedupReferences:

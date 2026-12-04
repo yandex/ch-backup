@@ -934,25 +934,18 @@ access. `delete BACKUP`, `delete BACKUP --purge-partial` and `purge` retry clean
 without the flag; purge retries even without retention. The marker is deleted last.
 Unknown original/copy provenance prevents automatic UNFREEZE.
 
-New cloud backups store restore settings in `cloud_storage_info.json` and claim an
-empty cloud prefix with `.cloud_storage_owner.json`. Legacy cloud data without
-proven ownership remains pending. Dependent cloud restore/copy requires readable
-manifests or the descriptor; settings are never guessed from object names.
+New cloud backups record restore settings in `cloud_storage_info.json` and claim
+an empty prefix with `.cloud_storage_owner.json`. Restore and copy of dependent
+backups require readable manifests or the descriptor.
 
-During full or partial deletion, an original legacy backup with an alphanumeric
-name, readable full metadata and no cloud descriptor can release its cloud files
-without adoption. The table and disk names must account for its archives, and
-the archives must account for every copied blob on its disk. During partial
-deletion, retained cloud parts still protect the cloud files.
+`delete` and `purge` can verify an original legacy backup with an alphanumeric
+name and no descriptor or owner marker. Its full manifest must identify every
+cloud archive, and each copied blob must appear in an archive for its disk.
+Partial deletion keeps cloud files while other backups still reference cloud parts.
 
-For other pre-upgrade cloud backups with readable full metadata, use
-`ch-backup adopt-cloud-storage BACKUP --confirm-owner` before delete/purge.
-Enable the shared `lock.zk_flock` first. The flag asserts that the entire sanitized
-prefix belongs exclusively to this backup, including historical objects; verify
-that from the storage's backup history before running it. The command rejects
-conflicting names, metadata or owner claims and writes no payload. It cannot prove
-historical ownership from LIST; leave ambiguous prefixes unclaimed. A successful
-adoption unblocks strict inventory and permits later cleanup of that cloud prefix.
-
-Writers also refuse nonempty cloud prefixes without an owner claim. Before
-resuming a legacy copy, adopt its verified owner.
+Writers require an owner marker for nonempty cloud prefixes. Before adoption, use
+storage history to verify exclusive ownership of the entire sanitized prefix.
+Enable the shared `lock.zk_flock` and run
+`ch-backup adopt-cloud-storage BACKUP --confirm-owner`. Adoption requires readable
+full cloud metadata and records ownership without changing payload. Conflicting
+names, metadata or owner claims block adoption.

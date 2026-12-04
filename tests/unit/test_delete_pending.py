@@ -547,7 +547,7 @@ def referenced_legacy_cloud_fixture(pending_context):
     return manager, layout, storage, objects, archive
 
 
-def test_purge_partial_removes_verified_legacy_cloud_and_finishes_named_target(
+def test_purge_partial_finishes_target_and_keeps_shared_parts(
     referenced_legacy_cloud,
 ):
     manager, layout, _, objects, archive = referenced_legacy_cloud
@@ -561,44 +561,40 @@ def test_purge_partial_removes_verified_legacy_cloud_and_finishes_named_target(
 
 
 @pytest.mark.parametrize(
-    "obstacle", ["descriptor", "foreign_archive", "foreign_blob", "missing_part"]
+    "key",
+    [
+        "cloud_storage_info.json",
+        "disks/s3/db/other.tar",
+        "cloud_storage/s3/foreign",
+    ],
 )
-def test_unverified_legacy_cloud_stops_partial_deletion_before_mutation(
-    referenced_legacy_cloud, obstacle
-):
+def test_unverified_cloud_files_stop_the_batch(referenced_legacy_cloud, key):
     manager, layout, _, objects, _ = referenced_legacy_cloud
-    error: type[Exception] = StorageError
-    if obstacle == "descriptor":
-        owner = layout.get_backup("old")
-        objects["ch_backup/old/cloud_storage_info.json"] = json.dumps(
-            {
-                "version": 1,
-                "backup_name": "old",
-                "cloud_storage": owner.cloud_storage.dump(),
-            }
-        )
-    elif obstacle == "foreign_archive":
-        objects["ch_backup/old/disks/s3/db/other.tar"] = "foreign"
-    elif obstacle == "foreign_blob":
-        objects["ch_backup/old/cloud_storage/s3/foreign"] = "foreign"
-    else:
-        owner = layout.get_backup("old")
-        table = owner.get_table("db", "table")
-        owner.remove_parts(table, [owner.find_part("db", "table", "all_1_1_0")])
-        layout.upload_backup_metadata(owner)
-        error = InvalidBackupStruct
+    objects[f"ch_backup/old/{key}"] = "{}"
     before = objects.copy()
     with patch.object(
         layout,
         "download_cloud_storage_metadata_archive",
-        return_value=spool_metadata([]),
+        side_effect=lambda *_: spool_metadata([]),
     ):
-        with pytest.raises(error, match="not owned|Referenced part"):
+        with pytest.raises(StorageError, match="not owned"):
             manager.delete("target", purge_partial=True)
     assert objects == before
 
 
-def test_partial_deletion_keeps_legacy_archive_until_blob_deletion_succeeds(
+def test_missing_referenced_part_stops_the_batch(referenced_legacy_cloud):
+    manager, layout, _, objects, _ = referenced_legacy_cloud
+    owner = layout.get_backup("old")
+    part = owner.find_part("db", "table", "all_1_1_0")
+    owner.remove_parts(owner.get_table("db", "table"), [part])
+    layout.upload_backup_metadata(owner)
+    before = objects.copy()
+    with pytest.raises(InvalidBackupStruct, match="Referenced part db.table/all_1_1_0"):
+        manager.delete("target", purge_partial=True)
+    assert objects == before
+
+
+def test_partial_deletion_keeps_legacy_archive_on_blob_failure(
     referenced_legacy_cloud,
 ):
     manager, layout, storage, objects, archive = referenced_legacy_cloud

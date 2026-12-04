@@ -2026,12 +2026,9 @@ class BackupLayout:
             os.path.join(backup_path, CLOUD_STORAGE_INFO_FNAME).lstrip("/"),
             os.path.join(backup_path, CLOUD_STORAGE_OWNER_FNAME).lstrip("/"),
         }
-        payload_files = [
-            path
-            for path in deleting_files
-            if path.lstrip("/") not in metadata_paths
-            and path.lstrip("/") not in deferred_archives
-        ]
+        payload_files = (
+            path for path in deleting_files if path.lstrip("/") not in metadata_paths
+        )
         self._delete_cloud_archives_last(payload_files, deferred_archives)
         self.wait()
         unfreeze()
@@ -2112,47 +2109,39 @@ class BackupLayout:
         return False
 
     def _delete_cloud_archives_last(
-        self, files: Sequence[str], deferred_archives: set[str]
+        self, files: Iterable[str], deferred_archives: set[str]
     ) -> None:
-        """Keep the archives used to verify legacy blobs until their deletion succeeds."""
-        if files:
-            self._delete_files(files)
+        """Keep verification archives until blob deletion succeeds."""
+        payload = [path for path in files if path.lstrip("/") not in deferred_archives]
+        if payload:
+            self._delete_files(payload)
         if deferred_archives:
             self.wait()
             self._delete_files(sorted(deferred_archives))
 
-    def prepare_legacy_cloud_file_deletion(
-        self, backup: BackupMetadata, references: dict[str, dict[str, set[str]]]
-    ) -> Callable[[], None]:
-        """Verify cloud files before partial deletion changes the owner's manifest."""
+    def prepare_cloud_file_deletion(
+        self, backup: BackupMetadata, references: Iterable[tuple[str, str, str]]
+    ) -> Callable[[], None] | None:
+        """Verify unclaimed cloud files before partial deletion changes the manifest."""
+        if self.cloud_storage_owned(backup.name):
+            return partial(self.delete_backup_cloud_files, backup.name)
         files = self._list_backup_cloud_files(backup.name)
-        deferred_archives: set[str] = set()
-        if files:
-            # A missing part has no disk in the manifest. Its dependent may still
-            # need cloud files, even if every object belongs to this backup.
-            for database, tables in references.items():
-                for table, names in tables.items():
-                    for name in names:
-                        if backup.find_part(database, table, name) is None:
-                            raise InvalidBackupStruct(
-                                f"Referenced part {database}.{table}/{name} is missing from {backup.name}"
-                            )
-            deferred_archives = self._legacy_cloud_archives(
-                backup.name, backup, [path.lstrip("/") for path in files]
-            )
-        if deferred_archives:
-            files = [
-                path for path in files if path.lstrip("/") not in deferred_archives
-            ]
-        return partial(self._delete_cloud_archives_last, files, deferred_archives)
+        if not files:
+            return None
+
+        # A missing part could belong to a cloud disk that still needs these files.
+        for database, table, name in references:
+            if backup.find_part(database, table, name) is None:
+                raise InvalidBackupStruct(
+                    f"Referenced part {database}.{table}/{name} is missing from {backup.name}"
+                )
+        archives = self._legacy_cloud_archives(
+            backup.name, backup, [path.lstrip("/") for path in files]
+        )
+        return partial(self._delete_cloud_archives_last, files, archives)
 
     def delete_backup_cloud_files(self, backup_name: str) -> None:
-        """Remove disk-metadata archives and payload held in backup storage.
-
-        The caller must preserve these files while cloud parts remain referenced
-        or external payload still needs its archives for cleanup. External payload
-        uses a separately prepared deletion operation.
-        """
+        """Remove archives and payload from an owned prefix after its cloud parts are released."""
         logging.debug("Deleting cloud files in backup storage for {}", backup_name)
 
         files = self._list_backup_cloud_files(backup_name)
