@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from enum import Enum
 from functools import partial
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence, TypeVar
 
 import requests
 
@@ -34,6 +34,7 @@ from ch_backup.backup.metadata import (
     BackupState,
     CopyScope,
     CopyScopeStatus,
+    StaleBackupState,
     TableMetadata,
     sanitize_backup_name,
 )
@@ -84,6 +85,8 @@ from ch_backup.storage.object_copy import (
 )
 from ch_backup.util import cached_property, now, utcnow
 from ch_backup.version import get_version
+
+_DeletionResult = TypeVar("_DeletionResult")
 
 
 class CleanZooKeeperMode(str, Enum):
@@ -180,7 +183,7 @@ class ClickhouseBackup:
         """
         Get backup information.
         """
-        return self._get_backup(backup_name)
+        return self._get_backup(backup_name, allow_unknown_state=True)
 
     def pending_deletions(self) -> dict[str, dict]:
         """Return durable deletion intents for diagnostics and explicit retry."""
@@ -276,8 +279,8 @@ class ClickhouseBackup:
         if db_names is not None:
             databases = [db for db in databases if db.name in db_names]
 
-        last_backup = next(iter(backups_with_light_meta), None)
-        if last_backup and not self._check_min_interval(last_backup, force):
+        last_backup = self._backup_within_min_interval(backups_with_light_meta, force)
+        if last_backup:
             msg = "Backup is skipped per backup.min_interval config option."
             logging.info(msg)
             return last_backup.name, msg
@@ -413,137 +416,143 @@ class ClickhouseBackup:
         Restore specified backup
         """
         logging.info(f"Restore sources: {sources}")
-        self._context.backup_meta = self._get_backup(backup_name)
-        export = self._context.backup_meta.copy_encryption
-        if export is not None:
-            if not self._context.backup_layout.export_is_published(
-                self._context.backup_meta
-            ):
-                raise ClickhouseBackupError(
-                    f"Export of backup {backup_name} is incomplete"
-                )
-            if any(vars(sources).values()):
-                validate_export_encryption(self._config, export)
-        if (
-            sources.data
-            and not skip_cloud_storage
-            and self._context.backup_meta.cloud_storage.data_encryption is not None
-        ):
-            validate_cloud_storage_data_encryption_config(
-                self._config,
-                self._context.backup_meta.cloud_storage.data_encryption,
-            )
-        data_skipped_tables, incomplete_tables = (
-            self._context.backup_meta.get_skipped_data_tables()
-        )
-        if data_skipped_tables or incomplete_tables:
-            logging.warning(
-                "Backup holds no data of tables: {}; and only some parts of tables: {}",
-                ", ".join(data_skipped_tables) or "none",
-                ", ".join(incomplete_tables) or "none",
-            )
-        self._context.parts_backup_meta = self._get_parts_backup(
-            sources, parts_backup_name
-        )
-
-        cloud_storage_source = self._context.backup_meta.cloud_storage.source
-        if (
-            cloud_storage_source_bucket is None
-            and sources.data
-            and not skip_cloud_storage
-        ):
-            if (
-                self._context.backup_meta.cloud_storage.requires_source_bucket
-                and self._context.backup_meta.select_disks_with_stored_cloud_parts()
-                and not cloud_storage_source
-            ):
-                raise ClickhouseBackupError(
-                    "Cloud storage source bucket must be set if backup has data on S3 disks"
-                )
-
-        self._context.config["override_replica_name"] = (
-            override_replica_name or self._context.config.get("override_replica_name")
-        )
-        self._context.config["force_non_replicated"] = (
-            force_non_replicated or self._context.config["force_non_replicated"]
-        )
-
-        if not databases:
-            logging.debug("Picking all databases from backup.")
-            databases = self._context.backup_meta.get_databases()
-        else:
-            logging.info("Checking for presence of required databases.")
-            missed_databases = [
-                db_name
-                for db_name in databases
-                if db_name not in self._context.backup_meta.get_databases()
-            ]
-            if missed_databases:
-                logging.critical(
-                    "Required databases %s were not found in backup metadata: %s",
-                    ", ".join(missed_databases),
-                    self._context.backup_meta.name,
-                )
-                raise ClickhouseBackupError(
-                    "Required databases were not found in backup metadata"
-                )
-
-        if exclude_databases:
-            logging.debug(
-                f'Excluding specified databases from restoring: {", ".join(exclude_databases)}.'
-            )
-            databases = [db for db in databases if db not in exclude_databases]
-
-        logging.debug(f"Picking databases to restore: {databases}.")
-
-        tables = []
-        if partial_restore_filter:
-            excluded_tables = []
-            all_tables: list[TableMetadata] = []
-            for db_name in databases:
-                all_tables.extend(self._context.backup_meta.get_tables(db_name))
-            for table in all_tables:
-                is_restoring = partial_restore_filter.accept_table(
-                    table.database, table.name
-                )
-                logging.debug(
-                    f"Filtering table to restore: {table.database}.{table.name} result: {is_restoring}."
-                )
-                if is_restoring:
-                    tables.append(table)
-                else:
-                    excluded_tables.append(f"{table.database}.{table.name}")
-
-            if excluded_tables:
-                logging.debug(
-                    f'Excluding specified tables from restoring: {", ".join(excluded_tables)}.'
-                )
-        else:
-            logging.debug("Picking all tables from backup.")
-
-        cloud = self._context.backup_meta.cloud_storage
-        if (
-            sources.data
-            and not skip_cloud_storage
-            and cloud.enabled
-            and self._config["storage"]["credentials"].get("aws_config_file")
-        ):
-            selected = tables or (
-                table
-                for db in databases
-                for table in self._context.backup_meta.get_tables(db)
-            )
-            if cloud.data_copied or any(
-                part.link and part.disk_name in cloud.disks
-                for table in selected
-                for part in table.get_parts()
-            ):
-                self._check_backup_disk_credentials()
-        self._check_zookeeper_for_restore(sources, databases, tables)
-
+        stored = self._context.backup_layout.stores_light_metadata
+        if stored:
+            header = self._get_backup(backup_name, use_light_meta=True)
+            if header.copy_encryption is not None and any(vars(sources).values()):
+                validate_export_encryption(self._config, header.copy_encryption)
         with self._context.locker(
-            distributed=not sources.schema_only, operation="RESTORE"
+            distributed=stored or not sources.schema_only, operation="RESTORE"
         ):
+            backup = self.get(backup_name)
+            layout = self._context.backup_layout
+            light = layout.read_light_and_check_state(backup)
+            self._context.backup_meta = backup
+            export = backup.copy_encryption
+            if export is not None:
+                if not layout.export_matches_publication(backup, light):
+                    raise ClickhouseBackupError(
+                        f"Export of backup {backup_name} is incomplete"
+                    )
+                if any(vars(sources).values()):
+                    validate_export_encryption(self._config, export)
+            if (
+                sources.data
+                and not skip_cloud_storage
+                and self._context.backup_meta.cloud_storage.data_encryption is not None
+            ):
+                validate_cloud_storage_data_encryption_config(
+                    self._config,
+                    self._context.backup_meta.cloud_storage.data_encryption,
+                )
+            data_skipped_tables, incomplete_tables = (
+                self._context.backup_meta.get_skipped_data_tables()
+            )
+            if data_skipped_tables or incomplete_tables:
+                logging.warning(
+                    "Backup holds no data of tables: {}; and only some parts of tables: {}",
+                    ", ".join(data_skipped_tables) or "none",
+                    ", ".join(incomplete_tables) or "none",
+                )
+            self._context.parts_backup_meta = self._get_parts_backup(
+                sources, parts_backup_name
+            )
+
+            cloud_storage_source = self._context.backup_meta.cloud_storage.source
+            if (
+                cloud_storage_source_bucket is None
+                and sources.data
+                and not skip_cloud_storage
+            ):
+                if (
+                    self._context.backup_meta.cloud_storage.requires_source_bucket
+                    and self._context.backup_meta.select_disks_with_stored_cloud_parts()
+                    and not cloud_storage_source
+                ):
+                    raise ClickhouseBackupError(
+                        "Cloud storage source bucket must be set if backup has data on S3 disks"
+                    )
+
+            self._context.config["override_replica_name"] = (
+                override_replica_name
+                or self._context.config.get("override_replica_name")
+            )
+            self._context.config["force_non_replicated"] = (
+                force_non_replicated or self._context.config["force_non_replicated"]
+            )
+
+            if not databases:
+                logging.debug("Picking all databases from backup.")
+                databases = self._context.backup_meta.get_databases()
+            else:
+                logging.info("Checking for presence of required databases.")
+                missed_databases = [
+                    db_name
+                    for db_name in databases
+                    if db_name not in self._context.backup_meta.get_databases()
+                ]
+                if missed_databases:
+                    logging.critical(
+                        "Required databases %s were not found in backup metadata: %s",
+                        ", ".join(missed_databases),
+                        self._context.backup_meta.name,
+                    )
+                    raise ClickhouseBackupError(
+                        "Required databases were not found in backup metadata"
+                    )
+
+            if exclude_databases:
+                logging.debug(
+                    f'Excluding specified databases from restoring: {", ".join(exclude_databases)}.'
+                )
+                databases = [db for db in databases if db not in exclude_databases]
+
+            logging.debug(f"Picking databases to restore: {databases}.")
+
+            tables = []
+            if partial_restore_filter:
+                excluded_tables = []
+                all_tables: list[TableMetadata] = []
+                for db_name in databases:
+                    all_tables.extend(self._context.backup_meta.get_tables(db_name))
+                for table in all_tables:
+                    is_restoring = partial_restore_filter.accept_table(
+                        table.database, table.name
+                    )
+                    logging.debug(
+                        f"Filtering table to restore: {table.database}.{table.name} result: {is_restoring}."
+                    )
+                    if is_restoring:
+                        tables.append(table)
+                    else:
+                        excluded_tables.append(f"{table.database}.{table.name}")
+
+                if excluded_tables:
+                    logging.debug(
+                        f'Excluding specified tables from restoring: {", ".join(excluded_tables)}.'
+                    )
+            else:
+                logging.debug("Picking all tables from backup.")
+
+            cloud = self._context.backup_meta.cloud_storage
+            if (
+                sources.data
+                and not skip_cloud_storage
+                and cloud.enabled
+                and self._config["storage"]["credentials"].get("aws_config_file")
+            ):
+                selected = tables or (
+                    table
+                    for db in databases
+                    for table in self._context.backup_meta.get_tables(db)
+                )
+                if cloud.data_copied or any(
+                    part.link and part.disk_name in cloud.disks
+                    for table in selected
+                    for part in table.get_parts()
+                ):
+                    self._check_backup_disk_credentials()
+            self._check_zookeeper_for_restore(sources, databases, tables)
             self._restore(
                 sources=sources,
                 db_names=databases,
@@ -675,32 +684,32 @@ class ClickhouseBackup:
         delete_unreadable = delete_unreadable or self._context.config.get(
             "delete_unreadable", False
         )
-        found = False
-        deleting_backups = []
-        retained_backups = []
-        unreadable: dict[str, str] = {}
         copying_since = self._copying_since()
-        with self._context.locker(operation="DELETE"):
-            layout = self._context.backup_layout
-            pending = layout.get_pending_deletions()
-            backups = layout.get_backups(
-                use_light_meta=True, unreadable=unreadable, strict_inventory=True
-            )
-            if backup_name == "LAST":
+
+        def delete_selected(
+            backups: Sequence[BackupMetadata], unreadable: dict[str, str]
+        ) -> tuple[str | None, str | None]:
+            """Select and delete the requested backup under the writer lock."""
+            found = False
+            deleting_backups = []
+            retained_backups = []
+            name = backup_name
+            if name == "LAST":
                 if unreadable or not backups:
                     raise StorageError(
                         "Cannot resolve LAST with missing or unreadable backups"
                     )
-                backup_name = backups[0].name
+                name = backups[0].name
             for i, backup in enumerate(backups):
-                if backup.name == backup_name:
+                if backup.name == name:
+                    backup.state.require_known(name)
                     deleting_backups.append(backup)
                     found = True
                     continue
 
                 if (
                     purge_partial
-                    and backup.state != BackupState.CREATED
+                    and backup.state.can_purge_partial
                     and not _is_partial_copy(backup)
                     and i != 0
                     and not _is_being_copied(backup, copying_since)
@@ -709,38 +718,29 @@ class ClickhouseBackup:
                 else:
                     retained_backups.append(backup)
 
-            if blocking := set(unreadable) - {backup_name}:
+            if blocking := set(unreadable) - {name}:
                 raise StorageError(
                     f"Failed to read metadata of backups: {', '.join(sorted(blocking))}. "
-                    f"Backup {backup_name} cannot be deleted: references of these backups "
+                    f"Backup {name} cannot be deleted: references of these backups "
                     "to data parts are unknown. Repair their metadata before retrying."
                 )
-            if (
-                not found
-                and backup_name not in unreadable
-                and backup_name not in pending
-            ):
-                raise BackupNotFound(backup_name)
+            if not found and name not in unreadable and name not in pending:
+                raise BackupNotFound(name)
 
-            pending_names = (
-                set(pending) if purge_partial else set(pending) & {backup_name}
-            )
-            broken = (
-                {backup_name: unreadable[backup_name]}
-                if backup_name in unreadable
-                else {}
-            )
+            pending_names = set(pending) if purge_partial else set(pending) & {name}
             results = self._delete_batch(
                 deleting_backups,
                 retained_backups,
                 pending_names,
-                broken,
+                unreadable,
                 delete_unreadable,
                 delete_cloud_storage_data,
             )
-            result = results.get(backup_name, (None, None))
+            return results.get(name, (None, None))
 
-        return result
+        with self._context.locker(operation="DELETE"):
+            pending = self._context.backup_layout.get_pending_deletions()
+            return self._run_deletion(delete_selected)
 
     def copy(
         self,
@@ -779,12 +779,15 @@ class ClickhouseBackup:
                 target_layout=BackupLayout(target_config),
                 ch_config=self._context.ch_config,
             )
-            with storage_locks([self._config, target_config], operation="COPY"):
+            with storage_locks(
+                [self._config, target_config], operation="COPY", target=target_config
+            ) as target_lock_held:
                 return copier.copy(
                     backup_names,
                     keep_going=keep_going,
                     report=report,
                     command_start=command_start,
+                    target_lock_held=target_lock_held,
                 )
         except BaseException as e:
             if report is not None:
@@ -822,39 +825,26 @@ class ClickhouseBackup:
         )
         retain_time = self._context.config["retain_time"]
         retain_count = self._context.config["retain_count"]
-
-        deleted_backup_names: list[str] = []
-
         has_retention = bool(retain_time) or retain_count is not None
-
-        retain_time_limit = None
-        if retain_time:
-            retain_time_limit = now() - timedelta(**retain_time)
-
-        retained_backups: list[BackupMetadata] = []
-        deleting_backups: list[BackupMetadata] = []
+        retain_time_limit = now() - timedelta(**retain_time) if retain_time else None
         copying_since = self._copying_since()
 
-        with self._context.locker(operation="PURGE"):
-            layout = self._context.backup_layout
-            pending = layout.get_pending_deletions()
-            if not has_retention and not pending:
-                return [], "Retain policies are not specified."
-            unreadable: dict[str, str] = {}
-            backups = layout.get_backups(
-                use_light_meta=True,
-                unreadable=unreadable,
-                strict_inventory=True,
-            )
+        def purge_selected(
+            backups: Sequence[BackupMetadata], unreadable: dict[str, str]
+        ) -> tuple[Sequence[str], str | None]:
+            """Apply retention to the current inventory under the writer lock."""
+            remaining = retain_count
+            retained_backups: list[BackupMetadata] = []
+            deleting_backups: list[BackupMetadata] = []
             if unreadable and (not delete_unreadable or not has_retention):
                 raise StorageError(
                     f"Cannot collect references: unreadable metadata of {', '.join(sorted(unreadable))}"
                 )
             for backup in backups:
-                if not has_retention:
+                if not has_retention or not backup.state.is_known:
                     retained_backups.append(backup)
                     continue
-                if retain_count is not None and retain_count > 0:
+                if remaining is not None and remaining > 0:
                     logging.info(
                         "Preserving backup per retain count policy: {}, state {}",
                         backup.name,
@@ -862,7 +852,7 @@ class ClickhouseBackup:
                     )
                     retained_backups.append(backup)
                     if backup.state == BackupState.CREATED or _is_partial_copy(backup):
-                        retain_count -= 1
+                        remaining -= 1
                     continue
 
                 if retain_time_limit and backup.start_time >= retain_time_limit:
@@ -907,16 +897,18 @@ class ClickhouseBackup:
                 delete_unreadable,
                 delete_cloud_storage_data,
             )
-            deleted_backup_names.extend(
-                name for name, (deleted, _) in results.items() if deleted
-            )
+            return [name for name, (deleted, _) in results.items() if deleted], None
 
-        return deleted_backup_names, None
+        with self._context.locker(operation="PURGE"):
+            pending = self._context.backup_layout.get_pending_deletions()
+            if not has_retention and not pending:
+                return [], "Retain policies are not specified."
+            return self._run_deletion(purge_selected)
 
     def restore_access_control(self, backup_name: str) -> None:
         """Restore ClickHouse access control metadata."""
-        self._context.backup_meta = self._get_backup(backup_name)
         with self._context.locker():
+            self._context.backup_meta = self._get_backup(backup_name)
             self._access_backup_manager.restore(self._context)
 
     def fix_admin_user(self, dry_run: bool = True) -> None:
@@ -948,6 +940,32 @@ class ClickhouseBackup:
         self._context.backup_layout.wait()
 
         return True
+
+    def _run_deletion(
+        self,
+        execute: Callable[[Sequence[BackupMetadata], dict[str, str]], _DeletionResult],
+    ) -> _DeletionResult:
+        """Replan against the same locked inventory after finding an unknown full state."""
+        layout = self._context.backup_layout
+        unreadable: dict[str, str] = {}
+        backups = layout.get_backups(
+            use_light_meta=True, unreadable=unreadable, strict_inventory=True
+        )
+        try:
+            return execute(backups, unreadable.copy())
+        except StaleBackupState as error:
+            logging.info("Rechecking full backup states before deletion: {}", error)
+            stale = error.summary
+
+        verified = [
+            (
+                stale
+                if backup.name == stale.name
+                else layout.resolve_backup_state(backup) or backup
+            )
+            for backup in backups
+        ]
+        return execute(verified, unreadable)
 
     def _copying_since(self) -> datetime | None:
         """Return the time after which an incomplete copy saved by the copy command is kept."""
@@ -996,6 +1014,8 @@ class ClickhouseBackup:
             backup, metadata_is_light = self._load_metadata_for_deletion(
                 light_metadata, references
             )
+            if not backup.state.is_known:
+                raise StaleBackupState(backup)
             cloud_cleanup_action = self._prepare_backup_cloud_cleanup(
                 backup, references, delete_cloud_storage_data
             )
@@ -1121,6 +1141,8 @@ class ClickhouseBackup:
             except Exception as error:
                 unreadable[backup.name] = self._metadata_failure_reason(error)
             else:
+                if not full.state.is_known:
+                    raise StaleBackupState(full)
                 normal.append(backup)
         if delete_cloud_storage_data and (unreadable or pending):
             # Pending deletion can recover backup-owned data from its ownership
@@ -1716,29 +1738,40 @@ class ClickhouseBackup:
         return parts_backup
 
     def _get_backup(
-        self, backup_name: str, use_light_meta: bool = False
+        self,
+        backup_name: str,
+        *,
+        allow_unknown_state: bool = False,
+        use_light_meta: bool = False,
     ) -> BackupMetadata:
-        backup = self._context.backup_layout.get_backup(backup_name, use_light_meta)
+        """Load a backup for use or inspection."""
+        layout = self._context.backup_layout
+        backup = layout.get_backup(backup_name, use_light_meta)
         if not backup:
             raise BackupNotFound(backup_name)
-
+        if not allow_unknown_state:
+            if use_light_meta:
+                backup.state.require_known(backup_name)
+            else:
+                layout.read_light_and_check_state(backup)
         return backup
 
-    def _check_min_interval(self, last_backup: BackupMetadata, force: bool) -> bool:
-        if force:
-            return True
-
-        min_interval = self._context.config.get("min_interval")
-        if not min_interval:
-            return True
-
-        if not last_backup.end_time:
-            return True
-
-        if utcnow() - last_backup.end_time >= timedelta(**min_interval):
-            return True
-
-        return False
+    def _backup_within_min_interval(
+        self, backups: Sequence[BackupMetadata], force: bool
+    ) -> BackupMetadata | None:
+        """Find the newest understood backup and apply the configured interval to it."""
+        interval = self._context.config.get("min_interval")
+        if not force and interval:
+            for backup in backups:
+                confirmed = self._context.backup_layout.resolve_backup_state(backup)
+                if confirmed is None or not confirmed.state.is_known:
+                    continue
+                if backup.end_time and utcnow() - backup.end_time < timedelta(
+                    **interval
+                ):
+                    return backup
+                break
+        return None
 
     def _check_schema_only_backup_skip_lock(self, sources: BackupSources) -> bool:
         if not sources.schema_only:
@@ -1772,21 +1805,14 @@ def _zookeeper_roots_differ(ch_config: dict, zk_config: dict) -> bool:
 
 def _is_partial_copy(backup: BackupMetadata) -> bool:
     """Check for copied files with cloud storage still pending or failed."""
-    return (
-        backup.state in (BackupState.CREATING, BackupState.FAILED)
-        and backup.copy_scopes.get(CopyScope.FILES) == CopyScopeStatus.COMPLETED
-        and backup.copy_scopes.get(CopyScope.CLOUD_STORAGE)
-        in (CopyScopeStatus.PENDING, CopyScopeStatus.FAILED)
-    )
+    return backup.files_copied() and backup.copy_scopes.get(
+        CopyScope.CLOUD_STORAGE
+    ) in (CopyScopeStatus.PENDING, CopyScopeStatus.FAILED)
 
 
 def _is_being_copied(backup: BackupMetadata, since: datetime | None) -> bool:
     """Check whether an incomplete copy needs temporary retention."""
-    if (
-        since is None
-        or backup.state not in (BackupState.CREATING, BackupState.FAILED)
-        or _is_partial_copy(backup)
-    ):
+    if since is None or not backup.state.can_resume_copy or _is_partial_copy(backup):
         return False
     updated_at = backup.copy_updated_at
     return updated_at is not None and updated_at >= since

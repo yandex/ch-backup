@@ -117,7 +117,7 @@ def backup_metadata(
                 # compatibility with older ch-backup versions.
                 "path": f"ch_backup/{name}",
                 "hostname": hostname,
-                "state": state,
+                "state": state.value,
                 "start_time": start_time,
                 "end_time": end_time,
                 "time_format": time_format,

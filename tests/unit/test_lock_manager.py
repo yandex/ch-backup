@@ -211,7 +211,8 @@ def test_copy_holds_source_and_target_locks_until_copier_returns(failed):
     events = []
 
     @contextmanager
-    def acquire(configs, operation):
+    def acquire(configs, operation, **kwargs):
+        assert kwargs["target"] is target
         assert configs == [source, target]
         assert operation == "COPY"
         events.append("enter")

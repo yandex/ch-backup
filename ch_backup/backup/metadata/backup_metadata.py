@@ -12,6 +12,7 @@ from enum import Enum
 from typing import Any, Iterator, Sequence
 
 from ch_backup.backup.metadata.access_control_metadata import AccessControlMetadata
+from ch_backup.backup.metadata.backup_state import BackupState
 from ch_backup.backup.metadata.cloud_storage_metadata import CloudStorageMetadata
 from ch_backup.backup.metadata.common import BackupStorageFormat
 from ch_backup.backup.metadata.detached_part_metadata import DetachedPartMetadata
@@ -35,16 +36,15 @@ def sanitize_backup_name(name: str) -> str:
     return name.replace("-", "_")
 
 
-class BackupState(Enum):
-    """
-    Backup states.
-    """
+class StaleBackupState(UnknownBackupStateError):
+    """The light record still has a known state after the full record changed."""
 
-    CREATED = "created"
-    CREATING = "creating"
-    DELETING = "deleting"
-    PARTIALLY_DELETED = "partially_deleted"
-    FAILED = "failed"
+    def __init__(self, backup: "BackupMetadata") -> None:
+        """Keep the corrected summary for replanning under the writer lock."""
+        super().__init__(
+            f"Full metadata of backup {backup.name} has unknown state {backup.state}"
+        )
+        self.summary = backup.to_light()
 
 
 class CopyScope(Enum):
@@ -154,8 +154,10 @@ class BackupMetadata:
 
     @state.setter
     def state(self, value: BackupState) -> None:
-        if value not in BackupState:
-            raise UnknownBackupStateError
+        """Assign a state explicitly supported by this writer."""
+        if not isinstance(value, BackupState):
+            raise UnknownBackupStateError(f"Invalid state for backup {self.name}")
+        value.require_known(self.name)
         self._state = value
 
     @property
@@ -188,6 +190,17 @@ class BackupMetadata:
         Set end time to the current time.
         """
         self.end_time = now()
+
+    def files_copied(self) -> bool:
+        """Check whether an unfinished copy has completed its files scope."""
+        return (
+            self.state.can_resume_copy
+            and self.copy_scopes.get(CopyScope.FILES) == CopyScopeStatus.COMPLETED
+        )
+
+    def to_light(self) -> "BackupMetadata":
+        """Return the summary represented by the light manifest."""
+        return BackupMetadata.load(self.dump(light=True))
 
     def dump(self, light: bool = False) -> dict:
         """Serialize metadata with legacy part links for older readers."""
