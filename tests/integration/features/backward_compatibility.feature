@@ -57,7 +57,7 @@ Feature: Backward compatibility support for old backups
 
   @object_storage_copy
   @require_version_24.1
-  Scenario Outline: Delete a legacy cloud backup without an owner marker (copy_data=<copy_data>)
+  Scenario Outline: Delete a legacy cloud backup without a restore descriptor (copy_data=<copy_data>)
     Given ch-backup configuration on clickhouse01
     """
     backup:
@@ -80,20 +80,10 @@ Feature: Backward compatibility support for old backups
     """
     name: retained
     """
-    When we delete objects with prefix "ch_backup/legacy/.cloud_storage_owner.json" in s3 bucket ch-backup
-    And we try to execute command on clickhouse01
-    """
-    ch-backup delete --purge-partial --force legacy
-    """
-    Then command exits with code 1
-    And we get response contains
-    """
-    Cloud prefix of legacy is not owned
-    """
-    And s3 bucket ch-backup contains objects with prefix "ch_backup/legacy/disks/s3/"
+    Then s3 bucket ch-backup contains objects with prefix "ch_backup/legacy/disks/s3/"
     And s3 bucket ch-backup <objects> with prefix "ch_backup/legacy/cloud_storage/"
     When we delete objects with prefix "ch_backup/legacy/cloud_storage_info.json" in s3 bucket ch-backup
-    When we execute command on clickhouse01
+    And we execute command on clickhouse01
     """
     ch-backup delete --purge-partial --force legacy
     """

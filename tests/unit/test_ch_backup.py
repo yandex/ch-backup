@@ -10,7 +10,7 @@ from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Sequence, cast
-from unittest.mock import MagicMock, Mock, patch
+from unittest.mock import ANY, MagicMock, Mock, patch
 
 import pytest
 import requests
@@ -315,7 +315,7 @@ def test_delete_removes_cloud_storage_data_that_is_not_referenced():
     """
     layout = _delete_backup_with_cloud_storage(referenced_parts=["all_2_2_0"])
 
-    layout.delete_backup_cloud_files.assert_called_once_with("backup")
+    layout.delete_backup_cloud_files.assert_called_once_with("backup", verified=None)
 
 
 def _create_backup_next_to(existing_name: str, name: str) -> None:
@@ -345,8 +345,7 @@ def test_backup_rejects_an_existing_name():
 
 def test_backup_rejects_a_name_taken_by_its_sanitized_form():
     """
-    ClickHouse writes cloud storage data under the sanitized name, so such a
-    backup would share the data path with the existing one.
+    Both backup names would use the same local ClickHouse shadow directory.
     """
     with pytest.raises(ClickhouseBackupError) as exc:
         _create_backup_next_to("test_backup", "test-backup")
@@ -375,7 +374,9 @@ def _mock_backup_reads_with_broken_target(context, *readable_backups):
 
     def read_backup_metadata(backup_name, use_light_meta=False, **_):
         if backup_name == "broken" and use_light_meta:
-            raise StorageError("Unreadable light metadata of broken")
+            raise StorageError("Unreadable light metadata of broken") from ValueError(
+                "Invalid metadata"
+            )
         return next(
             (
                 backup_metadata
@@ -419,6 +420,7 @@ def _backup_with_context(
     context = Mock()
     context.config = {"force_non_replicated": False}
     context.backup_layout.get_pending_deletions.return_value = {}
+    context.backup_layout.get_cloud_copy_locations.return_value = []
     context.backup_layout.clean_pending_backup.return_value = True
     context.lock_conf = {"zk_flock": True}
     context.backup_meta.get_database.return_value = Database(
@@ -679,7 +681,7 @@ def _purge(
         patch.object(
             ClickhouseBackup,
             "_execute_backup_deletion",
-            side_effect=lambda meta, _refs, _metadata_is_light, _cloud_cleanup: (
+            side_effect=lambda meta, _refs, _metadata_is_light, _cloud_cleanup, **_: (
                 meta.name,
                 None,
             ),
@@ -899,7 +901,7 @@ def test_partial_copy_keeps_references(partial_copy: Mock, operation: str) -> No
             assert backup.delete("owner", purge_partial=True) == ("owner", None)
 
     delete.assert_called_once_with(
-        owner, {"db": {"table": {"p"}}}, False, _CloudCleanupPlan()
+        owner, {"db": {"table": {"p"}}}, False, _CloudCleanupPlan(), verified=ANY
     )
 
 
@@ -932,7 +934,9 @@ def test_partial_copy_can_be_deleted_explicitly(
     ) as delete:
         backup.delete("partial", purge_partial=purge_partial)
 
-    delete.assert_called_once_with(partial_copy, {}, False, _CloudCleanupPlan())
+    delete.assert_called_once_with(
+        partial_copy, {}, False, _CloudCleanupPlan(), verified=ANY
+    )
 
 
 @pytest.mark.parametrize("state", [BackupState.CREATING, BackupState.FAILED])
@@ -1078,7 +1082,7 @@ def test_delete_unreadable_backup_without_references() -> None:
     assert msg and "Frozen data was kept" in msg
     context.backup_layout.save_delete_pending.assert_called_once()
     context.backup_layout.clean_pending_backup.assert_called_once_with(
-        "broken", {}, set()
+        "broken", {}, set(), verified=ANY
     )
     context.ch_ctl.system_unfreeze.assert_not_called()
     context.backup_layout.upload_backup_metadata.assert_not_called()
@@ -1194,6 +1198,7 @@ def test_delete_unfreezes_only_own_backups(
     copied_from: dict | None, unfreeze_expected: bool
 ) -> None:
     meta = _backup_metadata(copied_from=copied_from)
+    meta.name = "backup-1"
     context = MagicMock()
     context.backup_layout.get_backup.return_value = meta
     context.backup_layout.delete_backup.side_effect = (
@@ -1204,14 +1209,14 @@ def test_delete_unfreezes_only_own_backups(
 
     # pylint: disable=protected-access
     assert backup._execute_backup_deletion(meta, {}, False, _CloudCleanupPlan()) == (
-        "backup1",
+        "backup-1",
         None,
     )
 
     context.backup_layout.delete_backup.assert_called_once()
-    assert context.backup_layout.delete_backup.call_args.args[0] == "backup1"
+    assert context.backup_layout.delete_backup.call_args.args[0] == "backup-1"
     if unfreeze_expected:
-        context.ch_ctl.system_unfreeze.assert_called_once_with("backup1")
+        context.ch_ctl.system_unfreeze.assert_called_once_with("backup_1")
     else:
         context.ch_ctl.system_unfreeze.assert_not_called()
 

@@ -10,7 +10,7 @@ from concurrent.futures import Future
 from contextlib import closing, contextmanager
 from functools import lru_cache, partial
 from io import IOBase
-from itertools import islice
+from itertools import chain, islice
 from pathlib import Path, PurePosixPath
 from tarfile import BLOCKSIZE
 from tempfile import NamedTemporaryFile
@@ -38,7 +38,6 @@ from ch_backup.backup.metadata import (
     BackupState,
     DetachedPartMetadata,
     PartMetadata,
-    sanitize_backup_name,
     split_part_name,
 )
 from ch_backup.backup.metadata.cloud_storage_metadata import (
@@ -71,6 +70,7 @@ from ch_backup.storage.metadata_archive import (
     spool_metadata,
 )
 from ch_backup.storage.object_copy import CopyEntry
+from ch_backup.storage.temporary_disk_index import TemporaryDiskIndex
 from ch_backup.util import (
     CLOUD_STORAGE_EXCLUDE_FILE_NAMES,
     dir_is_empty,
@@ -440,20 +440,25 @@ class BackupLayout:
         Metadata is read from source_disk when data is copied into the backup:
         ClickHouse writes metadata of the copies to a temporary disk.
         """
-        self.claim_cloud_storage(backup_meta.name)
         assert table.path_on_disk, f"Table {table} doesn't store data on disk"
 
-        backup_name = backup_meta.get_sanitized_name()
+        if (
+            not backup_meta.cloud_storage.data_copied
+            and not backup_meta.cloud_storage.enabled
+        ):
+            self.write_legacy_cloud_owner(backup_meta.name)
         compression = backup_meta.cloud_storage.compressed
         remote_path = cloud_storage_metadata_archive_path(
-            self.get_backup_path(backup_name),
+            self.get_backup_path(backup_meta.name),
             table.database,
             table.name,
             disk.name,
             compression,
         )
         shadow_path = _table_shadow_path(
-            (source_disk or disk).path, backup_name, table.path_on_disk
+            (source_disk or disk).path,
+            backup_meta.get_sanitized_name(),
+            table.path_on_disk,
         )
 
         logging.debug(f'Uploading "{shadow_path}" content to "{remote_path}"')
@@ -660,87 +665,25 @@ class BackupLayout:
                 markers[name] = marker
         return markers
 
-    def cloud_storage_owned(self, backup_name: str) -> bool:
-        """Verify a claim created before writing cloud payload into an empty prefix."""
-        path = os.path.join(
-            self.get_cloud_storage_path(backup_name), CLOUD_STORAGE_OWNER_FNAME
-        ).lstrip("/")
-        if not self._storage_loader.path_exists(path):
-            return False
-        try:
-            claim = json.loads(self._storage_loader.download_data(path))
-            if (
-                claim != {"version": 1, "backup_name": backup_name}
-                or not isinstance(claim["version"], int)
-                or isinstance(claim["version"], bool)
-            ):
-                raise ValueError("Conflicting cloud storage owner")
-            return True
-        except Exception as error:
-            raise StorageError(
-                f"Invalid cloud storage ownership for {backup_name}"
-            ) from error
-
-    def is_cloud_storage_companion(
-        self, name: str, owner: str, *, allow_legacy: bool = False
-    ) -> bool:
-        """Identify a separate cloud payload directory by its contents and owner."""
-        children = set(
-            self._storage_loader.list_dir(
-                self.get_backup_path(name), recursive=False, absolute=False
-            )
-        )
-        if not children or children - {
-            "disks",
-            "cloud_storage",
-            CLOUD_STORAGE_OWNER_FNAME,
-        }:
-            return False
-        if CLOUD_STORAGE_OWNER_FNAME in children:
-            return self.cloud_storage_owned(owner)
-        if allow_legacy:
-            backup = self.get_backup(owner, use_light_meta=True, allow_pending=True)
-            settings = backup or self.get_cloud_storage_backup(owner)
-            return settings is not None and settings.cloud_storage.enabled
-        return False
-
-    def claim_cloud_storage(self, backup_name: str, *, adopt: bool = False) -> None:
-        """Claim empty cloud directories, or adopt legacy data after explicit owner confirmation."""
-        if adopt:
-            backup = self.get_backup(backup_name)
-            if backup is None or not backup.cloud_storage.enabled:
-                raise StorageError(
-                    "Legacy adoption requires readable full cloud metadata"
-                )
-            sanitized = sanitize_backup_name(backup_name)
-            for name in self.get_backup_names():
-                if name == backup_name or sanitize_backup_name(name) != sanitized:
-                    continue
-                children = self._storage_loader.list_dir(
-                    self.get_backup_path(name), recursive=False, absolute=False
-                )
-                if (
-                    name != sanitized
-                    or not children
-                    or not set(children)
-                    <= {"disks", "cloud_storage", CLOUD_STORAGE_OWNER_FNAME}
-                ):
-                    raise StorageError(f"Cloud prefix conflicts with backup {name}")
-        if self.cloud_storage_owned(backup_name):
+    def write_legacy_cloud_owner(self, backup_name: str) -> None:
+        """Let older binaries delete new single-prefix backups without adopting existing data."""
+        if "-" in backup_name:
             return
-        if not adopt and self._list_backup_cloud_files(backup_name):
-            raise StorageError(
-                f"Cloud prefix of {backup_name} is not owned; use adopt-cloud-storage after verifying its owner"
-            )
-        path = os.path.join(
-            self.get_cloud_storage_path(backup_name), CLOUD_STORAGE_OWNER_FNAME
-        ).lstrip("/")
+        root = self.get_backup_path(backup_name).lstrip("/")
+        marker = os.path.join(root, CLOUD_STORAGE_OWNER_FNAME)
+        if self._storage_loader.path_exists(marker):
+            return
+        if any(
+            self._storage_loader.prefix_has_files(os.path.join(root, directory))
+            for directory in (CLOUD_STORAGE_METADATA_DIR, CLOUD_STORAGE_DATA_DIR)
+        ):
+            return
         self._storage_loader.upload_data(
-            json.dumps({"version": 1, "backup_name": backup_name}), remote_path=path
+            json.dumps({"version": 1, "backup_name": backup_name}).encode(), marker
         )
 
     def get_cloud_storage_backup(self, backup_name: str) -> CloudStorageBackup | None:
-        """Read independent restore settings; absence never implies cloud ownership."""
+        """Read cloud restore settings stored separately from the manifests."""
         path = os.path.join(
             self.get_backup_path(backup_name), CLOUD_STORAGE_INFO_FNAME
         ).lstrip("/")
@@ -932,14 +875,9 @@ class BackupLayout:
         )
 
         backups = []
-        names = self.get_backup_names()
-        companions = {
-            sanitize_backup_name(name)
-            for name in names
-            if sanitize_backup_name(name) != name
-        }
-        names = [name for name in names if name not in excluded_backup_names]
-        for name in names:
+        for name in self.get_backup_names():
+            if name in excluded_backup_names:
+                continue
             try:
                 marker = self.get_delete_pending(name)
             except StorageError as marker_error:
@@ -980,16 +918,6 @@ class BackupLayout:
             if backup:
                 backups.append(backup)
             elif strict_inventory:
-                if name in companions:
-                    owners = [
-                        owner
-                        for owner in names
-                        if owner != name and sanitize_backup_name(owner) == name
-                    ]
-                    if len(owners) == 1 and self.is_cloud_storage_companion(
-                        name, owners[0]
-                    ):
-                        continue
                 if not self._storage_loader.list_dir(
                     self.get_backup_path(name), recursive=True, absolute=False
                 ):
@@ -1494,11 +1422,11 @@ class BackupLayout:
             raise ConfigurationError(
                 "Cloud storage disk name must be one path component"
             )
-        backup_path = self.get_backup_path(backup_name)
+        backup_path = self.get_backup_path(backup_name).lstrip("/")
         # Check if metadata is stored as 'disks/s3.tar.gz' for backwards compatibility
         legacy_archive_path = self.get_legacy_disk_metadata_path(
             backup_name, disk_name, compression
-        )
+        ).lstrip("/")
         disk_wide = self._storage_loader.path_exists(legacy_archive_path)
         if disk_wide and mixed_format == "prefer_disk":
             return [legacy_archive_path]
@@ -1506,12 +1434,12 @@ class BackupLayout:
         metadata_directory = os.path.join(
             backup_path, CLOUD_STORAGE_METADATA_DIR, disk_name
         )
-        existing_archive_paths = self._storage_loader.list_dir(
-            metadata_directory, recursive=True, absolute=True
-        )
+        existing_archive_paths = []
         # Cleanup reads the keys in these archives. Reject listings outside
         # the requested disk before they can authorize payload deletion.
-        for archive_path in existing_archive_paths:
+        for archive_path in self._storage_loader.list_dir(
+            metadata_directory, recursive=True, absolute=True
+        ):
             try:
                 relative_path = PurePosixPath(archive_path).relative_to(
                     metadata_directory
@@ -1520,10 +1448,19 @@ class BackupLayout:
                 raise ConfigurationError(
                     "Cloud metadata archive is outside its disk directory"
                 ) from error
-            if not relative_path.parts or ".." in relative_path.parts:
+            if ".." in relative_path.parts or (
+                not relative_path.parts and archive_path != metadata_directory + "/"
+            ):
                 raise ConfigurationError(
                     "Cloud metadata archive is outside its disk directory"
                 )
+            if archive_path.endswith("/"):
+                if self._storage_loader.get_file_size(archive_path) != 0:
+                    raise StorageError(
+                        f"Nonempty cloud metadata directory marker {archive_path!r}"
+                    )
+                continue
+            existing_archive_paths.append(archive_path)
         if desired_tables != "all":
             available = set(existing_archive_paths)
             selected = set()
@@ -1564,7 +1501,7 @@ class BackupLayout:
     ) -> Sequence[str]:
         """Select archives for restore, including owners with only a restore descriptor."""
         return self.list_cloud_storage_metadata_archives(
-            backup.get_sanitized_name(),
+            backup.name,
             disk_name,
             backup.cloud_storage.compressed,
             desired_tables,
@@ -1612,7 +1549,7 @@ class BackupLayout:
         """
         Check that disk metadata of a table is stored in a backup.
         """
-        backup_path = self.get_cloud_storage_path(backup_name)
+        backup_path = self.get_backup_path(backup_name)
         return any(
             self._storage_loader.path_exists(
                 cloud_storage_metadata_archive_path(
@@ -1656,6 +1593,12 @@ class BackupLayout:
         except Exception as e:
             msg = f'Failed to download tarball file "{remote_path}"'
             raise StorageError(msg) from e
+
+    def get_cloud_copy_locations(self, backup_name: str) -> list[dict]:
+        """Read the recorded external destinations without loading object keys."""
+        return CloudCleanupManifests(
+            self._storage_loader, self.get_backup_path(backup_name)
+        ).locations
 
     def read_cloud_copy_manifest(
         self, backup_name: str
@@ -1711,7 +1654,7 @@ class BackupLayout:
         required_disks = set(backup_meta.select_disks_with_stored_cloud_parts())
         for disk_name in backup_meta.cloud_storage.disks:
             archive_paths = self.list_cloud_storage_metadata_archives(
-                backup_meta.get_sanitized_name(),
+                backup_meta.name,
                 disk_name,
                 backup_meta.cloud_storage.compressed,
                 "all",
@@ -1935,69 +1878,90 @@ class BackupLayout:
                     msg = f'Failed to download tarball file "{remote_path}"'
                     raise StorageError(msg) from e
 
-    def _legacy_cloud_archives(
-        self, backup_name: str, backup: BackupMetadata | None, keys: list[str]
-    ) -> set[str]:
-        """Verify unclaimed cloud keys and keep the archives needed for a deletion retry."""
-        root = self.get_cloud_storage_path(backup_name).lstrip("/")
-        disks = f"{root}/{CLOUD_STORAGE_METADATA_DIR}/"
-        data = f"{root}/{CLOUD_STORAGE_DATA_DIR}/"
-        archives = {key for key in keys if key.startswith(disks)}
-        blobs = {key for key in keys if key.startswith(data)}
-        if not archives and not blobs:
-            return set()
+    def verify_backup_cloud_files(
+        self,
+        name: str,
+        verified: TemporaryDiskIndex,
+        backup: BackupMetadata | None = None,
+    ) -> None:
+        """Verify disk archives and embedded objects before deleting any backup in the batch."""
+        root = self.get_backup_path(name).lstrip("/")
+        disks = os.path.join(root, CLOUD_STORAGE_METADATA_DIR)
+        data = os.path.join(root, CLOUD_STORAGE_DATA_DIR)
+        archives = self._storage_loader.list_dir(disks, recursive=True, absolute=True)
+        objects = self._storage_loader.list_dir(data, recursive=True, absolute=True)
+        if not (archives or objects):
+            return
 
-        error = StorageError(
-            f"Cloud prefix of {backup_name} is not owned; adopt it before deletion"
-        )
-        if (
-            backup is None
-            or backup.name != backup_name
-            or not backup_name.isalnum()
-            or f"{root}/{CLOUD_STORAGE_INFO_FNAME}" in keys
-        ):
-            raise error
-        expected = _legacy_archive_disks(backup, root)
-        if blobs and backup.cloud_storage.data_copied is not True:
-            raise error
-        if not archives.issubset(expected):
-            raise error
-        if not blobs:
-            return set()
-        for path in archives:
-            prefix = f"{data}{expected[path]}/"
-            with closing(
-                self.download_cloud_storage_metadata_archive(backup, path)
-            ) as archive:
-                for name, raw in archive.iter_files():
-                    if os.path.basename(name) in CLOUD_STORAGE_EXCLUDE_FILE_NAMES:
-                        continue
-                    metadata = parse_object_storage_metadata(raw)
-                    if metadata.full_object_keys:
-                        blobs.difference_update(
-                            obj.key
-                            for obj in metadata.objects
-                            if obj.key.startswith(prefix)
-                        )
-                    else:
-                        blobs.difference_update(
-                            prefix + obj.key for obj in metadata.objects
-                        )
-        if blobs:
-            raise error
-        return archives
+        if backup is None:
+            for light in (False, True):
+                try:
+                    backup = self.get_backup(
+                        name,
+                        use_light_meta=light,
+                        allow_pending=True,
+                        fallback_to_full=False,
+                    )
+                except (StorageError, S3RetryingError):
+                    continue
+                if backup is not None:
+                    break
+        settings = backup or self.get_cloud_storage_backup(name)
+        if settings and settings.cloud_storage.enabled:
+            data_copied = settings.cloud_storage.data_copied
+            tables = backup.get_tables() if backup else []
+            for disk in settings.cloud_storage.disks:
+                paths = self.list_cloud_storage_metadata_archives(
+                    name,
+                    disk,
+                    settings.cloud_storage.compressed,
+                    tables,
+                    mixed_format="include",
+                )
+                for path in paths:
+                    verified.put(path.lstrip("/"), b"")
+                    if objects and data_copied:
+                        prefix = os.path.join(data, disk)
+                        with closing(
+                            self.download_cloud_storage_metadata_archive(settings, path)
+                        ) as archive:
+                            for member, metadata in archive.iter_files():
+                                if (
+                                    os.path.basename(member)
+                                    not in CLOUD_STORAGE_EXCLUDE_FILE_NAMES
+                                ):
+                                    for key in _resolve_cloud_object_keys_within_prefix(
+                                        metadata, prefix
+                                    ):
+                                        verified.put(key, b"")
+
+        for path in chain(archives, objects):
+            key = path.lstrip("/")
+            if key.endswith("/") and self._storage_loader.get_file_size(key) == 0:
+                verified.put(key, b"")
+            self._require_verified_cloud_file(key, verified)
+
+    @staticmethod
+    def _require_verified_cloud_file(key: str, verified: TemporaryDiskIndex) -> None:
+        """Refuse removal of a cloud file absent from the verified backup inventory."""
+        if not verified.contains(key):
+            raise StorageError(
+                f"Cloud file {key!r} is not accounted for by backup metadata"
+            )
 
     def delete_backup(
         self,
         backup_name: str,
         unfreeze: Callable[[], None],
         *,
-        full_backup: BackupMetadata | None = None,
+        verified: TemporaryDiskIndex | None = None,
     ) -> None:
         """
         Delete backup data and metadata from storage.
         """
-        owns_cloud = self.cloud_storage_owned(backup_name)
+        if verified is None:
+            verified = TemporaryDiskIndex()
+            self.verify_backup_cloud_files(backup_name, verified)
         backup_path = self.get_backup_path(backup_name)
         logging.debug("Deleting data in {}", backup_path)
         full_metadata = self._backup_metadata_path(backup_name)
@@ -2005,46 +1969,41 @@ class BackupLayout:
         deleting_files = self._storage_loader.list_dir(
             backup_path, recursive=True, absolute=True
         )
-        cloud_path = self.get_cloud_storage_path(backup_name)
-        if cloud_path != backup_path:
-            deleting_files = [
-                *deleting_files,
-                *self._list_backup_cloud_files(backup_name),
-            ]
-        deferred_archives = (
-            set()
-            if owns_cloud
-            else self._legacy_cloud_archives(
-                backup_name, full_backup, [path.lstrip("/") for path in deleting_files]
-            )
-        )
+        owner_marker = os.path.join(backup_path, CLOUD_STORAGE_OWNER_FNAME)
+        descriptor = os.path.join(backup_path, CLOUD_STORAGE_INFO_FNAME)
         pending_marker = os.path.join(backup_path, DELETE_PENDING_FNAME)
         metadata_paths = {
             full_metadata.lstrip("/"),
             light_metadata.lstrip("/"),
             pending_marker.lstrip("/"),
-            os.path.join(backup_path, CLOUD_STORAGE_INFO_FNAME).lstrip("/"),
-            os.path.join(backup_path, CLOUD_STORAGE_OWNER_FNAME).lstrip("/"),
+            descriptor.lstrip("/"),
+            owner_marker.lstrip("/"),
         }
-        payload_files = [
-            path
-            for path in deleting_files
-            if path.lstrip("/") not in metadata_paths
-            and path.lstrip("/") not in deferred_archives
-        ]
+        disk_prefix = (
+            os.path.join(backup_path, CLOUD_STORAGE_METADATA_DIR).lstrip("/") + "/"
+        )
+        data_prefix = (
+            os.path.join(backup_path, CLOUD_STORAGE_DATA_DIR).lstrip("/") + "/"
+        )
+        payload_files = []
+        archives = []
+        for path in deleting_files:
+            key = path.lstrip("/")
+            if key.startswith((disk_prefix, data_prefix)):
+                self._require_verified_cloud_file(key, verified)
+            if key.startswith(disk_prefix):
+                archives.append(path)
+            elif key not in metadata_paths:
+                payload_files.append(path)
         if payload_files:
             self._delete_files(payload_files)
         self.wait()
-        if deferred_archives:
-            self._delete_files(list(deferred_archives))
+        if archives:
+            self._delete_files(archives)
             self.wait()
         unfreeze()
-        if owns_cloud:
-            owner_path = os.path.join(
-                self.get_cloud_storage_path(backup_name), CLOUD_STORAGE_OWNER_FNAME
-            ).lstrip("/")
-            self._storage_loader.delete_files([owner_path], is_async=False)
-        descriptor = os.path.join(backup_path, CLOUD_STORAGE_INFO_FNAME)
+        if any(path.lstrip("/") == owner_marker.lstrip("/") for path in deleting_files):
+            self._storage_loader.delete_files([owner_marker], is_async=False)
         if any(path.lstrip("/") == descriptor.lstrip("/") for path in deleting_files):
             self._storage_loader.delete_files([descriptor], is_async=False)
         self._storage_loader.delete_files([full_metadata], is_async=False)
@@ -2059,8 +2018,10 @@ class BackupLayout:
         backup_name: str,
         references: dict[str, dict[str, set[str]]],
         referenced_by: set[str],
+        *,
+        verified: TemporaryDiskIndex | None = None,
     ) -> bool:
-        """Clean local parts using fresh references, leaving uncertain cloud data intact.
+        """Remove unreferenced parts and keep cloud data until all references are gone.
 
         The caller must hold the common exclusive storage lock from the complete
         retained reference scan through cleanup. Existing intent is required. Return
@@ -2079,20 +2040,12 @@ class BackupLayout:
             for part in parts
             for escape_names in (True, False)
         }
-        full_backup = None
-        if (
-            not referenced_by
-            and self._list_backup_cloud_files(backup_name)
-            and not self.cloud_storage_owned(backup_name)
-        ):
-            full_backup = self.get_backup(backup_name, allow_pending=True)
-            if full_backup is None:
-                raise StorageError(
-                    f"Cloud storage ownership of backup {backup_name} is unknown; keeping deletion pending"
-                )
+        if not referenced_by and verified is None:
+            verified = TemporaryDiskIndex()
+            self.verify_backup_cloud_files(backup_name, verified)
         self.save_delete_pending(backup_name, "retry", sorted(referenced_by))
         if not referenced_by:
-            self.delete_backup(backup_name, lambda: None, full_backup=full_backup)
+            self.delete_backup(backup_name, lambda: None, verified=verified)
             return True
         data_path = os.path.join(backup_path, "data")
         files = self._storage_loader.list_dir(data_path, recursive=True, absolute=True)
@@ -2115,7 +2068,9 @@ class BackupLayout:
         self.wait()
         return False
 
-    def delete_backup_cloud_files(self, backup_name: str) -> None:
+    def delete_backup_cloud_files(
+        self, backup_name: str, *, verified: TemporaryDiskIndex | None = None
+    ) -> None:
         """Remove disk-metadata archives and payload held in backup storage.
 
         The caller must preserve these files while cloud parts remain referenced
@@ -2124,32 +2079,22 @@ class BackupLayout:
         """
         logging.debug("Deleting cloud files in backup storage for {}", backup_name)
 
-        files = self._list_backup_cloud_files(backup_name)
-        if files and not self.cloud_storage_owned(backup_name):
-            raise StorageError(
-                f"Cloud prefix of {backup_name} is not owned; adopt it before deletion"
+        if verified is None:
+            verified = TemporaryDiskIndex()
+            self.verify_backup_cloud_files(backup_name, verified)
+        backup_path = self.get_backup_path(backup_name)
+        groups = [
+            self._storage_loader.list_dir(
+                os.path.join(backup_path, directory), recursive=True, absolute=True
             )
-        self._delete_files(files)
-
-    def _list_backup_cloud_files(self, backup_name: str) -> list[str]:
-        """
-        List disk-metadata archives and cloud payload held in backup storage.
-
-        Only the two directories are listed, never the whole path: it is formed
-        from the sanitized backup name and may belong to another backup whose
-        name differs only in the characters that get sanitized.
-        """
-        cloud_storage_path = self.get_cloud_storage_path(backup_name)
-
-        deleting_files: list[str] = []
-        for directory in (
-            os.path.join(cloud_storage_path, CLOUD_STORAGE_METADATA_DIR),
-            self.get_cloud_storage_data_path(backup_name),
-        ):
-            deleting_files += self._storage_loader.list_dir(
-                directory, recursive=True, absolute=True
-            )
-        return deleting_files
+            for directory in (CLOUD_STORAGE_DATA_DIR, CLOUD_STORAGE_METADATA_DIR)
+        ]
+        for path in chain.from_iterable(groups):
+            self._require_verified_cloud_file(path.lstrip("/"), verified)
+        for paths in groups:
+            if paths:
+                self._delete_files(paths)
+                self.wait()
 
     def delete_data_parts(
         self,
@@ -2261,24 +2206,13 @@ class BackupLayout:
         """
         return os.path.join(self._config["path_root"], backup_name)
 
-    def get_cloud_storage_path(self, backup_name: str) -> str:
-        """
-        Get path of the backup directory with cloud storage metadata and data.
-
-        ClickHouse writes cloud storage data under the sanitized backup name,
-        so the whole directory is addressed by it.
-        """
-        return self.get_backup_path(sanitize_backup_name(backup_name))
-
     def get_cloud_storage_data_path(
         self, backup_name: str, disk_name: str | None = None
     ) -> str:
         """
         Get path of cloud storage data copied into a backup.
         """
-        path = os.path.join(
-            self.get_cloud_storage_path(backup_name), CLOUD_STORAGE_DATA_DIR
-        )
+        path = os.path.join(self.get_backup_path(backup_name), CLOUD_STORAGE_DATA_DIR)
         return os.path.join(path, disk_name) if disk_name else path
 
     def _delete_files(self, remote_paths: Sequence[str], is_async: bool = True) -> None:
@@ -2506,35 +2440,6 @@ def _detached_part_path(
     return os.path.join(
         backup_path, "detached", db_name, table_name, disk_name, part_name
     )
-
-
-def _legacy_archive_disks(backup: BackupMetadata, root: str) -> dict[str, str]:
-    """Map table archives to disks declared by an original backup manifest."""
-    cloud = backup.cloud_storage
-    if backup.copied_from is not None or backup.copy_scopes or cloud.source is not None:
-        return {}
-    if not isinstance(cloud.disks, list) or not isinstance(cloud.compressed, bool):
-        return {}
-    if not all(
-        isinstance(d, str) and d and "/" not in d and d not in (".", "..")
-        for d in cloud.disks
-    ):
-        return {}
-    paths = {}
-    tables = backup.get_tables()
-    for disk in cloud.disks:
-        paths[
-            cloud_storage_metadata_archive_path(
-                root, None, None, disk, cloud.compressed
-            )
-        ] = disk
-        disk_path = os.path.join(root, CLOUD_STORAGE_METADATA_DIR, disk)
-        for table in tables:
-            path = cloud_storage_metadata_archive_path(
-                root, table.database, table.name, disk, cloud.compressed
-            )
-            paths[path] = paths[_legacy_table_archive_path(disk_path, path)] = disk
-    return paths
 
 
 def _legacy_table_archive_path(disk_path: str, path: str) -> str:

@@ -15,7 +15,6 @@ import pytest
 
 from ch_backup.backup.checker import (
     BackupChecker,
-    _cloud_storage_dirs,
     _differing_files,
     _DiskCheckResult,
     _ObjectCheckResult,
@@ -645,10 +644,6 @@ def test_tables_left_without_data_or_some_parts() -> None:
         '"db"."t4": backup_failed',
     ]
     assert not _skipped_data(None)
-
-
-def test_cloud_storage_directories_of_backups() -> None:
-    assert _cloud_storage_dirs({"b1", "c-1", "c_1", "d-1"}) == {"c_1"}
 
 
 def test_keys_of_stored_objects() -> None:

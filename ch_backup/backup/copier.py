@@ -38,6 +38,9 @@ from ch_backup.backup.layout import (
     ACCESS_CONTROL_FNAME,
     BACKUP_LIGHT_META_FNAME,
     BACKUP_META_FNAME,
+    CLOUD_STORAGE_INFO_FNAME,
+    CLOUD_STORAGE_OWNER_FNAME,
+    DELETE_PENDING_FNAME,
     BackupLayout,
     CloudArchiveTables,
     _db_metadata_path,
@@ -116,7 +119,6 @@ from ch_backup.storage.object_copy import (
     make_storage_config,
     normalize_s3_endpoint,
     parse_server_side_copy_mode,
-    physical_storage_id,
     prefixes_overlap,
     same_storage,
     server_side_copy_possible,
@@ -370,20 +372,22 @@ class BackupCopier:
         self, backups: Sequence[BackupMetadata], results: dict[str, BackupCopyResult]
     ) -> None:
         """
-        Preserve the shared cloud-storage namespace check used when creating backups.
+        Reject backup names that share a ClickHouse shadow directory.
         """
-        names = self._get_target_backup_names(results)
+        selected_names = {backup.get_sanitized_name() for backup in backups}
+        names = self._get_target_backup_names(results, selected_names)
         for backup in backups:
             try:
                 _validate_relative_key(backup.name)
                 for disk_name in backup.cloud_storage.disks:
                     _validate_relative_key(disk_name)
-                existing = names.setdefault(backup.get_sanitized_name(), backup.name)
-                if existing != backup.name:
+                existing = names.setdefault(backup.get_sanitized_name(), set())
+                if conflicts := existing - {backup.name}:
                     raise ClickhouseBackupError(
-                        f"Backup with name {backup.name} conflicts with backup {existing} "
+                        f"Backup with name {backup.name} conflicts with backup {min(conflicts)} "
                         "in target storage: their sanitized names are equal"
                     )
+                existing.add(backup.name)
                 try:
                     self._validate_cloud_destination(backup)
                 except ConfigurationError:
@@ -406,26 +410,35 @@ class BackupCopier:
             and CopyScope.CLOUD_STORAGE in self._scopes
         ):
             storage, prefix = self._get_target_cloud_storage()
-            backup_root = _key(self._target_config["backup"]["path_root"]).rstrip("/")
-            if same_storage(storage, self._target_storage) and prefixes_overlap(
-                prefix, backup_root
-            ):
-                raise ConfigurationError(
-                    "External cloud storage path must not overlap backup.path_root "
-                    "in the target backup bucket"
+            roots = [
+                (self._storage, self._config["backup"]["path_root"]),
+                (self._target_storage, self._target_config["backup"]["path_root"]),
+            ]
+            if CopyScope.FILES not in self._scopes and backup.copied_from:
+                source = backup.copied_from
+                roots.append(
+                    (
+                        {"type": self._storage["type"], "credentials": source},
+                        source["path_root"],
+                    )
                 )
+            for backup_storage, path_root in roots:
+                if _locations_overlap(storage, prefix, backup_storage, path_root):
+                    raise ConfigurationError(
+                        "External cloud storage path must not overlap backup.path_root "
+                        "in the source or target backup bucket"
+                    )
 
     def _get_target_backup_names(
-        self, results: dict[str, BackupCopyResult]
-    ) -> dict[str, str]:
+        self, results: dict[str, BackupCopyResult], selected_names: set[str]
+    ) -> dict[str, set[str]]:
         """Reserve unreadable target names without blocking independent backups."""
-        names = {}
+        names: dict[str, set[str]] = {}
         candidates = []
         readable_names = []
         for name in self._target_layout.get_backup_names():
-            if self._target_layout.get_delete_pending(name) is not None:
-                names[sanitize_backup_name(name)] = name
-            else:
+            names.setdefault(sanitize_backup_name(name), set()).add(name)
+            if self._target_layout.get_delete_pending(name) is None:
                 readable_names.append(name)
         with ThreadExecPool(self._metadata_read_threads) as pool:
             for name, read in read_metadata_in_batches(
@@ -438,12 +451,16 @@ class BackupCopier:
                 try:
                     backup = read.result()
                     if backup is None:
+                        normalized = sanitize_backup_name(name)
+                        if normalized in selected_names and not self._engine(
+                            self._target_storage
+                        ).prefix_has_files(self._target_layout.get_backup_path(name)):
+                            names[normalized].discard(name)
                         continue
                     if backup.name != name:
                         raise ClickhouseBackupError(
                             f'Target backup metadata name does not match "{name}"'
                         )
-                    names[backup.get_sanitized_name()] = name
                     if (
                         self._target_deduplication is not None
                         and self._target_deduplication.eligible(backup)
@@ -457,7 +474,6 @@ class BackupCopier:
                     results[name].add_error(e, "target_selection")
                     if not self._keep_going or is_broken_executor(e):
                         raise
-                    names[sanitize_backup_name(name)] = name
         if self._target_deduplication is not None:
             self._target_deduplication.load(
                 candidates,
@@ -799,17 +815,13 @@ class BackupCopier:
             pending_meta.mark_export_encrypted()
             if target_meta is not pending_meta:
                 target_meta.mark_export_encrypted()
-            if target_backup is None:
-                self._require_empty_prefix(
-                    self._target_storage,
-                    self._target_layout.get_backup_path(backup.name),
-                )
-                if (
-                    backup.cloud_storage.requires_source_bucket
-                    and plan[CopyScope.CLOUD_STORAGE].entries
-                ):
-                    storage, path = self._get_target_cloud_storage()
-                    self._require_empty_prefix(storage, os.path.join(path, backup.name))
+            if (
+                target_backup is None
+                and backup.cloud_storage.requires_source_bucket
+                and plan[CopyScope.CLOUD_STORAGE].entries
+            ):
+                storage, path = self._get_target_cloud_storage()
+                self._require_empty_prefix(storage, os.path.join(path, backup.name))
         self._transfer_backup(
             backup,
             pending_meta,
@@ -907,9 +919,8 @@ class BackupCopier:
         return True
 
     def _require_empty_prefix(self, storage: dict, prefix: str) -> None:
-        """Refuse an occupied destination before starting a new export."""
-        page, continuation = self._engine(storage).read_listing_page(_key(prefix))
-        if page or continuation:
+        """Refuse to start a new copy over existing files."""
+        if self._engine(storage).prefix_has_files(_key(prefix)):
             raise ClickhouseBackupError(
                 f'Target prefix "{prefix}" already contains data'
             )
@@ -1057,6 +1068,10 @@ class BackupCopier:
             raise ClickhouseBackupError(
                 f"Backup {backup_name} has cloud data but no readable metadata; delete it before copying"
             )
+        if target_backup is None:
+            self._require_empty_prefix(
+                self._target_storage, self._target_layout.get_backup_path(backup_name)
+            )
         if CopyScope.FILES in self._scopes:
             backup = self._layout.get_backup(backup_name)
             if not backup:
@@ -1191,8 +1206,6 @@ class BackupCopier:
         Statuses of scopes saved by previous runs are not trusted. Failures during cleanup
         are preserved.
         """
-        if backup.cloud_storage.enabled:
-            self._target_layout.claim_cloud_storage(backup.name)
         files = plan[CopyScope.FILES].entries
         cloud_entries = plan[CopyScope.CLOUD_STORAGE].entries
         self._leave_out_confirmed_objects(backup, plan, result)
@@ -1208,6 +1221,8 @@ class BackupCopier:
         stage = "metadata"
         try:
             self._upload_target_metadata(pending_meta, result, statuses)
+            if backup.cloud_storage.enabled:
+                self._target_layout.write_legacy_cloud_owner(backup.name)
             if (
                 backup.cloud_storage.requires_source_bucket
                 and CopyScope.CLOUD_STORAGE in self._scopes
@@ -1359,10 +1374,6 @@ class BackupCopier:
         """
         prefixes = [
             (self._target_storage, self._target_layout.get_backup_path(backup.name)),
-            (
-                self._target_storage,
-                self._target_layout.get_cloud_storage_path(backup.name),
-            ),
         ]
         if (
             backup.cloud_storage.requires_source_bucket
@@ -1375,6 +1386,8 @@ class BackupCopier:
     def _validate_destinations(self, backup: BackupMetadata, plan: _CopyPlan) -> None:
         """Check the entire plan before publishing metadata or copying any objects."""
         prefixes = self._target_prefixes(backup, plan)
+        if len(prefixes) == 2:
+            self._validate_cloud_destination(backup)
         for _, prefix in prefixes:
             _validate_relative_key(_key(prefix).rstrip("/"))
 
@@ -1393,21 +1406,12 @@ class BackupCopier:
 
         destinations = TemporaryDiskIndex() if self._reencrypt else None
         if self._reencrypt:
-            if len(prefixes) == 3 and any(
-                _locations_overlap(*prefixes[-1], storage, path)
-                for storage, path in prefixes[:-1]
-            ):
+            if len(prefixes) == 2 and _locations_overlap(*prefixes[0], *prefixes[1]):
                 raise ClickhouseBackupError("Cloud export overlaps the target backup")
             if CopyScope.FILES in self._scopes:
-                source_paths = (
-                    self._layout.get_backup_path(backup.name),
-                    self._layout.get_cloud_storage_path(backup.name),
-                )
+                source = self._layout.get_backup_path(backup.name)
                 for storage, target in prefixes:
-                    if any(
-                        _locations_overlap(storage, target, self._storage, path)
-                        for path in source_paths
-                    ):
+                    if _locations_overlap(storage, target, self._storage, source):
                         raise ClickhouseBackupError(
                             f'Target prefix "{target}" overlaps the source backup'
                         )
@@ -1495,9 +1499,9 @@ class BackupCopier:
             BACKUP_META_FNAME,
             BACKUP_LIGHT_META_FNAME,
             COPY_CONTEXT_DIR,
-            "delete_pending.json",
-            "cloud_storage_info.json",
-            ".cloud_storage_owner.json",
+            DELETE_PENDING_FNAME,
+            CLOUD_STORAGE_INFO_FNAME,
+            CLOUD_STORAGE_OWNER_FNAME,
         }
         if backup.cloud_storage.data_copied:
             # Plan these from disk metadata, including objects held by older backups.
@@ -1519,11 +1523,10 @@ class BackupCopier:
         dst_dir = self._target_layout.get_backup_path(
             os.path.join(backup.name, source_dir(backup))
         )
-        name = backup.get_sanitized_name()
-        src_dir = _key(self._layout.get_backup_path(name)).rstrip("/")
-        files = self._get_source_backup_files(name)
+        src_dir = _key(self._layout.get_backup_path(backup.name)).rstrip("/")
+        files = self._get_source_backup_files(backup.name)
         if self._reencrypt and CopyScope.CLOUD_STORAGE not in self._scopes:
-            self._validate_staged_disk_archives(backup, name, files)
+            self._validate_staged_disk_archives(backup, files)
         position = 0
         while batch := files.read_batch(after=position, limit=128):
             for position, file_path, blob in batch:
@@ -1544,12 +1547,11 @@ class BackupCopier:
     def _validate_staged_disk_archives(
         self,
         backup: BackupMetadata,
-        name: str,
         files: TemporaryDiskIndex,
         parts: list[PartMetadata] | None = None,
     ) -> None:
         """Check the disk metadata needed after releasing the source backup and key."""
-        root = _key(self._layout.get_backup_path(name)).rstrip("/") + "/"
+        root = _key(self._layout.get_backup_path(backup.name)).rstrip("/") + "/"
         for disk in backup.cloud_storage.disks:
             selected: list[TableMetadata] | Literal["all"] = (
                 "all"
@@ -1565,7 +1567,7 @@ class BackupCopier:
                 continue
             members = TemporaryDiskIndex()
             for path in self._layout.list_cloud_storage_metadata_archives(
-                name, disk, backup.cloud_storage.compressed, selected
+                backup.name, disk, backup.cloud_storage.compressed, selected
             ):
                 if not files.contains(_key(path).removeprefix(root)):
                     raise ClickhouseBackupError(f'Missing backup file "{path}"')
@@ -1763,9 +1765,8 @@ class BackupCopier:
                     self._owner_stage_name(backup, owner_name)
                 )
                 if self._reencrypt and CopyScope.CLOUD_STORAGE not in self._scopes:
-                    name = owner.get_sanitized_name()
                     self._validate_staged_disk_archives(
-                        owner, name, self._get_source_backup_files(name), parts
+                        owner, self._get_source_backup_files(owner.name), parts
                     )
                 if self._reencrypt:
                     record["cloud_storage"]["encryption"] = True
@@ -1820,7 +1821,7 @@ class BackupCopier:
         for part in parts:
             archives.update(
                 self._layout.list_cloud_storage_metadata_archives(
-                    owner.get_sanitized_name(),
+                    owner.name,
                     part.disk_name,
                     owner.cloud_storage.compressed,
                     [owner.get_table(part.database, part.table)],
@@ -1843,10 +1844,8 @@ class BackupCopier:
         stage_root: str,
         plan: _ScopePlan,
     ) -> None:
-        source_root = _key(
-            self._layout.get_backup_path(owner.get_sanitized_name())
-        ).rstrip("/")
-        sizes = self._get_source_backup_files(owner.get_sanitized_name())
+        source_root = _key(self._layout.get_backup_path(owner.name)).rstrip("/")
+        sizes = self._get_source_backup_files(owner.name)
         for archive in sorted(archives):
             relative = _key(archive).removeprefix(source_root + "/")
             _validate_relative_key(relative)
@@ -1877,7 +1876,7 @@ class BackupCopier:
             identify = tables.for_disk(disk)
             prefix = self._layout.get_cloud_storage_data_path(owner.name, disk)
             for archive in self._layout.list_cloud_storage_metadata_archives(
-                owner.get_sanitized_name(),
+                owner.name,
                 disk,
                 owner.cloud_storage.compressed,
                 [
@@ -2340,7 +2339,7 @@ class BackupCopier:
                     )
                     if files.count_files():
                         remote_path = cloud_storage_metadata_archive_path(
-                            self._target_layout.get_cloud_storage_path(backup.name),
+                            self._target_layout.get_backup_path(backup.name),
                             table.database,
                             table.name,
                             disk_name,
@@ -2445,7 +2444,7 @@ class BackupCopier:
                     for (
                         remote_path
                     ) in self._layout.list_cloud_storage_metadata_archives(
-                        source.get_sanitized_name(),
+                        source.name,
                         disk_name,
                         source.cloud_storage.compressed,
                         [table],
@@ -2615,7 +2614,7 @@ class BackupCopier:
                 for identity, fingerprint in self._disk_part_fingerprints(
                     backup,
                     layout or self._layout,
-                    metadata_name or backup.get_sanitized_name(),
+                    metadata_name or backup.name,
                     disk,
                     partial(self._cloud_part_to_hash, backup, tables.for_disk(disk)),
                 ):
@@ -2855,7 +2854,7 @@ class BackupCopier:
         dst_prefix = os.path.join(target_path, backup.name)
         source_name = os.path.join(backup.name, source_dir(backup))
         layout, storage, name = (
-            (self._layout, self._storage, backup.get_sanitized_name())
+            (self._layout, self._storage, backup.name)
             if CopyScope.FILES in self._scopes
             else (self._target_layout, self._target_storage, source_name)
         )
@@ -2864,7 +2863,7 @@ class BackupCopier:
             self._target_layout.get_backup_path(source_name), "disks"
         )
         dst_dir = os.path.join(
-            self._target_layout.get_cloud_storage_path(backup.name),
+            self._target_layout.get_backup_path(backup.name),
             "disks",
         )
         sizes = self._get_source_backup_files(name, layout, storage)
@@ -3117,7 +3116,7 @@ class BackupCopier:
         else:
             source = self._layout.get_backup(owner)
             layout = self._layout
-            metadata_name = sanitize_backup_name(owner)
+            metadata_name = owner
         if source is None or not (
             source.cloud_storage.data_copied or source.cloud_storage.source
         ):
@@ -3237,7 +3236,7 @@ class BackupCopier:
                 aliases.setdefault(part.stored_identity, []).append(part)
 
         tables = {(db, table) for db, table, _ in aliases}
-        root = self._target_layout.get_cloud_storage_path(target.name)
+        root = self._target_layout.get_backup_path(target.name)
         destinations = {
             (db, table): cloud_storage_metadata_archive_path(
                 root,
@@ -3753,7 +3752,7 @@ class BackupCopier:
                 self._target_storage,
                 _key(
                     os.path.join(
-                        self._target_layout.get_cloud_storage_path(backup.name),
+                        self._target_layout.get_backup_path(backup.name),
                         "disks",
                     )
                 ),
@@ -4055,16 +4054,8 @@ def _locations_overlap(
     storage: dict, prefix: str, other_storage: dict, other_prefix: str
 ) -> bool:
     """Check whether two paths share a bucket and overlap on a key boundary."""
-    if physical_storage_id(storage) != physical_storage_id(other_storage):
-        return False
-    first = _key(prefix).rstrip("/")
-    second = _key(other_prefix).rstrip("/")
-    return (
-        not first
-        or not second
-        or first == second
-        or first.startswith(second + "/")
-        or second.startswith(first + "/")
+    return same_storage(storage, other_storage) and prefixes_overlap(
+        _key(prefix).rstrip("/"), _key(other_prefix).rstrip("/")
     )
 
 

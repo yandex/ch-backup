@@ -36,6 +36,7 @@ from ch_backup.exceptions import ClickhouseBackupError, StorageError
 from ch_backup.storage.async_pipeline import pipeline_executor
 from ch_backup.storage.async_pipeline.base_pipeline.exec_pool import ThreadExecPool
 from ch_backup.storage.engine.s3 import S3RetryingError
+from ch_backup.storage.temporary_disk_index import TemporaryDiskIndex
 
 
 def test_disk_archive_uses_the_member_layout() -> None:
@@ -529,10 +530,9 @@ class TestCloudStorageMetadataLookup:
         path_exists = layout._storage_loader.path_exists
         return [call.args[0] for call in path_exists.call_args_list]  # type: ignore[attr-defined]
 
-    def test_dashed_backup_name_is_looked_up_under_the_sanitized_path(self):
+    def test_dashed_backup_name_is_looked_up_under_its_own_path(self):
         """
-        Disk metadata is uploaded under the sanitized backup name, so looking it
-        up by the raw name would never find it and deduplication would be lost.
+        Deduplication looks for disk metadata under the public backup name.
         """
         layout = make_layout()
         layout._storage_loader.path_exists.return_value = False  # type: ignore[attr-defined]
@@ -540,8 +540,8 @@ class TestCloudStorageMetadataLookup:
         layout.has_cloud_storage_metadata("my-backup", "db1", "table1", "s3")
 
         assert self._probed_paths(layout) == [
-            "ch_backup/my_backup/disks/s3/db1/table1.tar.gz",
-            "ch_backup/my_backup/disks/s3/db1/table1.tar",
+            "ch_backup/my-backup/disks/s3/db1/table1.tar.gz",
+            "ch_backup/my-backup/disks/s3/db1/table1.tar",
         ]
 
     def test_metadata_is_found_when_stored_uncompressed(self):
@@ -550,7 +550,7 @@ class TestCloudStorageMetadataLookup:
         """
         layout = make_layout()
         layout._storage_loader.path_exists.side_effect = {  # type: ignore[attr-defined]
-            "ch_backup/my_backup/disks/s3/db1/table1.tar": True
+            "ch_backup/my-backup/disks/s3/db1/table1.tar": True
         }.get
 
         assert layout.has_cloud_storage_metadata("my-backup", "db1", "table1", "s3")
@@ -574,7 +574,6 @@ class TestCloudStorageDataDeletion:
     def _make_layout() -> tuple[BackupLayout, MagicMock]:
         """Helper: build a BackupLayout that records paths passed for deletion."""
         layout = make_layout()
-        setattr(layout, "cloud_storage_owned", MagicMock(return_value=True))
         layout._storage_loader.list_dir.side_effect = lambda path, **_kwargs: [  # type: ignore[attr-defined]
             f"{path}/object"
         ]
@@ -582,68 +581,49 @@ class TestCloudStorageDataDeletion:
         setattr(layout, "_delete_files", delete_files)
         return layout, delete_files
 
-    def test_delete_backup_with_dashed_name_deletes_cloud_storage_data(self):
-        """
-        ClickHouse writes cloud storage data under the sanitized backup name, so
-        deleting the backup path alone would leave the data in the bucket.
-        """
-        layout, delete_files = self._make_layout()
-
-        layout.delete_backup("my-backup", MagicMock())
-
-        assert delete_files.call_args.args[0] == [
-            "ch_backup/my-backup/object",
-            "ch_backup/my_backup/disks/object",
-            "ch_backup/my_backup/cloud_storage/object",
-        ]
-
-    def test_delete_backup_keeps_a_backup_named_as_the_sanitized_path(self):
-        """
-        Names differing only in '-' share the sanitized path, so listing it as a
-        whole would delete metadata and data parts of the other backup.
-        """
+    def test_delete_backup_keeps_a_similarly_named_backup(self):
+        """Whole-backup deletion visits only the selected directory."""
         layout = make_layout()
-        layout._storage_loader.list_dir.side_effect = lambda path, **_kwargs: {  # type: ignore[attr-defined]
-            "ch_backup/my-backup": ["ch_backup/my-backup/backup_struct.json"],
-            "ch_backup/my_backup": [
-                "ch_backup/my_backup/backup_struct.json",
-                "ch_backup/my_backup/data/db/table/part.tar",
-                "ch_backup/my_backup/disks/s3/db/table.tar",
-            ],
-            "ch_backup/my_backup/disks": ["ch_backup/my_backup/disks/s3/db/table.tar"],
-        }.get(
-            path, []
+        storage = layout._storage_loader = MagicMock()
+        objects = {
+            "ch_backup/my-backup/disks/s3/table.tar",
+            "ch_backup/my-backup/cloud_storage/s3/data",
+            "ch_backup/my_backup/disks/s3/table.tar",
+            "ch_backup/my_backup/cloud_storage/s3/data",
+        }
+        storage.list_dir.side_effect = lambda path, **_: [
+            key for key in objects if key.startswith(path + "/")
+        ]
+        storage.delete_files.side_effect = (
+            lambda remote_paths, **_: objects.difference_update(remote_paths)
         )
-        delete_files = MagicMock()
-        setattr(layout, "_delete_files", delete_files)
 
-        with pytest.raises(StorageError, match="not owned"):
-            layout.delete_backup("my-backup", MagicMock())
-        delete_files.assert_not_called()
+        verified = TemporaryDiskIndex()
+        for key in objects:
+            if key.startswith("ch_backup/my-backup/"):
+                verified.put(key, b"")
+        layout.delete_backup("my-backup", MagicMock(), verified=verified)
 
-    def test_delete_backup_without_dashes_deletes_the_path_once(self):
-        """
-        Both names match, the backup path must not be listed twice.
-        """
-        layout, delete_files = self._make_layout()
-
-        layout.delete_backup("20260101T000000", MagicMock())
-
-        assert delete_files.call_args.args[0] == ["ch_backup/20260101T000000/object"]
+        assert objects == {
+            "ch_backup/my_backup/disks/s3/table.tar",
+            "ch_backup/my_backup/cloud_storage/s3/data",
+        }
 
     def test_delete_cloud_storage_data_keeps_the_rest_of_the_backup(self):
         """
         Partially deleted backup keeps data parts shared with newer backups,
-        while its cloud storage data is deleted whole, under both names.
+        while its own cloud storage directories are removed.
         """
         layout, delete_files = self._make_layout()
 
-        layout.delete_backup_cloud_files("my-backup")
+        data = "ch_backup/my-backup/cloud_storage/object"
+        archive = "ch_backup/my-backup/disks/object"
+        verified = TemporaryDiskIndex()
+        for key in (data, archive):
+            verified.put(key, b"")
+        layout.delete_backup_cloud_files("my-backup", verified=verified)
 
-        assert delete_files.call_args.args[0] == [
-            "ch_backup/my_backup/disks/object",
-            "ch_backup/my_backup/cloud_storage/object",
-        ]
+        assert delete_files.call_args_list == [call([data]), call([archive])]
 
 
 def test_prefix_delete_keeps_light_metadata_until_retry_succeeds() -> None:
