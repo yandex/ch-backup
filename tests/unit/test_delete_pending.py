@@ -582,8 +582,11 @@ def test_unverified_cloud_files_stop_the_batch(referenced_legacy_cloud, key):
     assert objects == before
 
 
-def test_missing_referenced_part_stops_the_batch(referenced_legacy_cloud):
-    manager, layout, _, objects, _ = referenced_legacy_cloud
+@pytest.mark.parametrize("has_archive", [True, False])
+def test_missing_referenced_part_stops_the_batch(referenced_legacy_cloud, has_archive):
+    manager, layout, _, objects, archive = referenced_legacy_cloud
+    if not has_archive:
+        del objects[archive]
     owner = layout.get_backup("old")
     part = owner.find_part("db", "table", "all_1_1_0")
     owner.remove_parts(owner.get_table("db", "table"), [part])

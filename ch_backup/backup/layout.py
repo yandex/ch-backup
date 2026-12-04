@@ -2125,16 +2125,16 @@ class BackupLayout:
         """Verify unclaimed cloud files before partial deletion changes the manifest."""
         if self.cloud_storage_owned(backup.name):
             return partial(self.delete_backup_cloud_files, backup.name)
-        files = self._list_backup_cloud_files(backup.name)
-        if not files:
-            return None
-
-        # A missing part could belong to a cloud disk that still needs these files.
+        # An empty cloud prefix does not establish that the retained parts are local.
         for database, table, name in references:
             if backup.find_part(database, table, name) is None:
                 raise InvalidBackupStruct(
                     f"Referenced part {database}.{table}/{name} is missing from {backup.name}"
                 )
+
+        files = self._list_backup_cloud_files(backup.name)
+        if not files:
+            return None
         archives = self._legacy_cloud_archives(
             backup.name, backup, [path.lstrip("/") for path in files]
         )
