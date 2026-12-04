@@ -121,6 +121,8 @@ class BackupLayout:
     Class responsible for management of backup data layout.
     """
 
+    stores_light_metadata = True
+
     def __init__(self, config: Config) -> None:
         self._storage_loader = StorageLoader(config)
         self._config = config["backup"]
@@ -712,6 +714,7 @@ class BackupLayout:
                 raise StorageError(
                     "Legacy adoption requires readable full cloud metadata"
                 )
+            self.read_light_and_check_state(backup)
             sanitized = sanitize_backup_name(backup_name)
             for name in self.get_backup_names():
                 if name == backup_name or sanitize_backup_name(name) != sanitized:
@@ -869,20 +872,53 @@ class BackupLayout:
             "Using full metadata instead of light for backup {}", backup_name
         )
         try:
-            return BackupMetadata.load(backup.dump(light=True))
+            return backup.to_light()
         except Exception as error:
             raise StorageError(
                 f"Failed to derive light metadata for backup {backup_name}"
             ) from error
+
+    def read_light_and_check_state(
+        self, backup: BackupMetadata
+    ) -> BackupMetadata | None:
+        """Require known states in full and light and return the stored light record, if any."""
+        backup.state.require_known(backup.name)
+        if not self.stores_light_metadata:
+            return None
+        light = self.get_backup(
+            backup.name, use_light_meta=True, fallback_to_full=False
+        )
+        if light is not None:
+            light.state.require_known(backup.name)
+        return light
+
+    def resolve_backup_state(self, light: BackupMetadata) -> BackupMetadata | None:
+        """Return the summary with any unknown state, or None if full cannot confirm it."""
+        if light.state.is_known:
+            try:
+                full = self.get_backup(light.name)
+            except (StorageError, S3RetryingError):
+                return None
+            if full is None:
+                return None
+            if not full.state.is_known:
+                return full.to_light()
+        return light
 
     def export_is_published(self, backup: BackupMetadata) -> bool:
         """Require agreement between the records written at export publication."""
         light = self.get_backup(
             backup.name, use_light_meta=True, fallback_to_full=False
         )
+        return self.export_matches_publication(backup, light)
+
+    def export_matches_publication(
+        self, backup: BackupMetadata, light: BackupMetadata | None
+    ) -> bool:
+        """Compare full and light metadata and read the cloud descriptor when required."""
         if (
             light is None
-            or backup.state not in (BackupState.CREATED, BackupState.PARTIALLY_DELETED)
+            or not backup.state.has_published_parts
             or (
                 light.start_time,
                 light.hostname,

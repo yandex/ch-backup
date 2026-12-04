@@ -13,8 +13,6 @@ from ch_backup.backup.layout import BackupLayout
 from ch_backup.backup.metadata import (
     BackupMetadata,
     BackupState,
-    CopyScope,
-    CopyScopeStatus,
     PartMetadata,
     split_part_name,
 )
@@ -115,14 +113,7 @@ class CopyDeduplication:
         return (
             backup.start_time is not None
             and self.cutoff <= backup.start_time <= self.command_start
-            and (
-                backup.state in (BackupState.CREATED, BackupState.PARTIALLY_DELETED)
-                or (
-                    backup.state in (BackupState.CREATING, BackupState.FAILED)
-                    and backup.copy_scopes.get(CopyScope.FILES)
-                    == CopyScopeStatus.COMPLETED
-                )
-            )
+            and (backup.state.has_published_parts or backup.files_copied())
             and not backup.schema_only
         )
 

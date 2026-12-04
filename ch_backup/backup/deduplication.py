@@ -5,7 +5,8 @@ Data part deduplication.
 from collections import defaultdict
 from copy import copy
 from datetime import timedelta
-from typing import Sequence
+from functools import cache
+from typing import Iterator, Sequence
 
 from ch_backup import logging
 from ch_backup.backup.layout import BackupLayout
@@ -13,6 +14,7 @@ from ch_backup.backup.metadata import (
     BackupMetadata,
     BackupState,
     PartMetadata,
+    StaleBackupState,
     split_part_name,
 )
 from ch_backup.backup_context import BackupContext
@@ -20,6 +22,7 @@ from ch_backup.clickhouse.models import Database, FrozenPart, Table
 from ch_backup.config import as_datetime
 from ch_backup.encryption import get_cloud_storage_data_encryption_metadata
 from ch_backup.exceptions import StorageError
+from ch_backup.storage.engine.s3 import S3RetryingError
 from ch_backup.util import Slotted, sql_string_literal, utcnow
 
 
@@ -147,7 +150,7 @@ def collect_dedup_info(
         if not backup_age_limit or backup.start_time < backup_age_limit:
             break
 
-        if backup.schema_only:
+        if backup.schema_only or not backup.state.is_known:
             continue
 
         if backup.copy_encryption is not None:
@@ -180,6 +183,23 @@ class _DatabaseToHandle:
         return self.replicated_tables_handled and self.nonreplicated_tables_handled
 
 
+def _dedup_sources(
+    layout: BackupLayout, summaries: Sequence[BackupMetadata]
+) -> Iterator[BackupMetadata]:
+    """Read each candidate once and skip backups whose state cannot be confirmed."""
+    for summary in summaries:
+        try:
+            backup = layout.reload_backup(summary, use_light_meta=False)
+        except (StorageError, S3RetryingError):
+            logging.warning(
+                "Skipping deduplication source {} with unreadable metadata",
+                summary.name,
+            )
+            continue
+        if backup.state.is_known:
+            yield backup
+
+
 def _populate_dedup_info(
     context: BackupContext,
     dedup_backups_with_light_meta: list[BackupMetadata],
@@ -193,10 +213,15 @@ def _populate_dedup_info(
     verify_links = context.config["deduplication_verify_links"]
 
     databases_to_handle = {db.name: _DatabaseToHandle(db.name) for db in databases}
-    dedup_backup_names = {backup.name for backup in dedup_backups_with_light_meta}
-    for backup in dedup_backups_with_light_meta:
-        backup = layout.reload_backup(backup, use_light_meta=False)
+    candidates = {backup.name: backup for backup in dedup_backups_with_light_meta}
 
+    @cache
+    def can_link_to(owner: str) -> bool:
+        """Check each physical owner's full state once before reusing its parts."""
+        confirmed = layout.resolve_backup_state(candidates[owner])
+        return confirmed is not None and confirmed.state.is_known
+
+    for backup in _dedup_sources(layout, dedup_backups_with_light_meta):
         # Process only replicated tables if backup is created on replica.
         only_replicated = context.backup_meta.hostname != backup.hostname
 
@@ -242,7 +267,10 @@ def _populate_dedup_info(
                         continue
 
                     owner_backup_name = part.resolve_stored_reference(backup.name).owner
-                    if part.link and owner_backup_name not in dedup_backup_names:
+                    if part.link and (
+                        owner_backup_name not in candidates
+                        or not can_link_to(owner_backup_name)
+                    ):
                         continue
 
                     part_dedup = PartDedupInfo(
@@ -452,6 +480,8 @@ def collect_dedup_references_for_batch_backup_deletion(
 
     for light_metadata in retained_backups_light_meta:
         backup = layout.reload_backup(light_metadata, use_light_meta=False)
+        if light_metadata.state.is_known and not backup.state.is_known:
+            raise StaleBackupState(backup)
         if backup.name in deleting_backup_names:
             raise StorageError("Deleting backup cannot be retained")
         referenced_parts: dict[str, int] = defaultdict(int)
