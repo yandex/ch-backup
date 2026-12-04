@@ -10,6 +10,7 @@ import json
 import os
 from concurrent.futures import BrokenExecutor
 from functools import partial
+from io import BytesIO
 from pathlib import Path
 from typing import Any, Callable
 from unittest.mock import MagicMock, call, patch
@@ -25,6 +26,8 @@ from ch_backup.backup.layout import BackupLayout
 from ch_backup.backup.metadata import (
     BackupMetadata,
     BackupState,
+    CopyScope,
+    CopyScopeStatus,
     DetachedPartMetadata,
     PartMetadata,
 )
@@ -119,6 +122,20 @@ class FakeEngine:
     def delete_file(self, remote_path: str) -> None:
         self._objects.pop(remote_path, None)
         self._store.data.pop((self._id, remote_path), None)
+
+    def create_multipart_download(self, path: str) -> BytesIO:
+        """Open the stored fixture bytes for reading."""
+        return BytesIO(self.download_data(path))
+
+    def download_part(
+        self, stream: BytesIO, size: int, *, range_len: int
+    ) -> bytes | None:
+        """Read the next chunk of an object."""
+        return stream.read(min(size, range_len)) or None
+
+    def complete_multipart_download(self, stream: BytesIO) -> None:
+        """Close the fixture download."""
+        stream.close()
 
     def try_copy_object(
         self, source_bucket: str, source_path: str, remote_path: str
@@ -259,6 +276,11 @@ class FakeLayout:
                 self.copied.append(entry)
                 self._copy_content(entry)
                 if self.store:
+                    source_key = (storage_id(entry.src_storage), entry.src_path)
+                    if source_key in self.store.data:
+                        self.store.data[
+                            (storage_id(entry.dst_storage), entry.dst_path)
+                        ] = self.store.data[source_key]
                     self.store.buckets.setdefault(storage_id(entry.dst_storage), {})[
                         entry.dst_path
                     ] = entry.dst_size
@@ -486,6 +508,129 @@ class CopyTestContext:
 def _with_files(ctx: CopyTestContext, backup_name: str, files: dict[str, int]) -> None:
     for path, size in files.items():
         ctx.src_objects[f"ch_backup/{backup_name}/{path}"] = size
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_retry_preserves_referenced_legacy_archive(changed):
+    """A live reference retains identical bytes even if a new source TAR has the same size."""
+    part = "all_1_1_0"
+    manifest = _backup("a", parts={part: _part()}).dump()
+    manifest["meta"].pop("local_data_encryption", None)
+    owner = BackupMetadata.load(manifest)
+    previous = copy.deepcopy(owner)
+    previous.state = BackupState.FAILED
+    previous.copy_scopes[CopyScope.FILES] = CopyScopeStatus.COMPLETED
+    child = _backup("child", parts={part: _part(link="a")})
+    ctx = CopyTestContext([owner], [previous, child])
+    ctx.target_config["copy"]["server_side_copy_mode"] = "disabled"
+    ctx.target_layout.store = ctx.store
+    archive = f"data/db1/t1/{part}/{part}.tar"
+    target = ctx.store.engine(ctx.target_config["storage"])
+    target.upload_data(b"old", f"ch_backup_copy/a/{archive}")
+    ctx.store.engine(ctx.config["storage"]).upload_data(
+        b"new" if changed else b"old", f"ch_backup/a/{archive}"
+    )
+    if changed:
+        with pytest.raises(
+            ClickhouseBackupError, match="Cannot replace referenced part"
+        ):
+            ctx.copy(["a"], scopes=["files"])
+        assert not ctx.target_layout.uploaded
+    else:
+        ctx.copy(["a"], scopes=["files"])
+        assert ctx.target_layout.backups["a"].state == BackupState.CREATED
+    assert ctx.target_layout.backups["child"].get_parts()[0].link == "a"
+    assert target.download_data(f"ch_backup_copy/a/{archive}") == b"old"
+
+
+def test_retry_rejects_relinking_a_referenced_owner():
+    """A larger retry window cannot turn an already referenced physical owner into a link."""
+    part = "all_1_1_0"
+    owner = _backup("a", parts={part: _part()})
+    candidate = _backup("other", parts={part: _part()})
+    previous = copy.deepcopy(owner)
+    previous.state = BackupState.FAILED
+    previous.copy_scopes[CopyScope.FILES] = CopyScopeStatus.COMPLETED
+    child = _backup("child", parts={part: _part(link="a")})
+    ctx = CopyTestContext([owner], [candidate, previous, child])
+    ctx.target_config["copy"]["deduplication_age_limit"] = {"days": 7}
+    path = f"data/db1/t1/{part}/{part}.tar"
+    # pylint: disable-next=protected-access
+    size = ctx.target_layout._target_part_size(owner.get_parts()[0], True)  # type: ignore[misc]
+    _with_files(ctx, "a", {path: size})
+    ctx.dst_objects[f"ch_backup_copy/other/{path}"] = size
+    ctx.dst_objects[f"ch_backup_copy/a/{path}"] = size
+    with (
+        patch("ch_backup.backup.copier.utcnow", return_value=owner.start_time),
+        pytest.raises(ClickhouseBackupError, match="Cannot replace referenced part"),
+    ):
+        ctx.copy(["a"], scopes=["files"])
+    assert not ctx.target_layout.uploaded
+    assert ctx.target_layout.backups["a"].get_parts()[0].link is None
+    assert ctx.dst_objects[f"ch_backup_copy/a/{path}"] == size
+
+
+def test_retry_protects_orphan_data():
+    """A raw file outside the owner's metadata cannot overwrite a live dependent's archive."""
+    name = "all_1_1_0"
+    path = f"data/db1/t1/{name}/{name}.tar"
+    child = _backup("child", parts={name: _part(link="a")})
+    ctx = CopyTestContext(
+        [_backup("a")], [_backup("a", state=BackupState.FAILED), child]
+    )
+    ctx.store.engine(ctx.config["storage"]).upload_data(b"new", f"ch_backup/a/{path}")
+    target = ctx.store.engine(ctx.target_config["storage"])
+    target.upload_data(b"old", f"ch_backup_copy/a/{path}")
+    with pytest.raises(ClickhouseBackupError, match="Cannot replace referenced part"):
+        ctx.copy(["a"], scopes=["files"])
+    assert target.download_data(f"ch_backup_copy/a/{path}") == b"old"
+    assert not ctx.target_layout.uploaded
+
+
+def test_retry_skips_unrelated_unreadable_metadata():
+    """A schema-only retry does not need the full inventory of retained parts."""
+    source = _backup("a")
+    ctx = CopyTestContext(
+        [source], [_backup("a", state=BackupState.FAILED), _backup("other")]
+    )
+    read = ctx.target_layout.get_backup
+
+    def read_backup(name, use_light_meta=False, **kwargs):
+        """Keep the neighbor's header available and its full metadata unreadable."""
+        if name == "other" and not use_light_meta:
+            raise StorageError("unreadable full metadata")
+        return read(name, use_light_meta, **kwargs)
+
+    with patch.object(ctx.target_layout, "get_backup", side_effect=read_backup):
+        ctx.copy(["a"], scopes=["files"], keep_going=True)
+    assert ctx.target_layout.backups["a"].state == BackupState.CREATED
+
+
+@pytest.mark.parametrize("orphan_prefix", [False, True])
+def test_retry_blocks_referenced_owner_without_metadata(orphan_prefix):
+    """An orphaned target prefix with live references cannot be claimed by a new copy."""
+    name = "all_1_1_0"
+    path = f"data/db1/t1/{name}/{name}.tar"
+    child = _backup("child", parts={name: _part(link="a")})
+    ctx = CopyTestContext([_backup("a", parts={name: _part()})], [child])
+    _with_files(ctx, "a", {path: 3})
+    target = ctx.store.engine(ctx.target_config["storage"])
+    if orphan_prefix:
+        target.upload_data(b"old", f"ch_backup_copy/a/{path}")
+    with (
+        patch.object(
+            ctx.target_layout,
+            "get_backup_names",
+            return_value=["a", "child"] if orphan_prefix else ["child"],
+        ),
+        pytest.raises(ClickhouseBackupError, match="without its metadata"),
+    ):
+        ctx.copy(["a"], scopes=["files"])
+    if orphan_prefix:
+        assert target.download_data(f"ch_backup_copy/a/{path}") == b"old"
+    else:
+        assert not target.path_exists(f"ch_backup_copy/a/{path}")
+    assert not ctx.target_layout.uploaded
 
 
 def test_export_fork_preserves_source_detached_part_encryption() -> None:
@@ -2375,6 +2520,15 @@ def test_unreadable_target_dependency_uses_source_data(
         if not keep_going:
             with pytest.raises(StorageError, match="invalid target full metadata"):
                 ctx.copy(["child"], report=report)
+            assert not ctx.target_layout.uploaded
+            return
+        if not full_cloud:
+            with pytest.raises(ClickhouseBackupError, match="Copy failed"):
+                ctx.copy(["child"], keep_going=True, report=report)
+            assert (
+                report.backups[0].errors[0]["message"]
+                == "StorageError: invalid target full metadata"
+            )
             assert not ctx.target_layout.uploaded
             return
         assert ctx.copy(["child"], keep_going=True, report=report) == (["child"], [])

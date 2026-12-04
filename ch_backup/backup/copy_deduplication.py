@@ -75,6 +75,19 @@ def _part_key(part: PartMetadata) -> tuple:
     )
 
 
+def same_local_owner(
+    previous: BackupMetadata,
+    target: BackupMetadata,
+    part: PartMetadata,
+    stored: PartMetadata,
+) -> bool:
+    """Check that the referenced physical part keeps its contents, format and key."""
+    encryption = previous.local_part_encryption(part)
+    return encryption == target.local_part_encryption(stored) and _part_key(
+        part
+    ) == _part_key(stored)
+
+
 def _local_parts(backup: BackupMetadata) -> PartsByTable:
     """Parse the entire candidate before indexing it or accessing its data objects."""
     parts: PartsByTable = defaultdict(list)

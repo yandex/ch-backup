@@ -9,7 +9,7 @@ import socket
 from contextlib import suppress
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Any, Iterator, Sequence
+from typing import Any, Iterator, Literal, Sequence
 
 from ch_backup.backup.metadata.access_control_metadata import AccessControlMetadata
 from ch_backup.backup.metadata.cloud_storage_metadata import CloudStorageMetadata
@@ -641,6 +641,26 @@ class BackupMetadata:
         self.size += part.size
         if not part.link:
             self.real_size += part.size
+
+    def find_local_owner_part(self, ref: PartMetadata) -> PartMetadata | None:
+        """Find the physical local part at the address used by a reference."""
+        stored = self.find_part(*ref.stored_identity)
+        if (
+            stored
+            and not stored.link
+            and stored.stored_identity == ref.stored_identity
+            and stored.disk_name not in self.cloud_storage.disks
+        ):
+            return stored
+        return None
+
+    def local_part_encryption(self, part: PartMetadata) -> dict | Literal[False] | None:
+        """Return the local part's key and format, False for plaintext, or None if unknown."""
+        if part.disk_name in self.cloud_storage.disks:
+            return None
+        if part.encrypted is True:
+            return self.copy_encryption.get("target") if self.copy_encryption else None
+        return False if part.encrypted is False else None
 
     def fork_for_copy(self) -> "BackupMetadata":
         """Start a copy-planning view. Its source part tree stays read-only.
