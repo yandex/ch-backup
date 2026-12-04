@@ -28,6 +28,7 @@ rewrites from replacing source identity. They are not content hashes or authenti
 
 Equal source data can require different ciphertext. Restore uses one configured key,
 so reuse also requires complete matching encryption descriptors.
+The [`copy.deduplication_start_time` cutoff](../README.md#copying-backups-to-another-storage) applies only to local parts.
 
 ## Restore a part under its requested name
 

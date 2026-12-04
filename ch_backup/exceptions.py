@@ -31,6 +31,10 @@ class StorageError(ClickhouseBackupError):
     """
 
 
+class BackupMetadataDecryptionError(StorageError):
+    """The legacy backup metadata could not be decrypted."""
+
+
 class ConfigurationError(ClickhouseBackupError):
     """
     Configuration errors (e.g. invalid value of configuration parameter).

@@ -8,6 +8,7 @@ from datetime import timedelta
 from typing import Sequence
 
 from ch_backup import logging
+from ch_backup.backup.copy_deduplication import local_files_published
 from ch_backup.backup.layout import BackupLayout
 from ch_backup.backup.metadata import (
     BackupMetadata,
@@ -18,8 +19,12 @@ from ch_backup.backup.metadata import (
 from ch_backup.backup_context import BackupContext
 from ch_backup.clickhouse.models import Database, FrozenPart, Table
 from ch_backup.config import as_datetime
-from ch_backup.encryption import get_cloud_storage_data_encryption_metadata
-from ch_backup.exceptions import StorageError
+from ch_backup.encryption import (
+    get_cloud_storage_data_encryption_metadata,
+    local_data_encryption_metadata,
+)
+from ch_backup.exceptions import StorageError, is_broken_executor
+from ch_backup.storage.engine.s3 import S3RetryingError
 from ch_backup.util import Slotted, sql_string_literal, utcnow
 
 
@@ -180,6 +185,57 @@ class _DatabaseToHandle:
         return self.replicated_tables_handled and self.nonreplicated_tables_handled
 
 
+def _local_read_key(context: BackupContext) -> dict | None:
+    """A plaintext backup can still link to encrypted parts readable with its configured key."""
+    if context.backup_meta.encrypted is not False:
+        return context.backup_meta.local_data_encryption
+    encryption = context.config_root["encryption"]
+    if isinstance(key := encryption.get("key"), str) and key:
+        return local_data_encryption_metadata(
+            get_cloud_storage_data_encryption_metadata(encryption)
+        )
+    return None
+
+
+def _local_dedup_formats(
+    owner: BackupMetadata, target_key: dict | None
+) -> tuple[bool, ...]:
+    """Return the plaintext and encrypted formats reusable from this full manifest."""
+    if (owner.copied_from or owner.copy_scopes) and not local_files_published(owner):
+        return ()
+    if (
+        owner.local_data_encryption is not None
+        and owner.local_data_encryption != target_key
+    ):
+        return (False,)
+    return (False, True)
+
+
+def _can_reuse_local_part(
+    layout: BackupLayout,
+    part: PartMetadata,
+    owner: BackupMetadata,
+    formats: dict[str, tuple[bool, ...]],
+    read_key: dict | None,
+) -> bool:
+    """Check the physical owner's full manifest once before reusing local data."""
+    if owner.name not in formats:
+        try:
+            full = layout.reload_backup(owner, use_light_meta=False)
+        except (StorageError, S3RetryingError) as exc:
+            if is_broken_executor(exc):
+                raise
+            logging.warning(
+                "Cannot verify local deduplication owner {} ({})",
+                owner.name,
+                type(exc).__name__,
+            )
+            formats[owner.name] = ()
+        else:
+            formats[owner.name] = _local_dedup_formats(full, read_key)
+    return part.encrypted in formats[owner.name]
+
+
 def _populate_dedup_info(
     context: BackupContext,
     dedup_backups_with_light_meta: list[BackupMetadata],
@@ -193,9 +249,12 @@ def _populate_dedup_info(
     verify_links = context.config["deduplication_verify_links"]
 
     databases_to_handle = {db.name: _DatabaseToHandle(db.name) for db in databases}
-    dedup_backup_names = {backup.name for backup in dedup_backups_with_light_meta}
+    owners = {backup.name: backup for backup in dedup_backups_with_light_meta}
+    formats: dict[str, tuple[bool, ...]] = {}
+    read_key = _local_read_key(context) if owners else None
     for backup in dedup_backups_with_light_meta:
         backup = layout.reload_backup(backup, use_light_meta=False)
+        formats[backup.name] = _local_dedup_formats(backup, read_key)
 
         # Process only replicated tables if backup is created on replica.
         only_replicated = context.backup_meta.hostname != backup.hostname
@@ -242,9 +301,15 @@ def _populate_dedup_info(
                         continue
 
                     owner_backup_name = part.resolve_stored_reference(backup.name).owner
-                    if part.link and owner_backup_name not in dedup_backup_names:
+                    if part.link and owner_backup_name not in owners:
                         continue
-
+                    if (
+                        part.disk_name not in backup.cloud_storage.disks
+                        and not _can_reuse_local_part(
+                            layout, part, owners[owner_backup_name], formats, read_key
+                        )
+                    ):
+                        continue
                     part_dedup = PartDedupInfo(
                         database=db.name,
                         table=table.name,

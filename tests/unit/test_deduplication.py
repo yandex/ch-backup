@@ -3,7 +3,7 @@ Deduplication unit tests.
 """
 
 from datetime import datetime, timedelta, timezone
-from unittest.mock import MagicMock, Mock
+from unittest.mock import MagicMock, Mock, call
 
 import pytest
 from loguru import logger
@@ -17,6 +17,8 @@ from ch_backup.backup.deduplication import (
 from ch_backup.backup.metadata import (
     BackupMetadata,
     BackupState,
+    CopyScope,
+    CopyScopeStatus,
     PartMetadata,
     TableMetadata,
 )
@@ -228,9 +230,10 @@ def test_collect_dedup_info_completed_backup_links_and_early_exit(
         ("'all_12_12_0'", "'day-4'"),
         ("'all_8_8_0'", "'day-0'"),
     }
-    window_context.backup_layout.reload_backup.assert_called_once_with(
-        newest, use_light_meta=False
-    )
+    assert window_context.backup_layout.reload_backup.call_args_list == [
+        call(newest, use_light_meta=False),
+        call(backups[4], use_light_meta=False),
+    ]
 
 
 def _make_backup(data_copied: bool, parts: list[PartMetadata]) -> MagicMock:
@@ -241,6 +244,9 @@ def _make_backup(data_copied: bool, parts: list[PartMetadata]) -> MagicMock:
     table.get_parts.return_value = parts
 
     backup = MagicMock()
+    backup.local_data_encryption = None
+    backup.copy_scopes = {}
+    backup.copied_from = None
     backup.name = DEDUP_BACKUP_NAME
     backup.hostname = "clickhouse01.test_net_711"
     backup.state = BackupState.CREATED
@@ -507,3 +513,75 @@ def test_dedup_result_preserves_logical_name_and_physical_owner(
             expected,
         )
         assert parts[current].name == current
+
+
+@pytest.mark.parametrize("linked", [True, False])
+@pytest.mark.parametrize(
+    "files,key",
+    [
+        (CopyScopeStatus.COMPLETED, "a"),
+        (CopyScopeStatus.COMPLETED, "b"),
+        (CopyScopeStatus.FAILED, "b"),
+    ],
+)
+def test_native_rotation_filters_only_encrypted_local_parts(
+    window_context, window_backups, monkeypatch, *, linked, files, key
+):
+    """Use the physical owner's key for local parts and keep cloud and plaintext candidates."""
+    database, backups = window_backups
+    owner, child = backups[1], backups[0]
+    owner.local_data_encryption = get_cloud_storage_data_encryption_metadata(
+        {**DEFAULT_CONFIG["encryption"], "key": key * 32}
+    )
+    window_context.backup_meta.local_data_encryption = (
+        get_cloud_storage_data_encryption_metadata(
+            {**DEFAULT_CONFIG["encryption"], "key": "b" * 32}
+        )
+    )
+    owner.state = BackupState.FAILED
+    owner.copy_scopes[CopyScope.FILES] = files
+    light = BackupMetadata.load(owner.dump(light=True))
+    light.local_data_encryption = None
+    light.state = BackupState.CREATED
+    light.copy_scopes[CopyScope.FILES] = CopyScopeStatus.COMPLETED
+    window_context.backup_layout.reload_backup.side_effect = lambda summary, **_: (
+        owner if summary.name == owner.name else summary
+    )
+    holder = child if linked else owner
+    holder.cloud_storage.add_disk("s3")
+    holder.cloud_storage.data_copied = True
+    for name, disk, encrypted in (
+        ("encrypted_1_1_0", "default", True),
+        ("plain_1_1_0", "default", False),
+        ("cloud_1_1_0", "s3", True),
+    ):
+        holder.add_part(
+            PartMetadata(
+                database.name,
+                "table1",
+                name,
+                "checksum",
+                100,
+                [],
+                True,
+                link=owner.name if linked else None,
+                disk_name=disk,
+                encrypted=encrypted,
+            )
+        )
+    monkeypatch.setattr(
+        "ch_backup.backup.deduplication.utcnow", lambda: child.start_time
+    )
+    collect_dedup_info(
+        window_context, [database], [child, light] if linked else [light]
+    )
+    names = {
+        row.split(",")[2]
+        for call in window_context.ch_ctl.insert_deduplication_info.call_args_list
+        for row in call.args[0]
+    }
+    assert "'cloud_1_1_0'" in names
+    assert ("'plain_1_1_0'" in names) == (files == CopyScopeStatus.COMPLETED)
+    assert ("'encrypted_1_1_0'" in names) == (
+        files == CopyScopeStatus.COMPLETED and key == "b"
+    )

@@ -18,6 +18,7 @@ from ch_backup.backup.metadata import (
     PartMetadata,
     split_part_name,
 )
+from ch_backup.config import as_datetime
 from ch_backup.exceptions import ConfigurationError, is_broken_executor
 from ch_backup.storage.async_pipeline.base_pipeline.exec_pool import ThreadExecPool
 
@@ -25,13 +26,21 @@ PartsByTable = dict[tuple[str, str], list[tuple[tuple, PartMetadata]]]
 
 
 def copy_deduplication_cutoff(copy_config: dict, now: datetime) -> datetime | None:
-    """Validate the copy window and return its inclusive lower bound, or disable it."""
+    """Validate both bounds and return the shared age cutoff for owner discovery."""
     error = (
         "copy.deduplication_age_limit must be a mapping of timedelta units to "
         "finite nonnegative numbers, with a representable age"
     )
     if not isinstance(copy_config, dict):
         raise ConfigurationError(error)
+    try:
+        start = as_datetime(copy_config.get("deduplication_start_time"))
+    except ValueError as exc:
+        raise ConfigurationError(f"copy.deduplication_start_time: {exc}") from exc
+    if start is not None and start > now:
+        raise ConfigurationError(
+            "copy.deduplication_start_time must not be in the future"
+        )
     value = copy_config.get("deduplication_age_limit", {"days": 0})
     try:
         if not isinstance(value, dict) or any(
@@ -47,10 +56,31 @@ def copy_deduplication_cutoff(copy_config: dict, now: datetime) -> datetime | No
         raise ConfigurationError(error) from exc
 
 
-class _StoredPart(NamedTuple):
+class StoredCopyPart(NamedTuple):
+    """Physical owner and encryption of a candidate part."""
+
     backup_name: str
     start_time: datetime
     part_name: str
+    encryption: dict | bool | None
+
+    def matches(
+        self,
+        expected: dict | bool | None,
+        verified: bool,
+        same_bytes: Callable[[str, str], bool] | None,
+        *,
+        identical: bool = False,
+    ) -> bool:
+        """Accept matching known keys or compare bytes when either identity is missing."""
+        if self.encryption is not None and expected is not None:
+            if self.encryption != expected:
+                return False
+            if verified:
+                return True
+        return identical or (
+            same_bytes is not None and same_bytes(self.backup_name, self.part_name)
+        )
 
 
 def _part_key(part: PartMetadata) -> tuple:
@@ -90,6 +120,19 @@ def _local_parts(backup: BackupMetadata) -> PartsByTable:
     return parts
 
 
+def local_files_published(backup: BackupMetadata) -> bool:
+    """Check that the physical owner's local files were successfully written."""
+    if (
+        backup.copy_scopes
+        and backup.copy_scopes.get(CopyScope.FILES) != CopyScopeStatus.COMPLETED
+    ):
+        return False
+    return backup.state in (BackupState.CREATED, BackupState.PARTIALLY_DELETED) or (
+        backup.state in (BackupState.CREATING, BackupState.FAILED)
+        and backup.copy_scopes.get(CopyScope.FILES) == CopyScopeStatus.COMPLETED
+    )
+
+
 class CopyDeduplication:
     """Index verified physical local parts without keeping full metadata in the index."""
 
@@ -99,15 +142,22 @@ class CopyDeduplication:
         cutoff: datetime,
         command_start: datetime,
         *,
+        local_start: datetime | None = None,
         validate_owner: Callable[[BackupMetadata], bool] | None = None,
         index_cloud_parts: Callable[[BackupMetadata], None] | None = None,
     ) -> None:
+        """Keep cloud owners in the age window when local owners have a later cutoff."""
         self._layout = layout
         self._validate_owner = validate_owner
         self._index_cloud_parts = index_cloud_parts
-        self.cutoff = cutoff
+        self.cutoff = (
+            max(cutoff, local_start)
+            if local_start and not index_cloud_parts
+            else cutoff
+        )
+        self._local_start = local_start
         self.command_start = command_start
-        self._parts: dict[tuple, list[_StoredPart]] = defaultdict(list)
+        self._parts: dict[tuple, list[StoredCopyPart]] = defaultdict(list)
         self._backup_keys: dict[str, set[tuple]] = defaultdict(set)
 
     def eligible(self, backup: BackupMetadata) -> bool:
@@ -115,14 +165,7 @@ class CopyDeduplication:
         return (
             backup.start_time is not None
             and self.cutoff <= backup.start_time <= self.command_start
-            and (
-                backup.state in (BackupState.CREATED, BackupState.PARTIALLY_DELETED)
-                or (
-                    backup.state in (BackupState.CREATING, BackupState.FAILED)
-                    and backup.copy_scopes.get(CopyScope.FILES)
-                    == CopyScopeStatus.COMPLETED
-                )
-            )
+            and local_files_published(backup)
             and not backup.schema_only
         )
 
@@ -186,6 +229,8 @@ class CopyDeduplication:
         self, backup: BackupMetadata, tables: PartsByTable, *, published: bool
     ) -> None:
         """Check incomplete owners' files and track every owner that can be restarted."""
+        if self._local_start and backup.start_time < self._local_start:
+            return
         published = published and backup.state == BackupState.CREATED
         for (database, table), parts in tables.items():
             # List once per table, release its file inventory before moving to the next.
@@ -203,7 +248,12 @@ class CopyDeduplication:
                 if backup.state != BackupState.CREATED:
                     self._backup_keys[backup.name].add(key)
                 candidates.append(
-                    _StoredPart(backup.name, backup.start_time, part.name)
+                    StoredCopyPart(
+                        backup.name,
+                        backup.start_time,
+                        part.name,
+                        backup.local_part_encryption(part),
+                    )
                 )
                 candidates.sort(
                     key=lambda item: (
@@ -226,13 +276,19 @@ class CopyDeduplication:
             else:
                 del self._parts[key]
 
-    def find_part(self, part: PartMetadata, backup_name: str) -> _StoredPart | None:
-        """Return the newest compatible physical owner other than the current backup."""
-        return next(
-            (
-                candidate
-                for candidate in self._parts.get(_part_key(part), ())
-                if candidate.backup_name != backup_name
-            ),
-            None,
-        )
+    def find_part(
+        self,
+        part: PartMetadata,
+        target: BackupMetadata,
+        matches: Callable[[str, str], bool] | None = None,
+        *,
+        verified: bool = True,
+    ) -> StoredCopyPart | None:
+        """Select the newest owner with matching keys or verified identical bytes."""
+        expected = target.local_part_encryption(part)
+        for candidate in self._parts.get(_part_key(part), ()):
+            if candidate.backup_name == target.name:
+                continue
+            if candidate.matches(expected, verified, matches):
+                return candidate
+        return None
