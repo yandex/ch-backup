@@ -661,18 +661,6 @@ class BackupMetadata:
         if not part.link:
             self.real_size += part.size
 
-    def find_local_owner_part(self, ref: PartMetadata) -> PartMetadata | None:
-        """Find the physical local part at the address used by a reference."""
-        stored = self.find_part(*ref.stored_identity)
-        if (
-            stored
-            and not stored.link
-            and stored.stored_identity == ref.stored_identity
-            and stored.disk_name not in self.cloud_storage.disks
-        ):
-            return stored
-        return None
-
     def files_are_plaintext(self) -> bool:
         """Check that the files scope declares plaintext schema, parts and disk metadata."""
         return (

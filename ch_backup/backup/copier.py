@@ -94,7 +94,6 @@ from ch_backup.encryption import (
     get_cloud_storage_data_encryption_metadata,
     get_encryption,
     get_encryption_class,
-    local_data_encryption_metadata,
 )
 from ch_backup.exceptions import (
     BackupMetadataDecryptionError,
@@ -130,6 +129,17 @@ from ch_backup.storage.object_copy import (
 )
 from ch_backup.storage.temporary_disk_index import TemporaryDiskIndex
 from ch_backup.util import now, utcnow
+
+
+@contextmanager
+def _optional_storage_read(operation: str) -> Iterator[None]:
+    """Fall back to copying when a comparison read fails, except on executor shutdown."""
+    try:
+        yield
+    except (StorageError, S3RetryingError, OSError, BotoCoreError, ClientError) as exc:
+        if is_broken_executor(exc):
+            raise
+        logging.warning("{} ({})", operation, type(exc).__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -891,8 +901,7 @@ class BackupCopier:
                 and backup.copy_encryption.get("target") != source_identity
             ) or (
                 backup.local_data_encryption is not None
-                and backup.local_data_encryption
-                != local_data_encryption_metadata(source_identity)
+                and backup.local_data_encryption != source_identity
             ):
                 raise ClickhouseBackupError(
                     "Source backup encryption does not match the source key"
@@ -902,9 +911,7 @@ class BackupCopier:
                 "source": source_identity,
                 "target": self._target_encryption,
             }
-            target.local_data_encryption = local_data_encryption_metadata(
-                self._target_encryption
-            )
+            target.local_data_encryption = self._target_encryption
         incompatible_previous = previous is not None and (
             not previous.copy_reencrypted
             or previous.copy_encryption != target.copy_encryption
@@ -1371,7 +1378,6 @@ class BackupCopier:
         result.scopes = dict(scopes)
         if target_meta.state == BackupState.CREATED:
             result.backup_state = None
-        self._existing_targets.add(target_meta.name)
         self._target_layout.upload_backup_metadata(target_meta)
         result.backup_state = target_meta.state.value
 
@@ -2034,7 +2040,7 @@ class BackupCopier:
         """
 
         source_key = (
-            local_data_encryption_metadata(target_meta.copy_encryption["source"])
+            target_meta.copy_encryption["source"]
             if self._reencrypt and target_meta.copy_encryption
             else backup.local_data_encryption
         )
@@ -2147,13 +2153,13 @@ class BackupCopier:
         owner: BackupMetadata | None,
     ) -> bool:
         """Check the key of the physical source part before using a target link."""
-        if expected is None:
-            return False
         assert part.link
-        if owner is None or not local_files_published(owner):
+        if expected is None or owner is None or not local_files_published(owner):
             return False
-        stored = owner.find_local_owner_part(part)
-        encryption = owner.local_part_encryption(stored) if stored else None
+        stored = owner.find_part(*part.stored_identity)
+        if not stored or stored.link or stored.stored_identity != part.stored_identity:
+            return False
+        encryption = owner.local_part_encryption(stored)
         if encryption is None:
             return False
         if encryption != expected:
@@ -2292,26 +2298,19 @@ class BackupCopier:
             *part.files,
         ):
             _validate_relative_key(component)
-        try:
-            sources = self._layout.get_data_part_files(backup.name, part)
-            targets = self._target_layout.get_data_part_files(
-                owner, part, stored_name=stored_name
+        paths = None
+        with _optional_storage_read(
+            f"Cannot locate files for comparing part {part.name}"
+        ):
+            paths = (
+                self._layout.get_data_part_files(backup.name, part),
+                self._target_layout.get_data_part_files(
+                    owner, part, stored_name=stored_name
+                ),
             )
-        except (
-            StorageError,
-            S3RetryingError,
-            OSError,
-            BotoCoreError,
-            ClientError,
-        ) as exc:
-            if is_broken_executor(exc):
-                raise
-            logging.warning(
-                "Cannot locate files for comparing part {} ({})",
-                part.name,
-                type(exc).__name__,
-            )
+        if paths is None:
             return False
+        sources, targets = paths
         return bool(sources) and all(
             self._same_raw_object(src, dst) for src, dst in zip(sources, targets)
         )
@@ -2330,14 +2329,11 @@ class BackupCopier:
             (self._engine(dst_storage or self._target_storage), _key(target)),
             (self._engine(src_storage or self._storage), _key(source)),
         )
-        try:
-            for engine, path in objects:
-                _validate_relative_key(path)
-                if not engine.path_exists(path):
-                    return False
+        with _optional_storage_read(f"Cannot compare stored object {target}"):
             with ExitStack() as stack:
                 readers = []
                 for engine, path in objects:
+                    _validate_relative_key(path)
                     handle = engine.create_multipart_download(path)
                     stack.callback(engine.complete_multipart_download, handle)
                     readers.append(
@@ -2355,18 +2351,6 @@ class BackupCopier:
                     if left is None:
                         return True
 
-        except (
-            StorageError,
-            S3RetryingError,
-            OSError,
-            BotoCoreError,
-            ClientError,
-        ) as exc:
-            if is_broken_executor(exc):
-                raise
-            logging.warning(
-                "Cannot compare stored object {} ({})", target, type(exc).__name__
-            )
         return False
 
     @staticmethod

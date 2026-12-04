@@ -129,6 +129,8 @@ class FakeEngine:
 
     def create_multipart_download(self, path: str) -> BytesIO:
         """Open the stored fixture bytes for reading."""
+        if path not in self._objects:
+            raise FileNotFoundError(path)
         return BytesIO(self.download_data(path))
 
     def download_part(
@@ -4749,24 +4751,32 @@ def test_completed_copy_accepts_missing_source_identity():
     assert not ctx.target_layout.uploaded
 
 
-@pytest.mark.parametrize("changed", [True, False])
-def test_legacy_resume_checks_confirmed_schema_bytes(changed):
-    """Skip a confirmed legacy schema only while its full stored representation matches."""
-    ctx = CopyTestContext([_backup("a", local_key=None)])
+def _interrupted_schema_copy(*, encrypted=True):
+    """Leave a confirmed first file and interrupt the second file of an ordinary copy."""
+    backup = _backup("a", local_key=None)
+    backup.encrypted = encrypted
+    ctx = CopyTestContext([backup])
     ctx.target_layout.store = ctx.store
     ctx.target_config["copy"]["server_side_copy_mode"] = "disabled"
     source = ctx.store.engine(ctx.config["storage"])
-    path = "ch_backup/a/metadata/a.tar"
-    source.upload_data(b"old", path)
+    source.upload_data(b"old", "ch_backup/a/metadata/a.tar")
     source.upload_data(b"two", "ch_backup/a/metadata/b.tar")
     ctx.target_layout.object_errors["ch_backup/a/metadata/b.tar"] = StorageError(
-        "unavailable"
+        "interrupted"
     )
-    with pytest.raises(StorageError, match="unavailable"):
+    with pytest.raises(StorageError, match="interrupted"):
         ctx.copy(["a"])
     ctx.target_layout.object_errors.clear()
+    return ctx
+
+
+@pytest.mark.parametrize("changed", [True, False])
+def test_legacy_resume_checks_confirmed_schema_bytes(changed):
+    """Skip a confirmed legacy schema only while its full stored representation matches."""
+    ctx = _interrupted_schema_copy()
     if changed:
-        source.upload_data(b"new", path)
+        source = ctx.store.engine(ctx.config["storage"])
+        source.upload_data(b"new", "ch_backup/a/metadata/a.tar")
     report = CopyReport()
     ctx.copy(["a"], report=report)
     assert report.backups[0].objects_skipped == (0 if changed else 1)
@@ -4807,18 +4817,7 @@ def test_source_owner_read_failures_are_reported():
 
 def test_legacy_resume_retries_inconclusive_comparison():
     """An unavailable optional GET falls back to copying both remaining objects."""
-    ctx = CopyTestContext([_backup("a", local_key=None)])
-    ctx.target_layout.store = ctx.store
-    ctx.target_config["copy"]["server_side_copy_mode"] = "disabled"
-    src = ctx.store.engine(ctx.config["storage"])
-    for filename in ("x", "y"):
-        src.upload_data(filename.encode(), f"ch_backup/a/metadata/{filename}")
-    ctx.target_layout.object_errors["ch_backup/a/metadata/y"] = StorageError(
-        "write interrupted"
-    )
-    with pytest.raises(StorageError, match="write interrupted"):
-        ctx.copy(["a"])
-    ctx.target_layout.object_errors.clear()
+    ctx = _interrupted_schema_copy()
     with patch.object(
         FakeEngine,
         "create_multipart_download",
@@ -4827,9 +4826,9 @@ def test_legacy_resume_retries_inconclusive_comparison():
         ctx.copy(["a"], keep_going=True)
     dst = ctx.store.engine(ctx.target_config["storage"])
     assert [
-        dst.download_data(f"ch_backup_copy/a/metadata/{filename}")
-        for filename in ("x", "y")
-    ] == [b"x", b"y"]
+        dst.download_data(f"ch_backup_copy/a/metadata/{filename}.tar")
+        for filename in ("a", "b")
+    ] == [b"old", b"two"]
 
 
 def test_invalid_local_key_descriptor_is_rejected():
@@ -4877,22 +4876,10 @@ def test_keyless_copy_materializes_a_part_with_unreadable_legacy_owner():
 @pytest.mark.parametrize("mode", ["disabled", "strict"])
 def test_plaintext_resume_writes_only_the_missing_file(mode, monkeypatch):
     """Reuse plaintext confirmations without reading file contents during planning."""
-    backup = _backup("a", local_key=None)
-    backup.encrypted = False
-    ctx = CopyTestContext([backup])
-    ctx.target_layout.store = ctx.store
-    ctx.target_config["copy"]["server_side_copy_mode"] = "disabled"
+    ctx = _interrupted_schema_copy(encrypted=False)
+    ctx.target_config["copy"]["server_side_copy_mode"] = mode
     source = ctx.store.engine(ctx.config["storage"])
     target = ctx.store.engine(ctx.target_config["storage"])
-    for name in ("a", "b"):
-        source.upload_data(name.encode(), f"ch_backup/a/metadata/{name}.tar")
-    ctx.target_layout.object_errors["ch_backup/a/metadata/b.tar"] = StorageError(
-        "interrupted"
-    )
-    with pytest.raises(StorageError, match="interrupted"):
-        ctx.copy(["a"])
-    ctx.target_layout.object_errors.clear()
-    ctx.target_config["copy"]["server_side_copy_mode"] = mode
 
     def copy_probe(engine, _bucket, src, dst):
         """Perform the successful server-side probe in fixture storage."""
@@ -4914,24 +4901,15 @@ def test_plaintext_resume_writes_only_the_missing_file(mode, monkeypatch):
     assert [
         target.download_data(f"ch_backup_copy/a/metadata/{name}.tar")
         for name in ("a", "b")
-    ] == [b"a", b"b"]
+    ] == [b"old", b"two"]
 
 
 def test_plaintext_retry_cannot_reuse_old_ciphertext_confirmation():
     """Keep earlier same-size ciphertext out of two interrupted plaintext retries."""
-    backup = _backup("a", local_key=None)
-    ctx = CopyTestContext([backup])
-    ctx.target_layout.store = ctx.store
-    ctx.target_config["copy"]["server_side_copy_mode"] = "disabled"
+    ctx = _interrupted_schema_copy()
     source = ctx.store.engine(ctx.config["storage"])
     target = ctx.store.engine(ctx.target_config["storage"])
     first = "ch_backup/a/metadata/a.tar"
-    second = "ch_backup/a/metadata/b.tar"
-    source.upload_data(b"old", first)
-    source.upload_data(b"two", second)
-    ctx.target_layout.object_errors[second] = StorageError("interrupted")
-    with pytest.raises(StorageError, match="interrupted"):
-        ctx.copy(["a"])
     ctx.layout.backups["a"].encrypted = False
     source.upload_data(b"new", first)
     ctx.target_layout.object_errors = {first: StorageError("interrupted")}

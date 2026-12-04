@@ -24,10 +24,7 @@ from ch_backup.backup.metadata import (
 )
 from ch_backup.clickhouse.models import Database
 from ch_backup.config import DEFAULT_CONFIG
-from ch_backup.encryption import (
-    get_cloud_storage_data_encryption_metadata,
-    local_data_encryption_metadata,
-)
+from ch_backup.encryption import get_cloud_storage_data_encryption_metadata
 
 DEDUP_BACKUP_NAME = "20181016T210300"
 
@@ -533,12 +530,10 @@ def test_native_rotation_filters_only_encrypted_local_parts(
     """Use the physical owner's key for local parts and keep cloud and plaintext candidates."""
     database, backups = window_backups
     owner, child = backups[1], backups[0]
-    owner.local_data_encryption = local_data_encryption_metadata(
-        get_cloud_storage_data_encryption_metadata(
-            {**DEFAULT_CONFIG["encryption"], "key": key * 32}
-        )
+    owner.local_data_encryption = get_cloud_storage_data_encryption_metadata(
+        {**DEFAULT_CONFIG["encryption"], "key": key * 32}
     )
-    window_context.backup_meta.local_data_encryption = local_data_encryption_metadata(
+    window_context.backup_meta.local_data_encryption = (
         get_cloud_storage_data_encryption_metadata(
             {**DEFAULT_CONFIG["encryption"], "key": "b" * 32}
         )
