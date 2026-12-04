@@ -144,26 +144,7 @@ class BackupLayout:
         previous_encryption = backup.metadata_encrypted
         try:
             if backup.state == BackupState.CREATED and backup.cloud_storage.enabled:
-                previous = self.get_cloud_storage_backup(backup.name)
-                if (
-                    previous is not None
-                    and previous.cloud_storage.dump() != backup.cloud_storage.dump()
-                ):
-                    raise StorageError(
-                        "Cloud restore descriptor cannot be changed after publication"
-                    )
-                self._storage_loader.upload_data(
-                    json.dumps(
-                        {
-                            "version": 1,
-                            "backup_name": backup.name,
-                            "cloud_storage": backup.cloud_storage.dump(),
-                        }
-                    ),
-                    remote_path=os.path.join(
-                        self.get_backup_path(backup.name), CLOUD_STORAGE_INFO_FNAME
-                    ),
-                )
+                self._publish_cloud_storage_descriptor(backup)
             if not light_only:
                 backup.metadata_encrypted = False
                 logging.debug("Saving backup metadata in {}", remote_path)
@@ -682,6 +663,46 @@ class BackupLayout:
             json.dumps({"version": 1, "backup_name": backup_name}).encode(), marker
         )
 
+    def _publish_cloud_storage_descriptor(self, backup: BackupMetadata) -> None:
+        """Record published table archives so cleanup can verify them after manifest loss."""
+        cloud = backup.cloud_storage
+        previous = self.get_cloud_storage_backup(backup.name)
+        if previous is not None:
+            if previous.cloud_storage.dump() != cloud.dump():
+                raise StorageError(
+                    "Cloud restore descriptor cannot be changed after publication"
+                )
+            return
+        root = self.get_backup_path(backup.name).lstrip("/")
+        disk_tables: dict[str, list[TableMetadata]] = {}
+        for table in backup.get_tables():
+            disks = {
+                part.get("disk_name") or "default"
+                for part in table.raw_metadata["parts"].values()
+                if not part.get("link")
+            }
+            for disk in disks.intersection(cloud.disks):
+                disk_tables.setdefault(disk, []).append(table)
+        table_archives = sorted(
+            path.removeprefix(root + "/")
+            for disk, tables in disk_tables.items()
+            for path in self.list_cloud_storage_metadata_archives(
+                backup.name, disk, cloud.compressed, tables, mixed_format="include"
+            )
+            if path.startswith(f"{root}/{CLOUD_STORAGE_METADATA_DIR}/{disk}/")
+        )
+        self._storage_loader.upload_data(
+            json.dumps(
+                {
+                    "version": 1,
+                    "backup_name": backup.name,
+                    "cloud_storage": cloud.dump(),
+                    "table_archives": table_archives,
+                }
+            ),
+            remote_path=os.path.join(root, CLOUD_STORAGE_INFO_FNAME),
+        )
+
     def get_cloud_storage_backup(self, backup_name: str) -> CloudStorageBackup | None:
         """Read cloud restore settings stored separately from the manifests."""
         path = os.path.join(
@@ -727,7 +748,24 @@ class BackupLayout:
                 if not all(valid):
                     raise ValueError("Invalid cloud data encryption descriptor")
                 get_encryption_class(encryption["type"])
-            return CloudStorageBackup(backup_name, CloudStorageMetadata.load(cloud))
+            archives = data.get("table_archives", [])
+            if not isinstance(archives, list) or not all(
+                isinstance(path, str) for path in archives
+            ):
+                raise ValueError("Invalid cloud table archives")
+            for path in archives:
+                parts = path.split("/")
+                if (
+                    len(parts) != 4
+                    or parts[0] != CLOUD_STORAGE_METADATA_DIR
+                    or parts[1] not in cloud["disks"]
+                    or any(part in ("", ".", "..") for part in parts)
+                    or not path.endswith(".tar.gz" if cloud["compression"] else ".tar")
+                ):
+                    raise ValueError("Invalid cloud table archive path")
+            return CloudStorageBackup(
+                backup_name, CloudStorageMetadata.load(cloud), frozenset(archives)
+            )
         except Exception as error:
             raise StorageError(
                 f"Failed to read cloud storage descriptor for {backup_name}"
@@ -1414,6 +1452,7 @@ class BackupLayout:
         desired_tables: Sequence[TableMetadata] | Literal["all"],
         *,
         mixed_format: Literal["prefer_disk", "reject", "include"] = "prefer_disk",
+        recorded_archives: frozenset[str] = frozenset(),
     ) -> Sequence[str]:
         """
         Return remote paths of tarballs with cloud storage metadata of the specified disk.
@@ -1463,7 +1502,7 @@ class BackupLayout:
             existing_archive_paths.append(archive_path)
         if desired_tables != "all":
             available = set(existing_archive_paths)
-            selected = set()
+            selected = available.intersection(recorded_archives)
             for table in desired_tables:
                 path = cloud_storage_metadata_archive_path(
                     backup_path, table.database, table.name, disk_name, compression
@@ -1906,10 +1945,17 @@ class BackupLayout:
                     continue
                 if backup is not None:
                     break
-        settings = backup or self.get_cloud_storage_backup(name)
+        tables = backup.get_tables() if backup else []
+        descriptor = self.get_cloud_storage_backup(name) if not tables else None
+        settings = backup or descriptor
         if settings and settings.cloud_storage.enabled:
             data_copied = settings.cloud_storage.data_copied
-            tables = backup.get_tables() if backup else []
+            recorded_archives = (
+                frozenset(f"{root}/{path}" for path in descriptor.table_archives)
+                if descriptor
+                and descriptor.cloud_storage.dump() == settings.cloud_storage.dump()
+                else frozenset()
+            )
             for disk in settings.cloud_storage.disks:
                 paths = self.list_cloud_storage_metadata_archives(
                     name,
@@ -1917,6 +1963,7 @@ class BackupLayout:
                     settings.cloud_storage.compressed,
                     tables,
                     mixed_format="include",
+                    recorded_archives=recorded_archives,
                 )
                 for path in paths:
                     verified.put(path.lstrip("/"), b"")
