@@ -2176,19 +2176,17 @@ class BackupLayout:
 
         self._delete_files(deleting_files, is_async)
 
-    def get_data_part_files(self, backup_name: str, part: PartMetadata) -> list[str]:
-        """
-        Return remote paths of data part files.
-        """
-        stored_part = part.resolve_stored_reference(backup_name)
+    def get_data_part_files(
+        self, backup_name: str, part: PartMetadata, *, stored_name: str | None = None
+    ) -> list[str]:
+        """Resolve the files of a part or a candidate physical owner for that part."""
+        owner = backup_name if stored_name is not None else part.link or backup_name
+        name = stored_name or part.deduplicated_part_name
         part_path = self._get_escaped_if_exists(
-            _part_path,
-            self.get_backup_path(stored_part.owner),
-            stored_part.database,
-            stored_part.table,
-            stored_part.name,
+            _part_path, self.get_backup_path(owner), part.database, part.table, name
         )
-        return [os.path.join(part_path, f) for f in get_data_part_file_names(part)]
+        files = [f"{name}.tar"] if part.tarball else part.files
+        return [os.path.join(part_path, filename) for filename in files]
 
     def copy_objects(
         self,

@@ -18,7 +18,7 @@ from ch_backup.backup.metadata.detached_part_metadata import DetachedPartMetadat
 from ch_backup.backup.metadata.part_metadata import PartMetadata
 from ch_backup.backup.metadata.table_metadata import DataSkippedReason, TableMetadata
 from ch_backup.clickhouse.models import Database
-from ch_backup.encryption import LocalDataEncryption
+from ch_backup.encryption import local_data_encryption_metadata
 from ch_backup.exceptions import (
     ConfigurationError,
     InvalidBackupStruct,
@@ -128,9 +128,10 @@ class BackupMetadata:
         # Location of the storage the backup was copied from (for backups created by "copy" command).
         self.copied_from: dict | None = None
         self.files_manifest: dict | None = None
+        self.copy_journal_id: str | None = None
         self.copy_reencrypted = False
         self.copy_encryption: dict[str, Any] | None = None
-        self.local_data_encryption: LocalDataEncryption | None = None
+        self.local_data_encryption: dict | None = None
         self.copy_scopes: dict[CopyScope, CopyScopeStatus] = {}
         self.copy_updated_at: datetime | None = None
         self._skipped_data_counts = (0, 0)
@@ -202,7 +203,7 @@ class BackupMetadata:
         if self.copied_from:
             meta["copied_from"] = self.copied_from
         if self.local_data_encryption is not None and self.copy_encryption is None:
-            meta["local_data_encryption"] = self.local_data_encryption._asdict()
+            meta["local_data_encryption"] = self.local_data_encryption
         if self.copy_scopes or self.copy_updated_at or self.copy_encryption is not None:
             meta["copy"] = {
                 "scopes": {
@@ -213,6 +214,8 @@ class BackupMetadata:
             if self.copy_encryption is not None:
                 meta["copy"]["encryption"] = self.copy_encryption
                 meta["copy"]["reencrypted"] = self.copy_reencrypted
+            if self.copy_journal_id is not None:
+                meta["copy"]["journal_id"] = self.copy_journal_id
             if self.files_manifest is not None:
                 meta["copy"]["files_manifest"] = self.files_manifest
             if self.copy_updated_at:
@@ -431,13 +434,20 @@ class BackupMetadata:
             backup.copy_scopes = {}
             copy_meta = meta.get("copy") or {}
             backup.copy_encryption = copy_meta.get("encryption")
-            backup.local_data_encryption = LocalDataEncryption.load(
+            backup.local_data_encryption = local_data_encryption_metadata(
                 backup.copy_encryption.get("target")
                 if backup.copy_encryption is not None
                 else meta.get("local_data_encryption")
             )
+            if (
+                "local_data_encryption" in meta
+                and backup.copy_encryption is None
+                and backup.local_data_encryption is None
+            ):
+                raise ValueError("Invalid local_data_encryption descriptor")
             backup.copy_reencrypted = copy_meta.get("reencrypted", False)
             backup.files_manifest = copy_meta.get("files_manifest")
+            backup.copy_journal_id = copy_meta.get("journal_id")
             for scope in CopyScope:
                 with suppress(ValueError):
                     backup.copy_scopes[scope] = CopyScopeStatus(
@@ -663,9 +673,24 @@ class BackupMetadata:
             return stored
         return None
 
-    def local_part_encryption(
-        self, part: PartMetadata
-    ) -> LocalDataEncryption | Literal[False] | None:
+    def files_are_plaintext(self) -> bool:
+        """Check that the files scope declares plaintext schema, parts and disk metadata."""
+        return (
+            self.encrypted is False
+            and self.copy_encryption is None
+            and self.local_data_encryption is None
+            and (
+                not self.cloud_storage.enabled
+                or (
+                    self.cloud_storage.encrypted is False
+                    and self.cloud_storage.data_encryption is None
+                )
+            )
+            and all(part.encrypted is False for part in self.get_parts())
+            and all(part.encrypted is False for part in self.get_detached_parts())
+        )
+
+    def local_part_encryption(self, part: PartMetadata) -> dict | Literal[False] | None:
         """Return the local part's key and format, False for plaintext, or None if unknown."""
         if part.disk_name in self.cloud_storage.disks:
             return None

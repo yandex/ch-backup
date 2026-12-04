@@ -24,7 +24,13 @@ from ch_backup.backup.metadata import (
 from ch_backup.ch_backup import ClickhouseBackup
 from ch_backup.command_context import command_context, get_current_command
 from ch_backup.exceptions import ClickhouseBackupError, StorageError
-from tests.unit.test_backup_copy import CopyTestContext, _backup, _part, _with_files
+from tests.unit.test_backup_copy import (
+    CopyTestContext,
+    FakeEngine,
+    _backup,
+    _part,
+    _with_files,
+)
 
 NOW = datetime(2026, 10, 22, tzinfo=timezone.utc)
 PART = "all_1_1_0"
@@ -446,3 +452,130 @@ def test_file_list_boundaries_do_not_alias(left, right, equal):
     assert (_part_key(first) == _part_key(second)) is equal
     second.name = "other"
     assert _part_key(first) != _part_key(second)
+
+
+@pytest.mark.parametrize("window", [0, 7])
+@pytest.mark.parametrize(
+    "source_key,owner_key,same_bytes,expected_link",
+    [
+        (None, None, True, True),
+        (None, "k", True, True),
+        ("k", None, True, True),
+        ("k", "k", True, True),
+        ("k", "b", False, False),
+        (None, "b", False, False),
+        (None, None, False, False),
+    ],
+)
+def test_encrypted_copy_selects_readable_owner(
+    window, source_key, owner_key, same_bytes, expected_link
+):
+    """Reuse known compatible keys or an identical legacy archive, including direct links."""
+    from_key = source_key * 32 if source_key else None
+    to_key = owner_key * 32 if owner_key else None
+    source_owner = _backup("owner", local_key=from_key, parts={PART: _part()})
+    child = _backup("child", local_key=from_key, parts={PART: _part(link="owner")})
+    owner = _backup("owner", local_key=to_key, parts={PART: _part()})
+    for backup in (child, owner, source_owner):
+        backup.start_time = NOW - timedelta(days=1)
+    ctx = CopyTestContext([child, source_owner], [owner])
+    ctx.target_config["copy"].update(
+        deduplication_age_limit={"days": window}, server_side_copy_mode="disabled"
+    )
+    ctx.target_layout.store = ctx.store
+    path, size = next(iter(_files(owner, ctx.target_layout).items()))
+    source = b"a" * size
+    ctx.store.engine(ctx.config["storage"]).upload_data(
+        source, f"ch_backup/owner/{path}"
+    )
+    target_engine = ctx.store.engine(ctx.target_config["storage"])
+    target_engine.upload_data(
+        source if same_bytes else b"b" * size, f"ch_backup_copy/owner/{path}"
+    )
+    ctx.copy(["child"])
+    part = ctx.target_layout.backups["child"].get_parts()[0]
+    assert part.link == ("owner" if expected_link else None)
+    assert (
+        target_engine.download_data(f"ch_backup_copy/{part.link or 'child'}/{path}")
+        == source
+    )
+
+
+@pytest.mark.parametrize("age", [0, 7])
+@pytest.mark.parametrize("offset,link", [(-1, None), (0, "owner"), (1, "owner")])
+def test_local_start_time_checks_physical_owner(age, offset, link):
+    """The absolute cutoff is inclusive even when independent discovery is disabled."""
+    cutoff = NOW - timedelta(days=2)
+    owner = _backup("owner", parts={PART: _part()})
+    owner.start_time = cutoff + timedelta(seconds=offset)
+    ctx = _context(_part(link="owner"), [owner])
+    ctx.layout.backups["owner"] = owner
+    ctx.target_config["copy"].update(
+        deduplication_age_limit={"days": age},
+        deduplication_start_time=cutoff.isoformat(),
+    )
+    ctx.copy(["new"])
+    assert ctx.target_layout.backups["new"].get_parts()[0].link == link
+    assert bool(ctx.target_layout.copied) == (link is None)
+
+
+def test_legacy_materialized_part_is_reused():
+    """Two children of an old source owner need one physical archive in the destination."""
+    owners = [_backup(name, parts={PART: _part(link="owner")}) for name in ("b", "c")]
+    source = _backup("owner", local_key=None, parts={PART: _part()})
+    ctx = CopyTestContext([source, *owners])
+    ctx.target_config["copy"]["server_side_copy_mode"] = "disabled"
+    ctx.target_layout.store = ctx.store
+    path, size = next(iter(_files(source, ctx.layout).items()))
+    ctx.store.engine(ctx.config["storage"]).upload_data(
+        b"a" * size, f"ch_backup/owner/{path}"
+    )
+    ctx.copy(["b", "c"])
+    assert ctx.target_layout.backups["b"].get_parts()[0].link is None
+    assert ctx.target_layout.backups["c"].get_parts()[0].link == "b"
+    assert (
+        ctx.store.engine(ctx.target_config["storage"]).download_data(
+            f"ch_backup_copy/b/{path}"
+        )
+        == b"a" * size
+    )
+    assert f"ch_backup_copy/c/{path}" not in ctx.dst_objects
+
+
+def test_window_falls_back_to_older_compatible_key():
+    """A newer owner under a different key cannot hide the earlier compatible owner."""
+    older = _backup("older", parts={PART: _part()})
+    newer = _backup("newer", local_key="b" * 32, parts={PART: _part()})
+    older.start_time = NOW - timedelta(days=2)
+    newer.start_time = NOW - timedelta(days=1)
+    ctx = _context(owners=[older, newer])
+    ctx.copy(["new"])
+    assert ctx.target_layout.backups["new"].get_parts()[0].link == "older"
+    assert not ctx.target_layout.copied
+
+
+def test_legacy_comparison_list_failure_materializes_from_source(monkeypatch):
+    """A failed candidate directory listing leaves a complete ordinary copy."""
+    owner = _backup("owner", local_key=None, parts={PART: _part()})
+    child = _backup("child", local_key=None, parts={PART: _part(link="owner")})
+    ctx = CopyTestContext([owner, child], [owner])
+    ctx.target_config["copy"]["server_side_copy_mode"] = "disabled"
+    ctx.target_layout.store = ctx.store
+    path = f"data/db1/t1/{PART}/{PART}.tar"
+    ctx.store.engine(ctx.config["storage"]).upload_data(
+        b"source", f"ch_backup/owner/{path}"
+    )
+    target = ctx.store.engine(ctx.target_config["storage"])
+    target.upload_data(b"target", f"ch_backup_copy/owner/{path}")
+    exists = FakeEngine.path_exists
+
+    def check_path(engine, name, is_dir=False):
+        """Fail only the target owner's optional part directory lookup."""
+        if is_dir and name.startswith("ch_backup_copy/owner/data/"):
+            raise StorageError("LIST unavailable")
+        return exists(engine, name, is_dir)
+
+    monkeypatch.setattr(FakeEngine, "path_exists", check_path)
+    ctx.copy(["child"], keep_going=True)
+    assert ctx.target_layout.backups["child"].get_parts()[0].link is None
+    assert target.download_data(f"ch_backup_copy/child/{path}") == b"source"

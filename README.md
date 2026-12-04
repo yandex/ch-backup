@@ -541,7 +541,16 @@ Behavior and limitations:
   This additional lookup reuses only TAR parts, whose stored archive size can be checked.
   Legacy per-file parts are copied from source because their metadata has no individual file sizes.
   This applies to source links too: without an eligible target owner, the part is copied from source.
-  The window is independent of `backup.deduplication_age_limit`, `deduplication_start_time`
+  Set `copy.deduplication_start_time` to an ISO 8601 timestamp with a time zone
+  (for example `2026-10-18T00:00:00Z`) to exclude older physical local owners.
+  The timestamp is inclusive. With a positive age limit the later lower bound applies.
+  With a zero age limit it restricts existing source links and reuse of parts copied
+  earlier in the command. It does not enable discovery of unrelated target parts.
+  Encrypted local parts with different known keys are never matched. When a key
+  is unknown, ordinary copy compares the stored bytes before reusing a part.
+  This can read the entire source and target TAR. Strict server-side mode skips
+  candidates that would require reading payloads through ch-backup.
+  The window is independent of `backup.deduplication_age_limit`, `backup.deduplication_start_time`
   and `deduplicate_parts`; historical backups copied with `--all` use the same current-time bound.
   Reading full metadata and listing part files in eligible target backups costs additional S3
   requests. Each candidate's full metadata is read once for the index, file listings are grouped

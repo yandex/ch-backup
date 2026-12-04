@@ -56,10 +56,31 @@ def copy_deduplication_cutoff(copy_config: dict, now: datetime) -> datetime | No
         raise ConfigurationError(error) from exc
 
 
-class _StoredPart(NamedTuple):
+class StoredCopyPart(NamedTuple):
+    """Physical owner and encryption of a candidate part."""
+
     backup_name: str
     start_time: datetime
     part_name: str
+    encryption: dict | bool | None
+
+    def matches(
+        self,
+        expected: dict | bool | None,
+        verified: bool,
+        same_bytes: Callable[[str, str], bool] | None,
+        *,
+        identical: bool = False,
+    ) -> bool:
+        """Accept matching known keys or compare bytes when either identity is missing."""
+        if self.encryption is not None and expected is not None:
+            if self.encryption != expected:
+                return False
+            if verified:
+                return True
+        return identical or (
+            same_bytes is not None and same_bytes(self.backup_name, self.part_name)
+        )
 
 
 def _part_key(part: PartMetadata) -> tuple:
@@ -90,16 +111,22 @@ def _local_parts(backup: BackupMetadata) -> PartsByTable:
     for part in backup.get_parts():
         # Legacy per-file metadata has no individual sizes. Matching file names
         # cannot verify an existing owner, so materialize those parts from source.
-        identity = backup.local_part_encryption(part)
-        if part.tarball and part.link is None and identity is not None:
-            parts[(part.database, part.table)].append(
-                ((_part_key(part), identity), part)
-            )
+        if (
+            part.tarball
+            and part.link is None
+            and part.disk_name not in backup.cloud_storage.disks
+        ):
+            parts[(part.database, part.table)].append((_part_key(part), part))
     return parts
 
 
 def local_files_published(backup: BackupMetadata) -> bool:
     """Check that the physical owner's local files were successfully written."""
+    if (
+        backup.copy_scopes
+        and backup.copy_scopes.get(CopyScope.FILES) != CopyScopeStatus.COMPLETED
+    ):
+        return False
     return backup.state in (BackupState.CREATED, BackupState.PARTIALLY_DELETED) or (
         backup.state in (BackupState.CREATING, BackupState.FAILED)
         and backup.copy_scopes.get(CopyScope.FILES) == CopyScopeStatus.COMPLETED
@@ -114,11 +141,9 @@ def same_local_owner(
 ) -> bool:
     """Check that the referenced physical part keeps its contents, format and key."""
     encryption = previous.local_part_encryption(part)
-    return (
-        encryption is not None
-        and encryption == target.local_part_encryption(stored)
-        and _part_key(part) == _part_key(stored)
-    )
+    return encryption == target.local_part_encryption(stored) and _part_key(
+        part
+    ) == _part_key(stored)
 
 
 class CopyDeduplication:
@@ -145,7 +170,7 @@ class CopyDeduplication:
         )
         self._local_start = local_start
         self.command_start = command_start
-        self._parts: dict[tuple, list[_StoredPart]] = defaultdict(list)
+        self._parts: dict[tuple, list[StoredCopyPart]] = defaultdict(list)
         self._backup_keys: dict[str, set[tuple]] = defaultdict(set)
 
     def eligible(self, backup: BackupMetadata) -> bool:
@@ -236,7 +261,12 @@ class CopyDeduplication:
                 if backup.state != BackupState.CREATED:
                     self._backup_keys[backup.name].add(key)
                 candidates.append(
-                    _StoredPart(backup.name, backup.start_time, part.name)
+                    StoredCopyPart(
+                        backup.name,
+                        backup.start_time,
+                        part.name,
+                        backup.local_part_encryption(part),
+                    )
                 )
                 candidates.sort(
                     key=lambda item: (
@@ -263,15 +293,15 @@ class CopyDeduplication:
         self,
         part: PartMetadata,
         target: BackupMetadata,
-    ) -> _StoredPart | None:
-        """Return the newest compatible physical owner other than the current backup."""
-        return next(
-            (
-                candidate
-                for candidate in self._parts.get(
-                    (_part_key(part), target.local_part_encryption(part)), ()
-                )
-                if candidate.backup_name != target.name
-            ),
-            None,
-        )
+        matches: Callable[[str, str], bool] | None = None,
+        *,
+        verified: bool = True,
+    ) -> StoredCopyPart | None:
+        """Select the newest owner with matching keys or verified identical bytes."""
+        expected = target.local_part_encryption(part)
+        for candidate in self._parts.get(_part_key(part), ()):
+            if candidate.backup_name == target.name:
+                continue
+            if candidate.matches(expected, verified, matches):
+                return candidate
+        return None

@@ -10,6 +10,11 @@ original encryption settings must still decode those bytes. Copy therefore skips
 a completed A even with `--no-resume`. An unfinished backup can still complete
 its scopes in separate runs.
 
+The optional `copy.deduplication_start_time` limits physical owners of local parts
+only. A time zone is required, and an owner exactly on the boundary is eligible.
+With a zero age limit it still applies to direct links and to parts materialized
+earlier in the command. Cloud-object discovery continues to use the age limit.
+
 ## Separate source identity from stored representation
 
 Copy can skip transferring a part if the destination already has the same source

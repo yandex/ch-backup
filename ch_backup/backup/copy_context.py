@@ -18,7 +18,6 @@ from ch_backup import logging
 from ch_backup.backup.copy_index import CopyEntries
 from ch_backup.backup.copy_journal_buffer import MAX_RECORD_BYTES, PendingJournalRecords
 from ch_backup.backup.metadata import BackupMetadata, CopyScope
-from ch_backup.encryption import LocalDataEncryption
 from ch_backup.storage.engine.base import PipeLineCompatibleStorageEngine
 from ch_backup.storage.metadata_archive import MetadataFiles, TemporaryMetadataArchive
 from ch_backup.storage.object_copy import CopyEntry, storage_id
@@ -136,11 +135,31 @@ class CopyContext:
         """Check that records of previous runs were read."""
         return bool(self._recorded)
 
-    def select_local_journal(self, encryption: LocalDataEncryption | None) -> None:
-        """Bind raw-copy confirmations to the published local key and format."""
-        if encryption is not None and self._backup_encryption is None:
-            identity = hashlib.sha256(json.dumps(encryption).encode()).hexdigest()
-            self._journal_path = os.path.join(self._path, identity)
+    def select_local_journal(
+        self, target: BackupMetadata, previous: BackupMetadata | None, *, occupied: bool
+    ) -> str | None:
+        """Start a fresh journal when stored files may belong to another representation."""
+        journal_id = previous.copy_journal_id if previous else None
+        if (previous is None and occupied) or (
+            previous is not None
+            and (
+                previous.local_data_encryption != target.local_data_encryption
+                or previous.files_are_plaintext() != target.files_are_plaintext()
+            )
+        ):
+            journal_id = uuid.uuid4().hex
+        identity: list[int | str] = []
+        if target.local_data_encryption is not None and self._backup_encryption is None:
+            identity.extend(
+                target.local_data_encryption[k]
+                for k in ("version", "type", "chunk_size", "key_id")
+            )
+        if journal_id is not None:
+            identity.append(journal_id)
+        if identity:
+            digest = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+            self._journal_path = os.path.join(self._path, digest)
+        return journal_id
 
     def load(self) -> None:
         """Read records of previous runs, skipping files that cannot be read."""
