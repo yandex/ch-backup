@@ -833,9 +833,10 @@ class ClickhouseCTL:
                 return f"(?:{quoted}|{name})"
             return quoted
 
+        action = rf"ATTACH PART {re.escape(sql_string_literal(part_name))}"
         command = re.compile(
             rf"ALTER TABLE {identifier(table.database)}\.{identifier(table.name)}"
-            rf"\s+ATTACH PART {re.escape(sql_string_literal(part_name))}"
+            rf"\s+(?:{action}|\({action}\))"
         )
         return self._wait_query(
             command, query_id, node, running=True

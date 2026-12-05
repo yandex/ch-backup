@@ -183,12 +183,7 @@ def attach_response_fault(mode: str, arguments: list[str]) -> None:
         if mode == "offline" and b"FROM system.query_log " in body:
             raise HttpConnectionError("query_log unavailable during restore")
         if mode == "server_error" and b" ATTACH PART " in body:
-            request.prepare_url(request.url, {"allow_ddl": "0"})
-            response = send(session, request, **kwargs)
-            assert response.status_code >= 400 and response.headers.get(
-                "X-ClickHouse-Exception-Code"
-            ), response.content
-            return response
+            request.prepare_url(request.url, {"readonly": "1"})
         response = send(session, request, **kwargs)
         if mode == "interrupt" and b" ATTACH PART " in body:
             assert (

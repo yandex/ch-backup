@@ -55,16 +55,17 @@ Feature: Resume a committed ClickHouse ATTACH after a lost response
     """
     And we execute query on clickhouse02
     """
-    SELECT count() FROM system.query_log WHERE log_comment='journal_attach' AND type IN ('QueryStart', 'ExceptionBeforeStart')
-      AND startsWith(query,'ALTER TABLE') AND position(query,' ATTACH PART ')>0
+    SELECT countIf(type IN ('QueryStart', 'ExceptionBeforeStart')), max(exception_code)
+    FROM system.query_log WHERE log_comment='journal_attach'
+      AND startsWith(query,'ALTER TABLE') AND position(query,'ATTACH PART ')>0 FORMAT CSV
     """
     Then we get response
     """
-    1
+    1,<exception_code>
     """
 
     Examples:
-      | first_fault  | first_exit | mode    | exit_code | state     | expected_rows |
-      | interrupt    | 86         | online  | 0         | restored  | 100,100,4950  |
-      | interrupt    | 86         | offline | 1         | attaching | 100,100,4950  |
-      | server_error | 1          | online  | 1         | attaching | 0,0,0         |
+      | first_fault  | first_exit | mode    | exit_code | state     | expected_rows | exception_code |
+      | interrupt    | 86         | online  | 0         | restored  | 100,100,4950  | 0              |
+      | interrupt    | 86         | offline | 1         | attaching | 100,100,4950  | 0              |
+      | server_error | 1          | online  | 1         | attaching | 0,0,0         | 164            |
