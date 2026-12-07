@@ -208,7 +208,7 @@ def _local_read_key(context: BackupContext) -> dict | None:
 def _local_dedup_formats(
     owner: BackupMetadata, target_key: dict | None
 ) -> tuple[bool, ...]:
-    """Return the plaintext and encrypted formats reusable from this full manifest."""
+    """Return the reusable local part formats for this owner."""
     if (owner.copied_from or owner.copy_scopes) and not local_files_published(owner):
         return ()
     if (
@@ -226,10 +226,15 @@ def _can_reuse_local_part(
     formats: dict[str, tuple[bool, ...]],
     read_key: dict | None,
 ) -> bool:
-    """Check the physical owner's full manifest once before reusing local data."""
+    """Recheck a mutable owner whose light manifest may predate a failed publication."""
     if owner.name not in formats:
         try:
-            full = layout.reload_backup(owner, use_light_meta=False)
+            if (
+                owner.state not in (BackupState.CREATED, BackupState.PARTIALLY_DELETED)
+                or owner.copied_from
+                or owner.copy_scopes
+            ):
+                owner = layout.reload_backup(owner, use_light_meta=False)
         except (StorageError, S3RetryingError) as exc:
             if is_broken_executor(exc):
                 raise
@@ -240,7 +245,7 @@ def _can_reuse_local_part(
             )
             formats[owner.name] = ()
         else:
-            formats[owner.name] = _local_dedup_formats(full, read_key)
+            formats[owner.name] = _local_dedup_formats(owner, read_key)
     return part.encrypted in formats[owner.name]
 
 

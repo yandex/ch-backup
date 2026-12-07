@@ -463,14 +463,14 @@ def test_file_list_boundaries_do_not_alias(left, right, equal):
         ("k", None, True, True),
         ("k", "k", True, True),
         ("k", "b", False, False),
-        (None, "b", False, False),
-        (None, None, False, False),
+        (None, "b", False, True),
+        (None, None, False, True),
     ],
 )
-def test_encrypted_copy_selects_readable_owner(
+def test_encrypted_copy_rejects_only_known_key_mismatches(
     window, source_key, owner_key, same_bytes, expected_link
 ):
-    """Reuse known compatible keys or an identical legacy archive, including direct links."""
+    """Known mismatches copy the source bytes; missing keys preserve eligible target links."""
     from_key = source_key * 32 if source_key else None
     to_key = owner_key * 32 if owner_key else None
     source_owner = _backup("owner", local_key=from_key, parts={PART: _part()})
@@ -489,16 +489,14 @@ def test_encrypted_copy_selects_readable_owner(
         source, f"ch_backup/owner/{path}"
     )
     target_engine = ctx.store.engine(ctx.target_config["storage"])
-    target_engine.upload_data(
-        source if same_bytes else b"b" * size, f"ch_backup_copy/owner/{path}"
-    )
+    target = source if same_bytes else b"b" * size
+    target_engine.upload_data(target, f"ch_backup_copy/owner/{path}")
     ctx.copy(["child"])
     part = ctx.target_layout.backups["child"].get_parts()[0]
     assert part.link == ("owner" if expected_link else None)
-    assert (
-        target_engine.download_data(f"ch_backup_copy/{part.link or 'child'}/{path}")
-        == source
-    )
+    assert target_engine.download_data(
+        f"ch_backup_copy/{part.link or 'child'}/{path}"
+    ) == (target if expected_link else source)
 
 
 @pytest.mark.parametrize("age", [0, 7])
@@ -554,28 +552,16 @@ def test_window_falls_back_to_older_compatible_key():
     assert not ctx.target_layout.copied
 
 
-def test_legacy_comparison_list_failure_materializes_from_source(monkeypatch):
-    """A failed candidate directory listing leaves a complete ordinary copy."""
+def test_legacy_link_does_not_read_stored_archives():
+    """Selecting a legacy target link leaves both TAR payloads untouched."""
     owner = _backup("owner", local_key=None, parts={PART: _part()})
-    child = _backup("child", local_key=None, parts={PART: _part(link="owner")})
-    ctx = CopyTestContext([owner, child], [owner])
-    ctx.target_config["copy"]["server_side_copy_mode"] = "disabled"
-    ctx.target_layout.store = ctx.store
-    path = f"data/db1/t1/{PART}/{PART}.tar"
-    ctx.store.engine(ctx.config["storage"]).upload_data(
-        b"source", f"ch_backup/owner/{path}"
-    )
-    target = ctx.store.engine(ctx.target_config["storage"])
-    target.upload_data(b"target", f"ch_backup_copy/owner/{path}")
-    exists = FakeEngine.path_exists
+    owner.start_time = NOW - timedelta(days=1)
+    ctx = _context(_part(link="owner"), [owner])
+    ctx.layout.backups["owner"] = owner
 
-    def check_path(engine, name, is_dir=False):
-        """Fail only the target owner's optional part directory lookup."""
-        if is_dir and name.startswith("ch_backup_copy/owner/data/"):
-            raise StorageError("LIST unavailable")
-        return exists(engine, name, is_dir)
-
-    monkeypatch.setattr(FakeEngine, "path_exists", check_path)
-    ctx.copy(["child"], keep_going=True)
-    assert ctx.target_layout.backups["child"].get_parts()[0].link is None
-    assert target.download_data(f"ch_backup_copy/child/{path}") == b"source"
+    with patch.object(
+        FakeEngine, "create_multipart_download", side_effect=AssertionError("TAR read")
+    ):
+        ctx.copy(["new"])
+    assert ctx.target_layout.backups["new"].get_parts()[0].link == "owner"
+    assert not ctx.target_layout.copied

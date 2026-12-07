@@ -64,23 +64,10 @@ class StoredCopyPart(NamedTuple):
     part_name: str
     encryption: dict | bool | None
 
-    def matches(
-        self,
-        expected: dict | bool | None,
-        verified: bool,
-        same_bytes: Callable[[str, str], bool] | None,
-        *,
-        identical: bool = False,
-    ) -> bool:
-        """Accept matching known keys or compare bytes when either identity is missing."""
-        if self.encryption is not None and expected is not None:
-            if self.encryption != expected:
-                return False
-            if verified:
-                return True
-        return identical or (
-            same_bytes is not None and same_bytes(self.backup_name, self.part_name)
-        )
+
+def local_keys_match(left: dict | bool | None, right: dict | bool | None) -> bool:
+    """Allow legacy parts with an unknown encryption identity."""
+    return left is None or right is None or left == right
 
 
 def _part_key(part: PartMetadata) -> tuple:
@@ -280,15 +267,12 @@ class CopyDeduplication:
         self,
         part: PartMetadata,
         target: BackupMetadata,
-        matches: Callable[[str, str], bool] | None = None,
-        *,
-        verified: bool = True,
     ) -> StoredCopyPart | None:
-        """Select the newest owner with matching keys or verified identical bytes."""
+        """Select the newest compatible physical owner."""
         expected = target.local_part_encryption(part)
         for candidate in self._parts.get(_part_key(part), ()):
             if candidate.backup_name == target.name:
                 continue
-            if candidate.matches(expected, verified, matches):
+            if local_keys_match(candidate.encryption, expected):
                 return candidate
         return None

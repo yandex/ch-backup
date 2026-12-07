@@ -3,7 +3,7 @@ Deduplication unit tests.
 """
 
 from datetime import datetime, timedelta, timezone
-from unittest.mock import MagicMock, Mock, call
+from unittest.mock import MagicMock, Mock
 
 import pytest
 from loguru import logger
@@ -230,10 +230,9 @@ def test_collect_dedup_info_completed_backup_links_and_early_exit(
         ("'all_12_12_0'", "'day-4'"),
         ("'all_8_8_0'", "'day-0'"),
     }
-    assert window_context.backup_layout.reload_backup.call_args_list == [
-        call(newest, use_light_meta=False),
-        call(backups[4], use_light_meta=False),
-    ]
+    window_context.backup_layout.reload_backup.assert_called_once_with(
+        newest, use_light_meta=False
+    )
 
 
 def _make_backup(data_copied: bool, parts: list[PartMetadata]) -> MagicMock:

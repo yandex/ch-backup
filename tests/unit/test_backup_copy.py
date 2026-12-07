@@ -112,11 +112,7 @@ class FakeEngine:
     def download_data(self, remote_path: str) -> bytes:
         return self._store.data[(self._id, remote_path)]
 
-    def path_exists(self, remote_path: str, is_dir: bool = False) -> bool:
-        if is_dir:
-            return any(
-                path.startswith(remote_path.rstrip("/") + "/") for path in self._objects
-            )
+    def path_exists(self, remote_path: str) -> bool:
         return remote_path in self._objects
 
     def delete_files(self, remote_paths):
@@ -217,12 +213,10 @@ class FakeLayout:
         return list(dict.fromkeys([*self.backups, *sorted(self.pending)]))
 
     read_cloud_copy_manifest = BackupLayout.read_cloud_copy_manifest
-    get_data_part_files = BackupLayout.get_data_part_files
     get_table_data_files = BackupLayout.get_table_data_files
     check_data_part_files = BackupLayout.check_data_part_files
     # Reuse the production tar/encryption size check with the in-memory storage.
     # pylint: disable=protected-access
-    _get_escaped_if_exists = BackupLayout._get_escaped_if_exists
     _target_part_size = BackupLayout._target_part_size
     # pylint: enable=protected-access
 

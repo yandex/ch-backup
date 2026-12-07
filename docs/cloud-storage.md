@@ -27,8 +27,10 @@ Persisting fingerprints prevents destination
 rewrites from replacing source identity. They are not content hashes or authentication.
 
 Equal source data can require different ciphertext. Restore uses one configured key,
-so reuse also requires complete matching encryption descriptors.
-The [`copy.deduplication_start_time` cutoff](../README.md#copying-backups-to-another-storage) applies only to local parts.
+so reusing cloud parts requires complete matching encryption descriptors.
+For local parts, copy accepts a missing key identifier. After a key rotation,
+a legacy part may require the old key at restore. Set `copy.deduplication_start_time`
+after the rotation to exclude older local owners. [Copy settings](../README.md#copying-backups-to-another-storage)
 
 ## Restore a part under its requested name
 
