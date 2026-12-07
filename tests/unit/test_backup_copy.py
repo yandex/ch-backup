@@ -2529,15 +2529,6 @@ def test_unreadable_target_dependency_uses_source_data(
                 ctx.copy(["child"], report=report)
             assert not ctx.target_layout.uploaded
             return
-        if not full_cloud:
-            with pytest.raises(ClickhouseBackupError, match="Copy failed"):
-                ctx.copy(["child"], keep_going=True, report=report)
-            assert (
-                report.backups[0].errors[0]["message"]
-                == "StorageError: invalid target full metadata"
-            )
-            assert not ctx.target_layout.uploaded
-            return
         assert ctx.copy(["child"], keep_going=True, report=report) == (["child"], [])
     assert ctx.target_layout.backups["child"].state == BackupState.CREATED
     assert ctx.target_layout.backups["child"].get_parts()[0].link is None

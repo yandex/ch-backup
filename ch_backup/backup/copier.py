@@ -858,7 +858,11 @@ class BackupCopier:
             return entries
         if previous is None:
             if isinstance(item, Exception):
-                raise item
+                if not self._keep_going or target.name in self._existing_targets:
+                    raise item
+                self._require_empty_prefix(self._target_storage, root)
+                if all(isinstance(ref, Exception) for ref in refs):
+                    return entries
             raise ClickhouseBackupError(
                 f"Cannot replace referenced parts of backup {target.name} without its metadata"
             )
