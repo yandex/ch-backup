@@ -20,7 +20,6 @@ Feature: Lock
     When we acquire zookeeper lock on zookeeper01 with path /ch_backup/zk_flock_path
     And we create clickhouse01 clickhouse backup
     """
-    name: schemaonly
     schema_only: true
     """
     And we release zookeeper lock on zookeeper01 with path /ch_backup/zk_flock_path
@@ -60,7 +59,6 @@ Feature: Lock
     When we acquire zookeeper lock on zookeeper01 with path /ch_backup/zk_flock_path
     And we can't create clickhouse01 clickhouse backup
     """
-    name: schemaonly
     schema_only: true
     """
     And we release zookeeper lock on zookeeper01 with path /ch_backup/zk_flock_path

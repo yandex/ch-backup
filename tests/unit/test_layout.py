@@ -36,7 +36,6 @@ from ch_backup.exceptions import ClickhouseBackupError, StorageError
 from ch_backup.storage.async_pipeline import pipeline_executor
 from ch_backup.storage.async_pipeline.base_pipeline.exec_pool import ThreadExecPool
 from ch_backup.storage.engine.s3 import S3RetryingError
-from ch_backup.storage.temporary_disk_index import TemporaryDiskIndex
 
 
 def test_disk_archive_uses_the_member_layout() -> None:
@@ -598,11 +597,7 @@ class TestCloudStorageDataDeletion:
             lambda remote_paths, **_: objects.difference_update(remote_paths)
         )
 
-        verified = TemporaryDiskIndex()
-        for key in objects:
-            if key.startswith("ch_backup/my-backup/"):
-                verified.put(key, b"")
-        layout.delete_backup("my-backup", MagicMock(), verified=verified)
+        layout.delete_backup("my-backup", MagicMock())
 
         assert objects == {
             "ch_backup/my_backup/disks/s3/table.tar",
@@ -618,12 +613,9 @@ class TestCloudStorageDataDeletion:
 
         data = "ch_backup/my-backup/cloud_storage/object"
         archive = "ch_backup/my-backup/disks/object"
-        verified = TemporaryDiskIndex()
-        for key in (data, archive):
-            verified.put(key, b"")
-        layout.delete_backup_cloud_files("my-backup", verified=verified)
+        layout.delete_backup_cloud_files("my-backup")
 
-        assert delete_files.call_args_list == [call([data]), call([archive])]
+        delete_files.assert_called_once_with([data, archive])
 
 
 def test_prefix_delete_keeps_light_metadata_until_retry_succeeds() -> None:

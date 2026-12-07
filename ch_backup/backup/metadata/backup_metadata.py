@@ -126,7 +126,6 @@ class BackupMetadata:
         self.cloud_storage: CloudStorageMetadata = CloudStorageMetadata()
         # Location of the storage the backup was copied from (for backups created by "copy" command).
         self.copied_from: dict | None = None
-        self.prior_copy_sources: list[dict] = []
         self.files_manifest: dict | None = None
         self.copy_reencrypted = False
         self.copy_encryption: dict[str, Any] | None = None
@@ -212,8 +211,6 @@ class BackupMetadata:
                 meta["copy"]["reencrypted"] = self.copy_reencrypted
             if self.files_manifest is not None:
                 meta["copy"]["files_manifest"] = self.files_manifest
-            if self.prior_copy_sources:
-                meta["copy"]["prior_sources"] = self.prior_copy_sources
             if self.copy_updated_at:
                 meta["copy"]["updated_at"] = self._format_time(self.copy_updated_at)
         data_skipped_tables, incomplete_tables = self.count_skipped_data_tables()
@@ -429,7 +426,6 @@ class BackupMetadata:
             backup.copied_from = meta.get("copied_from")
             backup.copy_scopes = {}
             copy_meta = meta.get("copy") or {}
-            backup.prior_copy_sources = copy_meta.get("prior_sources", [])
             backup.copy_encryption = copy_meta.get("encryption")
             backup.copy_reencrypted = copy_meta.get("reencrypted", False)
             backup.files_manifest = copy_meta.get("files_manifest")

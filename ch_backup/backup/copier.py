@@ -410,23 +410,14 @@ class BackupCopier:
             and CopyScope.CLOUD_STORAGE in self._scopes
         ):
             storage, prefix = self._get_target_cloud_storage()
-            roots = [
-                (self._storage, self._config["backup"]["path_root"]),
-                (self._target_storage, self._target_config["backup"]["path_root"]),
-            ]
-            for source in _copy_source_roots(backup):
-                roots.append(
-                    (
-                        {"type": self._storage["type"], "credentials": source},
-                        source["path_root"],
-                    )
+            backup_root = _key(self._target_config["backup"]["path_root"]).rstrip("/")
+            if same_storage(storage, self._target_storage) and prefixes_overlap(
+                prefix, backup_root
+            ):
+                raise ConfigurationError(
+                    "External cloud storage path must not overlap backup.path_root "
+                    "in the target backup bucket"
                 )
-            for backup_storage, path_root in roots:
-                if _locations_overlap(storage, prefix, backup_storage, path_root):
-                    raise ConfigurationError(
-                        "External cloud storage path must not overlap backup.path_root "
-                        "in the source or target backup bucket"
-                    )
 
     def _get_target_backup_names(
         self, results: dict[str, BackupCopyResult], selected_names: set[str]
@@ -1385,8 +1376,6 @@ class BackupCopier:
     def _validate_destinations(self, backup: BackupMetadata, plan: _CopyPlan) -> None:
         """Check the entire plan before publishing metadata or copying any objects."""
         prefixes = self._target_prefixes(backup, plan)
-        if len(prefixes) == 2:
-            self._validate_cloud_destination(backup)
         for _, prefix in prefixes:
             _validate_relative_key(_key(prefix).rstrip("/"))
 
@@ -1480,12 +1469,6 @@ class BackupCopier:
                 "bucket": self._storage["credentials"]["bucket"],
                 "path_root": self._config["backup"]["path_root"],
             }
-            if backup.cloud_storage.requires_source_bucket:
-                target_meta.prior_copy_sources = [
-                    source
-                    for source in _copy_source_roots(backup)
-                    if source != target_meta.copied_from
-                ]
         target_meta.state = BackupState.CREATING
         target_meta.exception = None
         return target_meta
@@ -4053,13 +4036,6 @@ def _cloud_storage_object_paths(
 
     _validate_relative_key(relative_key)
     return src_path, relative_key
-
-
-def _copy_source_roots(backup: BackupMetadata) -> Iterator[dict]:
-    """Yield the recorded backup locations without copying credentials."""
-    for source in (backup.copied_from, *backup.prior_copy_sources):
-        if source:
-            yield {key: source[key] for key in ("endpoint_url", "bucket", "path_root")}
 
 
 def _locations_overlap(

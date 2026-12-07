@@ -178,7 +178,6 @@ class CloudStorageBackup:
 
     name: str
     cloud_storage: CloudStorageMetadata
-    table_archives: frozenset[str] = frozenset()
 
     def get_sanitized_name(self) -> str:
         """Return the directory name ClickHouse uses for frozen cloud data."""

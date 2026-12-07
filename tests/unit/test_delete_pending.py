@@ -1,7 +1,6 @@
 """Deletion intent survives missing manifests and failed cleanup attempts."""
 
 import json
-from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -19,10 +18,8 @@ from ch_backup.cli import (
     purge_command,
 )
 from ch_backup.exceptions import StorageError
-from tests.unit.test_backup_copy import _object_storage_metadata
 from tests.unit.test_disks import BACKUP_DISK_CLICKHOUSE_CONFIG, _make_temporary_disks
 from tests.unit.test_layout import fallback_context_fixture
-from tests.unit.test_restore_pipeline import tar_files
 
 
 def clean_pending(layout, retained):
@@ -118,7 +115,7 @@ def test_marker_survives_cleanup_failure_and_is_deleted_last(marker_storage):
     layout, storage, objects = marker_storage
     layout.save_delete_pending("old", "missing_metadata", ["new"])
     objects["ch_backup/old/data.bin"] = "data"
-    storage.wait.side_effect = [RuntimeError("delete failed"), None, None]
+    storage.wait.side_effect = [RuntimeError("delete failed"), None]
     with pytest.raises(StorageError):
         layout.delete_backup("old", MagicMock())
     storage.delete_files.assert_called_once_with(
@@ -244,9 +241,6 @@ def pending_context_fixture():
         for key in remote_paths:
             objects.pop(key.lstrip("/"), None)
 
-    storage.download_file.side_effect = lambda key, target, **_: Path(
-        target
-    ).write_bytes(objects[key])
     storage.list_dir.side_effect = list_dir
     storage.delete_files.side_effect = delete_files
     return backup, layout, storage, objects
@@ -308,25 +302,13 @@ def test_pending_policy_requires_distributed_writer_lock(pending_context):
     storage.delete_files.assert_not_called()
 
 
-def _store_cloud_object(layout, objects, backup, key):
-    """Store an embedded object and the disk archive that identifies it."""
-    backup.cloud_storage = CloudStorageMetadata(
-        data_copied=True, disks=["disk"], compression=False, encryption=False
-    )
-    layout.upload_backup_metadata(backup)
-    root = layout.get_backup_path(backup.name)
-    objects[f"{root}/disks/disk.tar"] = tar_files(
-        {"part/data.bin": _object_storage_metadata((key, 4))}
-    )
-    objects[f"{root}/cloud_storage/disk/{key}"] = b"data"
-
-
 def test_cloud_cleanup_removes_payload_only_after_links_disappear(
     pending_context,
 ):
     """A retained reference protects the entire cloud group until a fresh empty scan."""
     backup, layout, _, objects = pending_context
-    _store_cloud_object(layout, objects, layout.get_backup("old"), "shared")
+    objects["ch_backup/old/cloud_storage/disk/shared"] = "data"
+    objects["ch_backup/old/disks/disk.tar"] = "metadata"
     layout.save_delete_pending("old", "missing_metadata")
     backup.delete("old", False)
     assert "ch_backup/old/cloud_storage/disk/shared" in objects
@@ -480,10 +462,7 @@ def test_batch_reads_retained_full_once_for_all_pending_backups(pending_context)
         for call in storage.download_data.call_args_list
         if call.args[0].endswith("backup_struct.json")
     ]
-    assert sorted(full_reads) == [
-        "ch_backup/new/backup_struct.json",
-        "ch_backup/old/backup_struct.json",
-    ]
+    assert full_reads == ["ch_backup/new/backup_struct.json"]
     assert layout.get_delete_pending("old")["referenced_by"] == ["new"]
     assert layout.get_delete_pending("another") is None
 
@@ -495,11 +474,9 @@ def test_cloud_cleanup_retry_keeps_intent_and_deletes_payload_once(
     """A failed cleanup keeps the deletion intent until all data is gone."""
     _, layout, storage, objects = pending_context
     cloud = f"{layout.get_backup_path(name)}/cloud_storage/disk/object"
-    _store_cloud_object(
-        layout, objects, BackupMetadata(name, "2", "26.6", "%Y-%m-%d"), "object"
-    )
+    objects[cloud] = "data"
     layout.save_delete_pending(name, "missing_metadata")
-    storage.wait.side_effect = [RuntimeError("delete failed"), None, None]
+    storage.wait.side_effect = [RuntimeError("delete failed"), None]
     with pytest.raises(StorageError):
         layout.clean_pending_backup(name, {}, set())
     assert layout.get_delete_pending(name) is not None

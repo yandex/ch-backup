@@ -10,7 +10,7 @@ from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Sequence, cast
-from unittest.mock import ANY, MagicMock, Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 import requests
@@ -315,7 +315,7 @@ def test_delete_removes_cloud_storage_data_that_is_not_referenced():
     """
     layout = _delete_backup_with_cloud_storage(referenced_parts=["all_2_2_0"])
 
-    layout.delete_backup_cloud_files.assert_called_once_with("backup", verified=None)
+    layout.delete_backup_cloud_files.assert_called_once_with("backup")
 
 
 def _create_backup_next_to(existing_name: str, name: str) -> None:
@@ -374,9 +374,7 @@ def _mock_backup_reads_with_broken_target(context, *readable_backups):
 
     def read_backup_metadata(backup_name, use_light_meta=False, **_):
         if backup_name == "broken" and use_light_meta:
-            raise StorageError("Unreadable light metadata of broken") from ValueError(
-                "Invalid metadata"
-            )
+            raise StorageError("Unreadable light metadata of broken")
         return next(
             (
                 backup_metadata
@@ -420,7 +418,6 @@ def _backup_with_context(
     context = Mock()
     context.config = {"force_non_replicated": False}
     context.backup_layout.get_pending_deletions.return_value = {}
-    context.backup_layout.get_cloud_copy_locations.return_value = []
     context.backup_layout.clean_pending_backup.return_value = True
     context.lock_conf = {"zk_flock": True}
     context.backup_meta.get_database.return_value = Database(
@@ -681,7 +678,7 @@ def _purge(
         patch.object(
             ClickhouseBackup,
             "_execute_backup_deletion",
-            side_effect=lambda meta, _refs, _metadata_is_light, _cloud_cleanup, **_: (
+            side_effect=lambda meta, _refs, _metadata_is_light, _cloud_cleanup: (
                 meta.name,
                 None,
             ),
@@ -901,7 +898,7 @@ def test_partial_copy_keeps_references(partial_copy: Mock, operation: str) -> No
             assert backup.delete("owner", purge_partial=True) == ("owner", None)
 
     delete.assert_called_once_with(
-        owner, {"db": {"table": {"p"}}}, False, _CloudCleanupPlan(), verified=ANY
+        owner, {"db": {"table": {"p"}}}, False, _CloudCleanupPlan()
     )
 
 
@@ -934,9 +931,7 @@ def test_partial_copy_can_be_deleted_explicitly(
     ) as delete:
         backup.delete("partial", purge_partial=purge_partial)
 
-    delete.assert_called_once_with(
-        partial_copy, {}, False, _CloudCleanupPlan(), verified=ANY
-    )
+    delete.assert_called_once_with(partial_copy, {}, False, _CloudCleanupPlan())
 
 
 @pytest.mark.parametrize("state", [BackupState.CREATING, BackupState.FAILED])
@@ -1082,7 +1077,7 @@ def test_delete_unreadable_backup_without_references() -> None:
     assert msg and "Frozen data was kept" in msg
     context.backup_layout.save_delete_pending.assert_called_once()
     context.backup_layout.clean_pending_backup.assert_called_once_with(
-        "broken", {}, set(), verified=ANY
+        "broken", {}, set()
     )
     context.ch_ctl.system_unfreeze.assert_not_called()
     context.backup_layout.upload_backup_metadata.assert_not_called()
