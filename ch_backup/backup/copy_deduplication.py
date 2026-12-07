@@ -81,11 +81,19 @@ def same_local_owner(
     part: PartMetadata,
     stored: PartMetadata,
 ) -> bool:
-    """Check that the referenced physical part keeps its contents, format and key."""
-    encryption = previous.local_part_encryption(part)
-    return encryption == target.local_part_encryption(stored) and _part_key(
-        part
-    ) == _part_key(stored)
+    """Match the physical part and reject conflicting keys recorded by a referrer."""
+    before = previous.local_part_encryption(part)
+    after = target.local_part_encryption(stored)
+    if part.link:
+        return (
+            (before is None or after is None or before == after)
+            and part.checksum == stored.checksum
+            and part.size == stored.size
+            and part.tarball == stored.tarball
+            and part.encrypted == stored.encrypted
+            and sorted(part.files) == sorted(stored.files)
+        )
+    return before == after and _part_key(part) == _part_key(stored)
 
 
 def _local_parts(backup: BackupMetadata) -> PartsByTable:

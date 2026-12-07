@@ -125,17 +125,19 @@ class FakeEngine:
 
     def create_multipart_download(self, path: str) -> BytesIO:
         """Open the stored fixture bytes for reading."""
+        if not self.path_exists(path):
+            raise StorageError(f"Missing object {path}")
         return BytesIO(self.download_data(path))
 
     def download_part(
-        self, stream: BytesIO, size: int, *, range_len: int
+        self, download_id: BytesIO, part_len: int, *, range_len: int
     ) -> bytes | None:
         """Read the next chunk of an object."""
-        return stream.read(min(size, range_len)) or None
+        return download_id.read(min(part_len, range_len)) or None
 
-    def complete_multipart_download(self, stream: BytesIO) -> None:
+    def complete_multipart_download(self, download_id: BytesIO) -> None:
         """Close the fixture download."""
-        stream.close()
+        download_id.close()
 
     def try_copy_object(
         self, source_bucket: str, source_path: str, remote_path: str
@@ -510,27 +512,37 @@ def _with_files(ctx: CopyTestContext, backup_name: str, files: dict[str, int]) -
         ctx.src_objects[f"ch_backup/{backup_name}/{path}"] = size
 
 
-@pytest.mark.parametrize("changed", [False, True])
-def test_retry_preserves_referenced_legacy_archive(changed):
-    """A live reference retains identical bytes even if a new source TAR has the same size."""
-    part = "all_1_1_0"
-    manifest = _backup("a", parts={part: _part()}).dump()
-    manifest["meta"].pop("local_data_encryption", None)
-    owner = BackupMetadata.load(manifest)
-    previous = copy.deepcopy(owner)
-    previous.state = BackupState.FAILED
-    previous.copy_scopes[CopyScope.FILES] = CopyScopeStatus.COMPLETED
-    child = _backup("child", parts={part: _part(link="a")})
-    ctx = CopyTestContext([owner], [previous, child])
-    ctx.target_config["copy"]["server_side_copy_mode"] = "disabled"
+_LINKED_PART = "all_1_1_0"
+_LINKED_TAR = f"data/db1/t1/{_LINKED_PART}/{_LINKED_PART}.tar"
+
+
+def _linked_retry(*, listed=True):
+    """Make a failed owner with one child pointing at the physical archive."""
+    parts = {_LINKED_PART: _part()} if listed else {}
+    previous = _backup("a", state=BackupState.FAILED, parts=copy.deepcopy(parts))
+    if listed:
+        previous.copy_scopes[CopyScope.FILES] = CopyScopeStatus.COMPLETED
+    child = _backup("child", parts={_LINKED_PART: _part(link="a")})
+    return CopyTestContext([_backup("a", parts=parts)], [previous, child])
+
+
+@pytest.mark.parametrize(
+    ("listed", "source_bytes"),
+    [(True, b"old"), (True, b"new"), (False, b"new")],
+    ids=["identical-legacy", "changed-legacy", "orphan-data"],
+)
+def test_retry_preserves_referenced_legacy_archive(listed, source_bytes):
+    """A live reference protects the stored bytes even if its owner omits the part."""
+    ctx = _linked_retry(listed=listed)
+    if listed:
+        ctx.target_config["copy"]["server_side_copy_mode"] = "disabled"
     ctx.target_layout.store = ctx.store
-    archive = f"data/db1/t1/{part}/{part}.tar"
     target = ctx.store.engine(ctx.target_config["storage"])
-    target.upload_data(b"old", f"ch_backup_copy/a/{archive}")
+    target.upload_data(b"old", f"ch_backup_copy/a/{_LINKED_TAR}")
     ctx.store.engine(ctx.config["storage"]).upload_data(
-        b"new" if changed else b"old", f"ch_backup/a/{archive}"
+        source_bytes, f"ch_backup/a/{_LINKED_TAR}"
     )
-    if changed:
+    if source_bytes != b"old":
         with pytest.raises(
             ClickhouseBackupError, match="Cannot replace referenced part"
         ):
@@ -540,26 +552,20 @@ def test_retry_preserves_referenced_legacy_archive(changed):
         ctx.copy(["a"], scopes=["files"])
         assert ctx.target_layout.backups["a"].state == BackupState.CREATED
     assert ctx.target_layout.backups["child"].get_parts()[0].link == "a"
-    assert target.download_data(f"ch_backup_copy/a/{archive}") == b"old"
+    assert target.download_data(f"ch_backup_copy/a/{_LINKED_TAR}") == b"old"
 
 
 def test_retry_rejects_relinking_a_referenced_owner():
     """A larger retry window cannot turn an already referenced physical owner into a link."""
-    part = "all_1_1_0"
-    owner = _backup("a", parts={part: _part()})
-    candidate = _backup("other", parts={part: _part()})
-    previous = copy.deepcopy(owner)
-    previous.state = BackupState.FAILED
-    previous.copy_scopes[CopyScope.FILES] = CopyScopeStatus.COMPLETED
-    child = _backup("child", parts={part: _part(link="a")})
-    ctx = CopyTestContext([owner], [candidate, previous, child])
+    ctx = _linked_retry()
+    owner = ctx.layout.backups["a"]
+    ctx.target_layout.backups["other"] = _backup("other", parts={_LINKED_PART: _part()})
     ctx.target_config["copy"]["deduplication_age_limit"] = {"days": 7}
-    path = f"data/db1/t1/{part}/{part}.tar"
     # pylint: disable-next=protected-access
     size = ctx.target_layout._target_part_size(owner.get_parts()[0], True)  # type: ignore[misc]
-    _with_files(ctx, "a", {path: size})
-    ctx.dst_objects[f"ch_backup_copy/other/{path}"] = size
-    ctx.dst_objects[f"ch_backup_copy/a/{path}"] = size
+    _with_files(ctx, "a", {_LINKED_TAR: size})
+    ctx.dst_objects[f"ch_backup_copy/other/{_LINKED_TAR}"] = size
+    ctx.dst_objects[f"ch_backup_copy/a/{_LINKED_TAR}"] = size
     with (
         patch("ch_backup.backup.copier.utcnow", return_value=owner.start_time),
         pytest.raises(ClickhouseBackupError, match="Cannot replace referenced part"),
@@ -567,24 +573,7 @@ def test_retry_rejects_relinking_a_referenced_owner():
         ctx.copy(["a"], scopes=["files"])
     assert not ctx.target_layout.uploaded
     assert ctx.target_layout.backups["a"].get_parts()[0].link is None
-    assert ctx.dst_objects[f"ch_backup_copy/a/{path}"] == size
-
-
-def test_retry_protects_orphan_data():
-    """A raw file outside the owner's metadata cannot overwrite a live dependent's archive."""
-    name = "all_1_1_0"
-    path = f"data/db1/t1/{name}/{name}.tar"
-    child = _backup("child", parts={name: _part(link="a")})
-    ctx = CopyTestContext(
-        [_backup("a")], [_backup("a", state=BackupState.FAILED), child]
-    )
-    ctx.store.engine(ctx.config["storage"]).upload_data(b"new", f"ch_backup/a/{path}")
-    target = ctx.store.engine(ctx.target_config["storage"])
-    target.upload_data(b"old", f"ch_backup_copy/a/{path}")
-    with pytest.raises(ClickhouseBackupError, match="Cannot replace referenced part"):
-        ctx.copy(["a"], scopes=["files"])
-    assert target.download_data(f"ch_backup_copy/a/{path}") == b"old"
-    assert not ctx.target_layout.uploaded
+    assert ctx.dst_objects[f"ch_backup_copy/a/{_LINKED_TAR}"] == size
 
 
 def test_retry_skips_unrelated_unreadable_metadata():
@@ -609,27 +598,22 @@ def test_retry_skips_unrelated_unreadable_metadata():
 @pytest.mark.parametrize("orphan_prefix", [False, True])
 def test_retry_blocks_referenced_owner_without_metadata(orphan_prefix):
     """An orphaned target prefix with live references cannot be claimed by a new copy."""
-    name = "all_1_1_0"
-    path = f"data/db1/t1/{name}/{name}.tar"
-    child = _backup("child", parts={name: _part(link="a")})
-    ctx = CopyTestContext([_backup("a", parts={name: _part()})], [child])
-    _with_files(ctx, "a", {path: 3})
+    ctx = _linked_retry()
+    del ctx.target_layout.backups["a"]
+    _with_files(ctx, "a", {_LINKED_TAR: 3})
     target = ctx.store.engine(ctx.target_config["storage"])
     if orphan_prefix:
-        target.upload_data(b"old", f"ch_backup_copy/a/{path}")
+        target.upload_data(b"old", f"ch_backup_copy/a/{_LINKED_TAR}")
+    names = ["a", "child"] if orphan_prefix else ["child"]
     with (
-        patch.object(
-            ctx.target_layout,
-            "get_backup_names",
-            return_value=["a", "child"] if orphan_prefix else ["child"],
-        ),
+        patch.object(ctx.target_layout, "get_backup_names", return_value=names),
         pytest.raises(ClickhouseBackupError, match="without its metadata"),
     ):
         ctx.copy(["a"], scopes=["files"])
     if orphan_prefix:
-        assert target.download_data(f"ch_backup_copy/a/{path}") == b"old"
+        assert target.download_data(f"ch_backup_copy/a/{_LINKED_TAR}") == b"old"
     else:
-        assert not target.path_exists(f"ch_backup_copy/a/{path}")
+        assert not target.path_exists(f"ch_backup_copy/a/{_LINKED_TAR}")
     assert not ctx.target_layout.uploaded
 
 

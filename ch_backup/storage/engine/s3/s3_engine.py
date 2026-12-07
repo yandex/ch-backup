@@ -2,6 +2,7 @@
 S3 storage engine.
 """
 
+import base64
 import os
 import time
 from tempfile import TemporaryFile
@@ -431,6 +432,23 @@ class S3StorageEngine(PipeLineCompatibleStorageEngine, metaclass=S3RetryMeta):
         return self._s3_client.head_object(
             Bucket=self._s3_bucket_name, Key=remote_path
         )["ContentLength"]
+
+    def get_full_sha256(self, remote_path: str, expected_size: int) -> bytes | None:
+        """Read a full-object SHA-256; older SDKs expose its type only in HTTP headers."""
+        head = self._s3_client.head_object(
+            Bucket=self._s3_bucket_name, Key=remote_path, ChecksumMode="ENABLED"
+        )
+        headers = head["ResponseMetadata"]["HTTPHeaders"]
+        if (
+            head["ContentLength"] != expected_size
+            or headers.get("x-amz-checksum-type") != "FULL_OBJECT"
+        ):
+            return None
+        try:
+            raw = base64.b64decode(head.get("ChecksumSHA256") or "", validate=True)
+        except ValueError:
+            return None
+        return raw if len(raw) == 32 else None
 
     def get_client(self):
         """

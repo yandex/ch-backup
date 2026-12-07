@@ -580,6 +580,15 @@ class BackupMetadata:
 
         return parts
 
+    def iter_local_parts(self) -> Iterator[PartMetadata]:
+        """Yield local parts in manifest order without sorting or collecting them."""
+        for db_name, database in self._databases.items():
+            for table_name, table in database["tables"].items():
+                for name, raw in table["parts"].items():
+                    part = PartMetadata.load(db_name, table_name, name, raw)
+                    if part.disk_name not in self.cloud_storage.disks:
+                        yield part
+
     def get_detached_parts(self) -> Sequence[DetachedPartMetadata]:
         """Get detached data parts of all tables."""
         parts: list[DetachedPartMetadata] = []
