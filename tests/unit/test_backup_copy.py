@@ -527,21 +527,35 @@ def _linked_retry(*, listed=True):
 
 
 @pytest.mark.parametrize(
-    ("listed", "source_bytes"),
-    [(True, b"old"), (True, b"new"), (False, b"new")],
-    ids=["identical-legacy", "changed-legacy", "orphan-data"],
+    ("listed", "source_bytes", "journaled"),
+    [
+        (True, b"old", False),
+        (True, b"new", False),
+        (False, b"new", False),
+        (True, b"new", True),
+    ],
+    ids=["identical-legacy", "changed-legacy", "orphan-data", "changed-after-journal"],
 )
-def test_retry_preserves_referenced_legacy_archive(listed, source_bytes):
+def test_retry_preserves_referenced_legacy_archive(listed, source_bytes, journaled):
     """A live reference protects the stored bytes even if its owner omits the part."""
     ctx = _linked_retry(listed=listed)
     if listed:
         ctx.target_config["copy"]["server_side_copy_mode"] = "disabled"
     ctx.target_layout.store = ctx.store
-    target = ctx.store.engine(ctx.target_config["storage"])
-    target.upload_data(b"old", f"ch_backup_copy/a/{_LINKED_TAR}")
-    ctx.store.engine(ctx.config["storage"]).upload_data(
-        source_bytes, f"ch_backup/a/{_LINKED_TAR}"
+    src, dst = ctx.config["storage"], ctx.target_config["storage"]
+    source_path, target_path = (
+        f"ch_backup/a/{_LINKED_TAR}",
+        f"ch_backup_copy/a/{_LINKED_TAR}",
     )
+    target = ctx.store.engine(dst)
+    ctx.store.engine(src).upload_data(source_bytes, source_path)
+    if journaled:
+        target.upload_data(source_bytes, target_path)
+        journal = CopyContext(target, "ch_backup_copy/a", ctx.layout.backups["a"])
+        size = len(source_bytes)
+        journal.record(CopyEntry(src, dst, source_path, target_path, size, size))
+        journal.flush(force=True)
+    target.upload_data(b"old", target_path)
     if source_bytes != b"old":
         with pytest.raises(
             ClickhouseBackupError, match="Cannot replace referenced part"
@@ -549,10 +563,13 @@ def test_retry_preserves_referenced_legacy_archive(listed, source_bytes):
             ctx.copy(["a"], scopes=["files"])
         assert not ctx.target_layout.uploaded
     else:
-        ctx.copy(["a"], scopes=["files"])
+        report = CopyReport()
+        ctx.copy(["a"], scopes=["files"], report=report)
         assert ctx.target_layout.backups["a"].state == BackupState.CREATED
+        assert report.backups[0].objects_skipped == 1
+        assert not ctx.target_layout.copied
     assert ctx.target_layout.backups["child"].get_parts()[0].link == "a"
-    assert target.download_data(f"ch_backup_copy/a/{_LINKED_TAR}") == b"old"
+    assert target.download_data(target_path) == b"old"
 
 
 def test_retry_rejects_relinking_a_referenced_owner():
@@ -563,9 +580,14 @@ def test_retry_rejects_relinking_a_referenced_owner():
     ctx.target_config["copy"]["deduplication_age_limit"] = {"days": 7}
     # pylint: disable-next=protected-access
     size = ctx.target_layout._target_part_size(owner.get_parts()[0], True)  # type: ignore[misc]
-    _with_files(ctx, "a", {_LINKED_TAR: size})
+    ctx.target_layout.store = ctx.store
+    target = ctx.store.engine(ctx.target_config["storage"])
+    path = f"ch_backup_copy/a/{_LINKED_TAR}"
+    target.upload_data(b"a" * size, path)
+    ctx.store.engine(ctx.config["storage"]).upload_data(
+        b"b" * size, f"ch_backup/a/{_LINKED_TAR}"
+    )
     ctx.dst_objects[f"ch_backup_copy/other/{_LINKED_TAR}"] = size
-    ctx.dst_objects[f"ch_backup_copy/a/{_LINKED_TAR}"] = size
     with (
         patch("ch_backup.backup.copier.utcnow", return_value=owner.start_time),
         pytest.raises(ClickhouseBackupError, match="Cannot replace referenced part"),
@@ -573,7 +595,8 @@ def test_retry_rejects_relinking_a_referenced_owner():
         ctx.copy(["a"], scopes=["files"])
     assert not ctx.target_layout.uploaded
     assert ctx.target_layout.backups["a"].get_parts()[0].link is None
-    assert ctx.dst_objects[f"ch_backup_copy/a/{_LINKED_TAR}"] == size
+    assert target.download_data(path) == b"a" * size
+    assert not ctx.store.probes and not ctx.target_layout.copied
 
 
 def test_retry_skips_unrelated_unreadable_metadata():

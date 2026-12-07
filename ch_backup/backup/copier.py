@@ -939,7 +939,13 @@ class BackupCopier:
             ]
             if unreadable is None and not directories:
                 return True
-            if unreadable is not None and (entry.encrypt or entry.decrypt):
+            assert self._copy_context is not None
+            recorded = self._copy_context.is_recorded(entry)
+            if (
+                unreadable is not None
+                and (entry.encrypt or entry.decrypt)
+                and not (self._copy_config["resume"] and recorded)
+            ):
                 raise unreadable
             if not self._same_copy_content(entry):
                 if unreadable is not None:
@@ -955,8 +961,8 @@ class BackupCopier:
                 raise ClickhouseBackupError(
                     f"Cannot replace referenced part at {entry.dst_path}"
                 )
-            assert self._copy_context is not None
-            self._copy_context.record(entry)
+            if not recorded:
+                self._copy_context.record(entry)
             return False
 
         return entries.filtered(pending)
@@ -1418,12 +1424,11 @@ class BackupCopier:
         """
         files = plan[CopyScope.FILES].entries
         cloud_entries = plan[CopyScope.CLOUD_STORAGE].entries
-        self._leave_out_confirmed_objects(backup, plan, result)
-        remaining = plan[CopyScope.FILES].entries
         plan[CopyScope.FILES].entries = self._pending_local_retry(
-            backup, previous_meta, pending_meta, remaining
+            backup, previous_meta, pending_meta, files
         )
-        result.objects_skipped += len(remaining) - len(plan[CopyScope.FILES].entries)
+        result.objects_skipped = len(files) - len(plan[CopyScope.FILES].entries)
+        self._leave_out_confirmed_objects(backup, plan, result)
         if backup.cloud_storage.enabled:
             self._target_layout.claim_cloud_storage(backup.name)
         statuses = self._scope_statuses(backup.name, plan, previous)
