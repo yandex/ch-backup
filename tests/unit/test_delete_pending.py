@@ -10,7 +10,12 @@ from click.testing import CliRunner
 from ch_backup.backup.deduplication import (
     collect_dedup_references_for_batch_backup_deletion,
 )
-from ch_backup.backup.metadata import BackupMetadata, CloudStorageMetadata, PartMetadata
+from ch_backup.backup.metadata import (
+    BackupMetadata,
+    BackupState,
+    CloudStorageMetadata,
+    PartMetadata,
+)
 from ch_backup.backup.metadata.cloud_storage_metadata import CloudStorageBackup
 from ch_backup.cli import (
     adopt_cloud_storage_command,
@@ -18,7 +23,9 @@ from ch_backup.cli import (
     list_command,
     purge_command,
 )
-from ch_backup.exceptions import StorageError
+from ch_backup.exceptions import InvalidBackupStruct, StorageError
+from ch_backup.storage.metadata_archive import spool_metadata
+from tests.unit.test_backup_copy import _object_storage_metadata
 from tests.unit.test_disks import BACKUP_DISK_CLICKHOUSE_CONFIG, _make_temporary_disks
 from tests.unit.test_layout import fallback_context_fixture
 
@@ -522,6 +529,96 @@ def test_cloud_cleanup_retry_keeps_intent_and_deletes_payload_once(
     ]
     assert deleted.count(cloud) == 1
     assert deleted[-1] == f"ch_backup/{name}/delete_pending.json"
+
+
+@pytest.fixture(name="referenced_legacy_cloud")
+def referenced_legacy_cloud_fixture(pending_context):
+    """The child uses one local part from an original backup that also stored S3 data."""
+    manager, layout, storage, objects = pending_context
+    owner = layout.get_backup("old")
+    owner.state = BackupState.FAILED
+    owner.cloud_storage = CloudStorageMetadata(
+        disks=["s3"], compression=False, data_copied=True
+    )
+    layout.upload_backup_metadata(owner)
+    archive = "ch_backup/old/disks/s3/db/table.tar"
+    objects[archive] = "disk metadata"
+    layout.save_delete_pending("target", "metadata_unavailable")
+    return manager, layout, storage, objects, archive
+
+
+def test_purge_partial_finishes_target_and_keeps_shared_parts(
+    referenced_legacy_cloud,
+):
+    manager, layout, _, objects, archive = referenced_legacy_cloud
+    assert manager.delete("target", purge_partial=True)[0] == "target"
+    assert layout.get_delete_pending("target") is None
+    assert archive not in objects
+    assert "ch_backup/old/data/db/table/all_1_1_0/data.bin" in objects
+    assert "ch_backup/old/data/db/table/all_2_2_0/data.bin" not in objects
+    assert layout.get_backup("old").state == BackupState.PARTIALLY_DELETED
+    assert layout.get_backup("new").state == BackupState.CREATED
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "cloud_storage_info.json",
+        "disks/s3/db/other.tar",
+        "cloud_storage/s3/foreign",
+    ],
+)
+def test_unverified_cloud_files_stop_the_batch(referenced_legacy_cloud, key):
+    manager, layout, _, objects, _ = referenced_legacy_cloud
+    objects[f"ch_backup/old/{key}"] = "{}"
+    before = objects.copy()
+    with patch.object(
+        layout,
+        "download_cloud_storage_metadata_archive",
+        side_effect=lambda *_: spool_metadata([]),
+    ):
+        with pytest.raises(StorageError, match="not owned"):
+            manager.delete("target", purge_partial=True)
+    assert objects == before
+
+
+@pytest.mark.parametrize("has_archive", [True, False])
+def test_missing_referenced_part_stops_the_batch(referenced_legacy_cloud, has_archive):
+    manager, layout, _, objects, archive = referenced_legacy_cloud
+    if not has_archive:
+        del objects[archive]
+    owner = layout.get_backup("old")
+    part = owner.find_part("db", "table", "all_1_1_0")
+    owner.remove_parts(owner.get_table("db", "table"), [part])
+    layout.upload_backup_metadata(owner)
+    before = objects.copy()
+    with pytest.raises(InvalidBackupStruct, match="Referenced part db.table/all_1_1_0"):
+        manager.delete("target", purge_partial=True)
+    assert objects == before
+
+
+def test_partial_deletion_keeps_legacy_archive_on_blob_failure(
+    referenced_legacy_cloud,
+):
+    manager, layout, storage, objects, archive = referenced_legacy_cloud
+    blob = "ch_backup/old/cloud_storage/s3/object"
+    objects[blob] = "payload"
+    storage.wait.side_effect = RuntimeError("interrupted")
+    with patch.object(
+        layout,
+        "download_cloud_storage_metadata_archive",
+        return_value=spool_metadata(
+            [("db/table/data.bin", _object_storage_metadata(("object", 1)))]
+        ),
+    ):
+        with pytest.raises(StorageError, match="async operations"):
+            manager.delete("old", purge_partial=False)
+    assert blob not in objects
+    assert archive in objects
+    storage.wait.side_effect = None
+    manager.delete("old", purge_partial=False)
+    assert archive not in objects
+    assert "ch_backup/old/data/db/table/all_1_1_0/data.bin" in objects
 
 
 @pytest.fixture(name="legacy_cloud")

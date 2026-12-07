@@ -95,6 +95,7 @@ def test_external_cleanup_checkpoint_survives_interrupted_archive_removal(
         )
         c.records[child.name] = child.dump_json()
     c.records[c.meta.name] = c.meta.dump_json()
+    c.layout.cloud_storage_owned = MagicMock(return_value=True)
     interrupted = BaseException("archive removal interrupted")
 
     def remove_archives_and_interrupt(*_, **_kwargs):
