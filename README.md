@@ -936,3 +936,4 @@ Unknown original/copy provenance prevents automatic UNFREEZE.
 
 New cloud backups store restore settings in `cloud_storage_info.json`.
 Dependent cloud restore/copy requires readable manifests or the descriptor.
+Partial deletion keeps cloud files while other backups still reference cloud parts.

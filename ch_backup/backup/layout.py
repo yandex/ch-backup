@@ -1964,6 +1964,17 @@ class BackupLayout:
         self.wait()
         return False
 
+    def prepare_cloud_file_deletion(
+        self, backup: BackupMetadata, references: Iterable[tuple[str, str, str]]
+    ) -> Callable[[], None]:
+        """Check retained parts before scheduling deletion of the backup's cloud files."""
+        for database, table, name in references:
+            if backup.find_part(database, table, name) is None:
+                raise InvalidBackupStruct(
+                    f"Referenced part {database}.{table}/{name} is missing from {backup.name}"
+                )
+        return partial(self.delete_backup_cloud_files, backup.name)
+
     def delete_backup_cloud_files(self, backup_name: str) -> None:
         """Remove disk-metadata archives and payload held in backup storage.
 
