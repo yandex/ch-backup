@@ -934,18 +934,6 @@ access. `delete BACKUP`, `delete BACKUP --purge-partial` and `purge` retry clean
 without the flag; purge retries even without retention. The marker is deleted last.
 Unknown original/copy provenance prevents automatic UNFREEZE.
 
-New cloud backups record restore settings in `cloud_storage_info.json` and claim
-an empty prefix with `.cloud_storage_owner.json`. Restore and copy of dependent
-backups require readable manifests or the descriptor.
-
-`delete` and `purge` can verify an original legacy backup with an alphanumeric
-name and no descriptor or owner marker. Its full manifest must identify every
-cloud archive, and each copied blob must appear in an archive for its disk.
+New cloud backups store restore settings in `cloud_storage_info.json`.
+Dependent cloud restore/copy requires readable manifests or the descriptor.
 Partial deletion keeps cloud files while other backups still reference cloud parts.
-
-Writers require an owner marker for nonempty cloud prefixes. Before adoption, use
-storage history to verify exclusive ownership of the entire sanitized prefix.
-Enable the shared `lock.zk_flock` and run
-`ch-backup adopt-cloud-storage BACKUP --confirm-owner`. Adoption requires readable
-full cloud metadata and records ownership without changing payload. Conflicting
-names, metadata or owner claims block adoption.

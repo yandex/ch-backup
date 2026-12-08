@@ -316,6 +316,10 @@ class StorageLoader:
             remote_path, recursive=recursive, absolute=absolute
         )
 
+    def prefix_has_files(self, remote_path: str) -> bool:
+        """Check whether the directory contains any stored files."""
+        return self._get_engine().prefix_has_files(remote_path)
+
     def path_exists(self, remote_path: str, is_dir: bool = False) -> bool:
         """
         Check whether a remote path exists or not.
