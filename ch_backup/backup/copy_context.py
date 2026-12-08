@@ -118,7 +118,6 @@ class CopyContext:
         self._path = os.path.join(
             backup_path, COPY_CONTEXT_DIR, _fingerprint(backup)
         ).lstrip("/")
-        self._journal_path = self._path
         self._run_id = f"{time.strftime('%Y%m%dT%H%M%S')}-{uuid.uuid4().hex[:8]}"
         self._index = 0
         self._flush_size = flush_size
@@ -135,32 +134,6 @@ class CopyContext:
         """Check that records of previous runs were read."""
         return bool(self._recorded)
 
-    def select_local_journal(
-        self, target: BackupMetadata, previous: BackupMetadata | None, *, occupied: bool
-    ) -> str | None:
-        """Start a fresh journal when stored files may belong to another representation."""
-        journal_id = previous.copy_journal_id if previous else None
-        if (previous is None and occupied) or (
-            previous is not None
-            and (
-                previous.local_data_encryption != target.local_data_encryption
-                or previous.files_are_plaintext() != target.files_are_plaintext()
-            )
-        ):
-            journal_id = uuid.uuid4().hex
-        identity: list[int | str] = []
-        if target.local_data_encryption is not None and self._backup_encryption is None:
-            identity.extend(
-                target.local_data_encryption[k]
-                for k in ("version", "type", "chunk_size", "key_id")
-            )
-        if journal_id is not None:
-            identity.append(journal_id)
-        if identity:
-            digest = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
-            self._journal_path = os.path.join(self._path, digest)
-        return journal_id
-
     def load(self) -> None:
         """Read records of previous runs, skipping files that cannot be read."""
         paths = TemporaryDiskIndex()
@@ -168,10 +141,10 @@ class CopyContext:
             continuation = None
             while True:
                 page, continuation = self._engine.read_listing_page(
-                    self._journal_path, continuation
+                    self._path, continuation
                 )
                 for path, _ in page:
-                    if os.path.dirname(path) == self._journal_path:
+                    if os.path.dirname(path) == self._path:
                         paths.put(path, b"")
                 if continuation is None:
                     break
@@ -181,7 +154,7 @@ class CopyContext:
         position = 0
         while batch := paths.read_batch(after=position, limit=128):
             for position, path, _ in batch:
-                if os.path.dirname(path) != self._journal_path or not path.endswith(
+                if os.path.dirname(path) != self._path or not path.endswith(
                     ".jsonl.gz"
                 ):
                     continue
@@ -359,7 +332,7 @@ class CopyContext:
         while self._buffer:
             self._index += 1
             path = os.path.join(
-                self._journal_path, f"{self._run_id}-{self._index:08d}.jsonl.gz"
+                self._path, f"{self._run_id}-{self._index:08d}.jsonl.gz"
             )
             self._flushed_at = time.monotonic()
             self._flushed_size = len(self._buffer)

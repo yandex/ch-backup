@@ -10,7 +10,7 @@ from ch_backup.backup.cloud_storage_decryption import (
 )
 from ch_backup.backup.metadata import BackupMetadata
 from ch_backup.config import DEFAULT_CONFIG
-from ch_backup.encryption import get_cloud_storage_data_encryption_metadata
+from ch_backup.encryption import build_data_encryption_identity
 from ch_backup.exceptions import ConfigurationError
 from ch_backup.storage.object_copy import make_storage_config
 from tests.unit.test_backup_copy import _object_storage_metadata
@@ -121,7 +121,7 @@ def test_decryption_credentials_for_external_payload(location, allowed, expected
     )
     config["encryption"]["key"] = "a" * 32
     owner = BackupMetadata("export", "2", "26.3", "%Y-%m-%d")
-    owner.cloud_storage.data_encryption = get_cloud_storage_data_encryption_metadata(
+    owner.cloud_storage.data_encryption = build_data_encryption_identity(
         config["encryption"]
     )
     disk = {
@@ -150,7 +150,7 @@ def test_decryption_separates_owners_and_disks_and_cleans_only_allocations(mode)
     config["encryption"]["key"] = "a" * 32
     root = "restore-temp" if mode == "configured" else None
     config["restore"]["cloud_storage"]["decryption_staging"]["path"] = root
-    encryption = get_cloud_storage_data_encryption_metadata(config["encryption"])
+    encryption = build_data_encryption_identity(config["encryption"])
     sources = []
     for name, disk_name in [
         ("owner/a", "s3"),

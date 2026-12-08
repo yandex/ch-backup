@@ -49,8 +49,8 @@ from ch_backup.clickhouse.models import Database, Table
 from ch_backup.clickhouse.part_checksums import CLICKHOUSE_BINARY
 from ch_backup.config import Config, as_datetime
 from ch_backup.encryption import (
-    get_cloud_storage_data_encryption_metadata,
-    local_data_encryption_metadata,
+    build_data_encryption_identity,
+    read_local_data_encryption,
     validate_cloud_storage_data_encryption_config,
     validate_export_encryption,
 )
@@ -300,9 +300,7 @@ class ClickhouseBackup:
         encryption = self._config["encryption"]
         if self._context.backup_meta.encrypted and encryption.get("key"):
             self._context.backup_meta.local_data_encryption = (
-                local_data_encryption_metadata(
-                    get_cloud_storage_data_encryption_metadata(encryption)
-                )
+                read_local_data_encryption(build_data_encryption_identity(encryption))
             )
 
         skip_lock = self._check_schema_only_backup_skip_lock(sources)

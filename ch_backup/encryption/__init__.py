@@ -23,7 +23,7 @@ CLOUD_STORAGE_DATA_ENCRYPTION_VERSION = 1
 _CLOUD_STORAGE_DATA_KEY_ID_CONTEXT = b"ch-backup cloud data key id"
 
 
-def local_data_encryption_metadata(data: Any) -> dict | None:
+def read_local_data_encryption(data: Any) -> dict | None:
     """Read the public identity of a known local encryption format."""
     if not isinstance(data, dict) or data.get("type") != "nacl":
         return None
@@ -70,8 +70,8 @@ def get_cloud_storage_data_encryption_config(config: Config | dict) -> dict:
     return result
 
 
-def get_cloud_storage_data_encryption_metadata(config: dict) -> dict[str, Any]:
-    """Return the non-secret identity of the cloud data encryption format and key."""
+def build_data_encryption_identity(config: dict) -> dict[str, Any]:
+    """Build the public identity of the encryption format and key."""
     key_id = hmac.new(
         config["key"].encode("utf-8"),
         _CLOUD_STORAGE_DATA_KEY_ID_CONTEXT,
@@ -87,7 +87,7 @@ def get_cloud_storage_data_encryption_metadata(config: dict) -> dict[str, Any]:
 
 def _encryption_mismatch(config: dict, metadata: Mapping[str, Any]) -> str | None:
     """Return the first encryption setting that differs from the recorded identity."""
-    expected = get_cloud_storage_data_encryption_metadata(config)
+    expected = build_data_encryption_identity(config)
     for field in ("version", "type", "chunk_size"):
         if metadata.get(field) != expected[field]:
             return field

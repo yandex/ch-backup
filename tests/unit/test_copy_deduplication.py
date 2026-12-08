@@ -560,7 +560,10 @@ def test_legacy_link_does_not_read_stored_archives():
     ctx.layout.backups["owner"] = owner
 
     with patch.object(
-        FakeEngine, "create_multipart_download", side_effect=AssertionError("TAR read")
+        FakeEngine,
+        "create_multipart_download",
+        side_effect=AssertionError("TAR read"),
+        create=True,
     ):
         ctx.copy(["new"])
     assert ctx.target_layout.backups["new"].get_parts()[0].link == "owner"

@@ -8,7 +8,7 @@ import hashlib
 import json
 import os
 import sqlite3
-from contextlib import ExitStack, closing, contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from functools import partial
@@ -16,8 +16,6 @@ from itertools import groupby
 from pathlib import PurePosixPath
 from tarfile import BLOCKSIZE
 from typing import Callable, Iterator, Literal, NamedTuple, Sequence
-
-from botocore.exceptions import BotoCoreError, ClientError
 
 from ch_backup import logging
 from ch_backup.backup.checker_archive import cloud_part_member, cloud_table_paths
@@ -90,9 +88,9 @@ from ch_backup.clickhouse.object_storage_metadata import (
 )
 from ch_backup.config import Config, as_datetime
 from ch_backup.encryption import (
+    build_data_encryption_identity,
     calc_encrypted_size_from_config,
     get_cloud_storage_data_encryption_config,
-    get_cloud_storage_data_encryption_metadata,
     get_encryption,
     get_encryption_class,
 )
@@ -282,7 +280,6 @@ class BackupCopier:
         self._engines: dict[tuple, PipeLineCompatibleStorageEngine] = {}
         # Metadata of backups in target storage used to resolve deduplication links.
         self._target_backups: dict[str, BackupMetadata | None] = {}
-        self._existing_targets: set[str] = set()
         self._target_table_files: StoredFiles = {}
         # Files of backups in source storage used to resolve deduplication links.
         self._source_backup_files: dict[str, TemporaryDiskIndex] = {}
@@ -430,9 +427,7 @@ class BackupCopier:
         names = {}
         candidates = []
         readable_names = []
-        target_names = self._target_layout.get_backup_names()
-        self._existing_targets = set(target_names)
-        for name in target_names:
+        for name in self._target_layout.get_backup_names():
             if self._target_layout.get_delete_pending(name) is not None:
                 names[sanitize_backup_name(name)] = name
             else:
@@ -618,7 +613,7 @@ class BackupCopier:
             raise ConfigurationError(
                 "Cloud data encryption must use target encryption settings"
             )
-        self._target_encryption = get_cloud_storage_data_encryption_metadata(target)
+        self._target_encryption = build_data_encryption_identity(target)
         self._source_encryption = None
         if CopyScope.FILES in self._scopes:
             if (
@@ -727,9 +722,7 @@ class BackupCopier:
         for disk_name in backup.cloud_storage.disks:
             _validate_relative_key(disk_name)
         target_data_encryption = (
-            get_cloud_storage_data_encryption_metadata(
-                self._cloud_storage_data_encryption
-            )
+            build_data_encryption_identity(self._cloud_storage_data_encryption)
             if self._cloud_storage_data_encryption and backup.cloud_storage.enabled
             else backup.cloud_storage.data_encryption
         )
@@ -778,21 +771,15 @@ class BackupCopier:
             data_encryption=target_data_encryption,
             backup_encryption=pending_meta.copy_encryption,
         )
-        previous = dict(target_backup.copy_scopes) if target_backup else {}
-        plan, target_meta = self._plan_and_validate_copy_scopes(
-            backup, pending_meta, previous, result
-        )
-        pending_meta.copy_journal_id = target_meta.copy_journal_id = (
-            self._copy_context.select_local_journal(
-                pending_meta,
-                target_backup,
-                occupied=backup.name in self._existing_targets,
-            )
-        )
         if target_backup and (
             self._copy_config["resume"] or set(CopyScope) - set(self._scopes)
         ):
             self._copy_context.load()
+
+        previous = dict(target_backup.copy_scopes) if target_backup else {}
+        plan, target_meta = self._plan_and_validate_copy_scopes(
+            backup, pending_meta, previous, result
+        )
 
         if backup.cloud_storage.enabled:
             result.cloud_parts_reused = sum(
@@ -870,9 +857,7 @@ class BackupCopier:
                     f"Cannot export detached S3 part {part.database}.{part.table}/{part.disk_name}/{part.name}"
                 )
         if self._source_encryption is not None:
-            source_identity = get_cloud_storage_data_encryption_metadata(
-                self._source_encryption
-            )
+            source_identity = build_data_encryption_identity(self._source_encryption)
             if (
                 backup.copy_encryption
                 and backup.copy_encryption.get("target") != source_identity
@@ -1228,7 +1213,7 @@ class BackupCopier:
             self._target_layout.claim_cloud_storage(backup.name)
         files = plan[CopyScope.FILES].entries
         cloud_entries = plan[CopyScope.CLOUD_STORAGE].entries
-        self._leave_out_confirmed_objects(pending_meta, plan, result)
+        self._leave_out_confirmed_objects(backup, plan, result)
         statuses = self._scope_statuses(backup.name, plan, previous)
         if (
             self._reencrypt
@@ -2249,51 +2234,6 @@ class BackupCopier:
             if self._reencrypt:
                 self._check_export_part_size(physical_part, part_dir, sizes)
             target_meta.unlink_part(part)
-
-    def _confirmed_bytes_match(self, entry: CopyEntry) -> bool:
-        """Check a legacy resume record against the current source and target bytes."""
-        if self._server_side_copy_mode == ServerSideCopyMode.STRICT:
-            return False
-        objects = (
-            (self._engine(entry.dst_storage), _key(entry.dst_path)),
-            (self._engine(entry.src_storage), _key(entry.src_path)),
-        )
-        try:
-            with ExitStack() as stack:
-                readers = []
-                for engine, path in objects:
-                    _validate_relative_key(path)
-                    handle = engine.create_multipart_download(path)
-                    stack.callback(engine.complete_multipart_download, handle)
-                    readers.append(
-                        partial(
-                            engine.download_part,
-                            handle,
-                            1024 * 1024,
-                            range_len=8 * 1024 * 1024,
-                        )
-                    )
-                while True:
-                    left, right = (read() for read in readers)
-                    if left != right:
-                        return False
-                    if left is None:
-                        return True
-        except (
-            StorageError,
-            S3RetryingError,
-            OSError,
-            BotoCoreError,
-            ClientError,
-        ) as exc:
-            if is_broken_executor(exc):
-                raise
-            logging.warning(
-                "Cannot verify resume record for {} ({})",
-                entry.dst_path,
-                type(exc).__name__,
-            )
-        return False
 
     @staticmethod
     def _materialized_part_key(part: PartMetadata, backup: BackupMetadata) -> tuple:
@@ -3708,10 +3648,7 @@ class BackupCopier:
         return None
 
     def _leave_out_confirmed_objects(
-        self,
-        backup: BackupMetadata,
-        plan: _CopyPlan,
-        result: BackupCopyResult,
+        self, backup: BackupMetadata, plan: _CopyPlan, result: BackupCopyResult
     ) -> None:
         """
         Leave out objects of each scope copied by previous runs.
@@ -3727,9 +3664,7 @@ class BackupCopier:
             return
         listing = self._list_target_objects(backup, plan)
 
-        def pending(
-            entry: CopyEntry, *, check_bytes: bool, sizes: TemporaryDiskIndex = listing
-        ) -> bool:
+        def pending(entry: CopyEntry, sizes: TemporaryDiskIndex = listing) -> bool:
             """Keep objects unless both their target size and journal record match."""
             blob = sizes.get(
                 json.dumps([storage_id(entry.dst_storage), _key(entry.dst_path)])
@@ -3738,29 +3673,12 @@ class BackupCopier:
                 blob is None
                 or int(blob) != entry.dst_size
                 or not context.is_recorded(entry)
-                or (
-                    check_bytes
-                    and (
-                        entry.encrypt
-                        or entry.decrypt
-                        or not self._confirmed_bytes_match(entry)
-                    )
-                )
             )
 
         for scope, scope_plan in plan.items():
             if scope in self._scopes and not self._copy_config["resume"]:
                 continue
-            check_bytes = (
-                scope == CopyScope.FILES
-                and scope in self._scopes
-                and backup.local_data_encryption is None
-                and backup.copy_encryption is None
-                and not backup.files_are_plaintext()
-            )
-            scope_plan.entries = scope_plan.entries.filtered(
-                partial(pending, check_bytes=check_bytes)
-            )
+            scope_plan.entries = scope_plan.entries.filtered(pending)
             scope_plan.rewritten_cloud_storage_metadata = [
                 _RewrittenTarball(path, files)
                 for path, files in scope_plan.rewritten_cloud_storage_metadata

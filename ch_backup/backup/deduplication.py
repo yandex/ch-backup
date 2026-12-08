@@ -20,8 +20,8 @@ from ch_backup.backup_context import BackupContext
 from ch_backup.clickhouse.models import Database, FrozenPart, Table
 from ch_backup.config import as_datetime
 from ch_backup.encryption import (
-    get_cloud_storage_data_encryption_metadata,
-    local_data_encryption_metadata,
+    build_data_encryption_identity,
+    read_local_data_encryption,
 )
 from ch_backup.exceptions import StorageError, is_broken_executor
 from ch_backup.storage.engine.s3 import S3RetryingError
@@ -167,7 +167,7 @@ def collect_dedup_info(
             encryption = context.config_root["encryption"]
             if not encryption.get("key") or (
                 backup.copy_encryption.get("target")
-                != get_cloud_storage_data_encryption_metadata(encryption)
+                != build_data_encryption_identity(encryption)
             ):
                 continue
         dedup_backups.append(backup)
@@ -199,9 +199,7 @@ def _local_read_key(context: BackupContext) -> dict | None:
         return context.backup_meta.local_data_encryption
     encryption = context.config_root["encryption"]
     if isinstance(key := encryption.get("key"), str) and key:
-        return local_data_encryption_metadata(
-            get_cloud_storage_data_encryption_metadata(encryption)
-        )
+        return read_local_data_encryption(build_data_encryption_identity(encryption))
     return None
 
 

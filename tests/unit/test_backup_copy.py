@@ -10,7 +10,6 @@ import json
 import os
 from concurrent.futures import BrokenExecutor
 from functools import partial
-from io import BytesIO
 from pathlib import Path
 from typing import Any, Callable
 from unittest.mock import MagicMock, call, patch
@@ -35,7 +34,7 @@ from ch_backup.backup.metadata.cloud_storage_metadata import (
 )
 from ch_backup.config import DEFAULT_CONFIG
 from ch_backup.encryption import (
-    get_cloud_storage_data_encryption_metadata,
+    build_data_encryption_identity,
     get_encryption_class,
 )
 from ch_backup.exceptions import (
@@ -122,22 +121,6 @@ class FakeEngine:
     def delete_file(self, remote_path: str) -> None:
         self._objects.pop(remote_path, None)
         self._store.data.pop((self._id, remote_path), None)
-
-    def create_multipart_download(self, path: str) -> BytesIO:
-        """Open the stored fixture bytes for reading."""
-        if path not in self._objects:
-            raise FileNotFoundError(path)
-        return BytesIO(self.download_data(path))
-
-    def download_part(
-        self, stream: BytesIO, size: int, *, range_len: int
-    ) -> bytes | None:
-        """Read the next chunk of an object."""
-        return stream.read(min(size, range_len)) or None
-
-    def complete_multipart_download(self, stream: BytesIO) -> None:
-        """Close the fixture download."""
-        stream.close()
 
     def try_copy_object(
         self, source_bucket: str, source_path: str, remote_path: str
@@ -418,7 +401,7 @@ def _backup(
                 "labels": {},
                 **(
                     {
-                        "local_data_encryption": get_cloud_storage_data_encryption_metadata(
+                        "local_data_encryption": build_data_encryption_identity(
                             {**DEFAULT_CONFIG["encryption"], "key": local_key}
                         )
                     }
@@ -766,7 +749,7 @@ def test_copy_skips_created_backup_with_different_data_encryption(
 ) -> None:
     ctx = _cloud_storage_context()
     target = copy.deepcopy(ctx.layout.backups["b1"])
-    target.cloud_storage.data_encryption = get_cloud_storage_data_encryption_metadata(
+    target.cloud_storage.data_encryption = build_data_encryption_identity(
         {
             "type": "nacl",
             "key": "x" * 32,
@@ -4745,10 +4728,10 @@ def test_completed_copy_accepts_missing_source_identity():
     assert not ctx.target_layout.uploaded
 
 
-def _interrupted_schema_copy(*, encrypted=True):
+def _interrupted_schema_copy():
     """Leave a confirmed first file and interrupt the second file of an ordinary copy."""
     backup = _backup("a", local_key=None)
-    backup.encrypted = encrypted
+    backup.encrypted = False
     ctx = CopyTestContext([backup])
     ctx.target_layout.store = ctx.store
     ctx.target_config["copy"]["server_side_copy_mode"] = "disabled"
@@ -4762,21 +4745,6 @@ def _interrupted_schema_copy(*, encrypted=True):
         ctx.copy(["a"])
     ctx.target_layout.object_errors.clear()
     return ctx
-
-
-@pytest.mark.parametrize("changed", [True, False])
-def test_legacy_resume_checks_confirmed_schema_bytes(changed):
-    """Skip a confirmed legacy schema only while its full stored representation matches."""
-    ctx = _interrupted_schema_copy()
-    if changed:
-        source = ctx.store.engine(ctx.config["storage"])
-        source.upload_data(b"new", "ch_backup/a/metadata/a.tar")
-    report = CopyReport()
-    ctx.copy(["a"], report=report)
-    assert report.backups[0].objects_skipped == (0 if changed else 1)
-    assert ctx.store.engine(ctx.target_config["storage"]).download_data(
-        "ch_backup_copy/a/metadata/a.tar"
-    ) == (b"new" if changed else b"old")
 
 
 def test_source_owner_read_failures_are_reported():
@@ -4807,22 +4775,6 @@ def test_source_owner_read_failures_are_reported():
         == "StorageError: source owner unavailable"
     )
     assert ctx.target_layout.backups["child"].state == BackupState.FAILED
-
-
-def test_legacy_resume_retries_inconclusive_comparison():
-    """An unavailable optional GET falls back to copying both remaining objects."""
-    ctx = _interrupted_schema_copy()
-    with patch.object(
-        FakeEngine,
-        "create_multipart_download",
-        side_effect=StorageError("comparison unavailable"),
-    ):
-        ctx.copy(["a"], keep_going=True)
-    dst = ctx.store.engine(ctx.target_config["storage"])
-    assert [
-        dst.download_data(f"ch_backup_copy/a/metadata/{filename}.tar")
-        for filename in ("a", "b")
-    ] == [b"old", b"two"]
 
 
 def test_invalid_local_key_descriptor_is_rejected():
@@ -4870,7 +4822,7 @@ def test_keyless_copy_materializes_a_part_with_unreadable_legacy_owner():
 @pytest.mark.parametrize("mode", ["disabled", "strict"])
 def test_plaintext_resume_writes_only_the_missing_file(mode, monkeypatch):
     """Reuse plaintext confirmations without reading file contents during planning."""
-    ctx = _interrupted_schema_copy(encrypted=False)
+    ctx = _interrupted_schema_copy()
     ctx.target_config["copy"]["server_side_copy_mode"] = mode
     source = ctx.store.engine(ctx.config["storage"])
     target = ctx.store.engine(ctx.target_config["storage"])
@@ -4886,6 +4838,7 @@ def test_plaintext_resume_writes_only_the_missing_file(mode, monkeypatch):
         FakeEngine,
         "create_multipart_download",
         side_effect=AssertionError("unexpected payload read"),
+        create=True,
     ):
         ctx.copy(["a"], report=report)
     assert (report.backups[0].objects_copied, report.backups[0].objects_skipped) == (
@@ -4896,22 +4849,3 @@ def test_plaintext_resume_writes_only_the_missing_file(mode, monkeypatch):
         target.download_data(f"ch_backup_copy/a/metadata/{name}.tar")
         for name in ("a", "b")
     ] == [b"old", b"two"]
-
-
-def test_plaintext_retry_cannot_reuse_old_ciphertext_confirmation():
-    """Keep earlier same-size ciphertext out of two interrupted plaintext retries."""
-    ctx = _interrupted_schema_copy()
-    source = ctx.store.engine(ctx.config["storage"])
-    target = ctx.store.engine(ctx.target_config["storage"])
-    first = "ch_backup/a/metadata/a.tar"
-    ctx.layout.backups["a"].encrypted = False
-    source.upload_data(b"new", first)
-    ctx.target_layout.object_errors = {first: StorageError("interrupted")}
-    with pytest.raises(StorageError, match="interrupted"):
-        ctx.copy(["a"])
-    ctx.target_layout.backups["a"] = BackupMetadata.load(
-        ctx.target_layout.backups["a"].dump()
-    )
-    ctx.target_layout.object_errors.clear()
-    ctx.copy(["a"])
-    assert target.download_data("ch_backup_copy/a/metadata/a.tar") == b"new"
