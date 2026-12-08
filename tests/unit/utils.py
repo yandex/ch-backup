@@ -2,6 +2,7 @@
 Testing utilities.
 """
 
+import json
 from collections import defaultdict
 from datetime import timedelta
 
@@ -71,6 +72,18 @@ def parametrize(*tests):
         argvalues.append(test_argvalues)
 
     return pytest.mark.parametrize(ids=ids, argnames=argnames, argvalues=argvalues)
+
+
+def set_manifest_states(objects: dict, name: str, *, light: str, full: str) -> None:
+    """Set the stored state strings independently in the two test manifests."""
+    for filename, state in (
+        ("backup_light_struct.json", light),
+        ("backup_struct.json", full),
+    ):
+        key = f"ch_backup/{name}/{filename}"
+        manifest = json.loads(objects[key])
+        manifest["meta"]["state"] = state
+        objects[key] = json.dumps(manifest)
 
 
 def backup_metadata(

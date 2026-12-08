@@ -214,9 +214,7 @@ class Storage:
 
         Old backups store disk metadata of all tables of a disk in one tarball.
         """
-        disks_path = os.path.join(
-            self.layout.get_cloud_storage_path(meta.name), "disks"
-        )
+        disks_path = os.path.join(self.layout.get_backup_path(meta.name), "disks")
         self.layout.upload_cloud_storage_metadata_files(
             meta,
             (

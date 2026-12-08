@@ -11,7 +11,6 @@ from functools import partial
 from types import TracebackType
 from typing import Any, Callable, Iterator, Sequence
 
-from kazoo.client import KazooClient
 from kazoo.exceptions import KazooException, LockTimeout
 from kazoo.hosts import collect_hosts
 from kazoo.protocol.paths import normpath
@@ -22,17 +21,13 @@ from ch_backup.zookeeper.zookeeper import ZookeeperClient, ZookeeperCTL
 
 
 @contextmanager
-def storage_locks(
-    configs: Sequence[Config], operation: str, *, target: Config | None = None
-) -> Iterator[Callable[[], bool] | None]:
+def storage_locks(configs: Sequence[Config], operation: str) -> Iterator[None]:
     """Acquire each configured lock once, in a stable order across storage pairs.
 
     These are the same advisory locks used by delete/purge. ZooKeeper lock identity
     depends on the ensemble and path, not the storage credentials or caller identity.
-    File locks are exclusive across writers on the same host. For a target with a
-    ZooKeeper lock, yield a check that its acquiring session is still connected.
+    File locks are exclusive across writers on the same host.
     """
-    target_key = None
     resources: dict[tuple, tuple[dict, dict | None]] = {}
     for config in configs:
         lock_conf, zk_conf = config["lock"], config["zookeeper"]
@@ -48,20 +43,13 @@ def storage_locks(
             )
             zk_key = ("zk", tuple(sorted(hosts)), path)
             resources.setdefault(zk_key, ({**lock_conf, "flock": False}, zk_conf))
-            if config is target:
-                target_key = zk_key
 
     with ExitStack() as stack:
-        target_lock_held = None
         for key in sorted(resources):
             lock_conf, zk_conf = resources[key]
             zk_ctl = ZookeeperCTL(zk_conf) if zk_conf else None
-            lock = stack.enter_context(
-                LockManager(lock_conf, zk_ctl)(operation=operation)
-            )
-            if key == target_key:
-                target_lock_held = lock.holds_zk_lock
-        yield target_lock_held
+            stack.enter_context(LockManager(lock_conf, zk_ctl)(operation=operation))
+        yield
 
 
 class LockManager:
@@ -76,6 +64,7 @@ class LockManager:
     _process_zk_lockfile_path: str
     _exit_stack: ExitStack
     _lock_id: str
+    _exitcode: int | None
     _logger: Any
 
     def __init__(self, lock_conf: dict, zk_ctl: ZookeeperCTL | None) -> None:
@@ -86,20 +75,10 @@ class LockManager:
         self._process_lockfile_path = str(lock_conf.get("flock_path"))
         self._process_zk_lockfile_path = str(lock_conf.get("zk_flock_path"))
         self._zk_client: ZookeeperClient | None = zk_ctl.zk_client if zk_ctl else None
-        self._held_zk_session: tuple[KazooClient, int] | None = None
-        self._exitcode = lock_conf.get("exitcode")
         self._distributed = zk_ctl is None
         self._disabled = False
         self._lock_timeout = lock_conf.get("lock_timeout")
         self._logger = logging.getLogger("ch-backup").patch(self._log_message)
-
-    def holds_zk_lock(self) -> bool:
-        """Check locally whether the session that acquired this lock is still active."""
-        if self._held_zk_session is None:
-            return False
-        client, session_id = self._held_zk_session
-        current = client.client_id
-        return current is not None and current[0] == session_id
 
     def _log_message(self, record: dict) -> None:
         """
@@ -113,6 +92,9 @@ class LockManager:
         """
         self._distributed = distributed
         self._disabled = disabled
+        self._exitcode = self._lock_conf.get("exitcode")
+        if operation == "RESTORE" and not self._exitcode:
+            self._exitcode = 1
         self._lock_id = f"{operation}/{socket.getfqdn()}"
         return self
 
@@ -149,7 +131,6 @@ class LockManager:
             self._logger.debug("Lock is disabled on exit.")
             return
 
-        self._held_zk_session = None
         self._exit_stack.__exit__(exc_type, exc_inst, exc_tb)
 
         self._logger.debug("Exiting lock.")
@@ -189,7 +170,6 @@ class LockManager:
             if not client.exists(self._process_zk_lockfile_path):
                 client.create(self._process_zk_lockfile_path, makepath=True)
             lock = client.Lock(self._process_zk_lockfile_path, identifier=self._lock_id)
-            session = client.client_id
             try:
                 # Kazoo returns False when its connection retry deadline expires.
                 if not lock.acquire(blocking=True, timeout=self._lock_timeout):
@@ -208,7 +188,5 @@ class LockManager:
                 sys.exit(self._exitcode)
             # Release the lock before closing its session, even on cleanup errors.
             stack.push(partial(self._release_resource, lock.release))
-            if session is not None:
-                self._held_zk_session = (client, session[0])
         else:
             raise RuntimeError("ZK flock enabled, but zookeeper is not configured")

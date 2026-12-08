@@ -13,6 +13,7 @@ import pytest
 from click import Group
 from click.testing import CliRunner
 
+from ch_backup.backup.deduplication import collect_dedup_info
 from ch_backup.backup.layout import (
     BackupLayout,
     CloudArchiveTables,
@@ -27,15 +28,17 @@ from ch_backup.backup.metadata import (
 )
 from ch_backup.backup.metadata.cloud_storage_metadata import CloudStorageBackup
 from ch_backup.backup.metadata.table_metadata import TableMetadata
+from ch_backup.backup.sources import BackupSources
 from ch_backup.ch_backup import ClickhouseBackup
 from ch_backup.cli import delete_command
-from ch_backup.clickhouse.models import Disk, Table
+from ch_backup.clickhouse.models import Database, Disk, Table
 from ch_backup.command_context import command_context, get_current_command
-from ch_backup.config import DEFAULT_CONFIG
+from ch_backup.config import DEFAULT_CONFIG, Config
 from ch_backup.exceptions import ClickhouseBackupError, StorageError
 from ch_backup.storage.async_pipeline import pipeline_executor
 from ch_backup.storage.async_pipeline.base_pipeline.exec_pool import ThreadExecPool
 from ch_backup.storage.engine.s3 import S3RetryingError
+from tests.unit.utils import set_manifest_states
 
 
 def test_disk_archive_uses_the_member_layout() -> None:
@@ -529,10 +532,9 @@ class TestCloudStorageMetadataLookup:
         path_exists = layout._storage_loader.path_exists
         return [call.args[0] for call in path_exists.call_args_list]  # type: ignore[attr-defined]
 
-    def test_dashed_backup_name_is_looked_up_under_the_sanitized_path(self):
+    def test_dashed_backup_name_is_looked_up_under_its_own_path(self):
         """
-        Disk metadata is uploaded under the sanitized backup name, so looking it
-        up by the raw name would never find it and deduplication would be lost.
+        Deduplication looks for disk metadata under the public backup name.
         """
         layout = make_layout()
         layout._storage_loader.path_exists.return_value = False  # type: ignore[attr-defined]
@@ -540,8 +542,8 @@ class TestCloudStorageMetadataLookup:
         layout.has_cloud_storage_metadata("my-backup", "db1", "table1", "s3")
 
         assert self._probed_paths(layout) == [
-            "ch_backup/my_backup/disks/s3/db1/table1.tar.gz",
-            "ch_backup/my_backup/disks/s3/db1/table1.tar",
+            "ch_backup/my-backup/disks/s3/db1/table1.tar.gz",
+            "ch_backup/my-backup/disks/s3/db1/table1.tar",
         ]
 
     def test_metadata_is_found_when_stored_uncompressed(self):
@@ -550,7 +552,7 @@ class TestCloudStorageMetadataLookup:
         """
         layout = make_layout()
         layout._storage_loader.path_exists.side_effect = {  # type: ignore[attr-defined]
-            "ch_backup/my_backup/disks/s3/db1/table1.tar": True
+            "ch_backup/my-backup/disks/s3/db1/table1.tar": True
         }.get
 
         assert layout.has_cloud_storage_metadata("my-backup", "db1", "table1", "s3")
@@ -574,7 +576,6 @@ class TestCloudStorageDataDeletion:
     def _make_layout() -> tuple[BackupLayout, MagicMock]:
         """Helper: build a BackupLayout that records paths passed for deletion."""
         layout = make_layout()
-        setattr(layout, "cloud_storage_owned", MagicMock(return_value=True))
         layout._storage_loader.list_dir.side_effect = lambda path, **_kwargs: [  # type: ignore[attr-defined]
             f"{path}/object"
         ]
@@ -582,68 +583,42 @@ class TestCloudStorageDataDeletion:
         setattr(layout, "_delete_files", delete_files)
         return layout, delete_files
 
-    def test_delete_backup_with_dashed_name_deletes_cloud_storage_data(self):
-        """
-        ClickHouse writes cloud storage data under the sanitized backup name, so
-        deleting the backup path alone would leave the data in the bucket.
-        """
-        layout, delete_files = self._make_layout()
+    def test_delete_backup_keeps_a_similarly_named_backup(self):
+        """Whole-backup deletion visits only the selected directory."""
+        layout = make_layout()
+        storage = layout._storage_loader = MagicMock()
+        objects = {
+            "ch_backup/my-backup/disks/s3/table.tar",
+            "ch_backup/my-backup/cloud_storage/s3/data",
+            "ch_backup/my_backup/disks/s3/table.tar",
+            "ch_backup/my_backup/cloud_storage/s3/data",
+        }
+        storage.list_dir.side_effect = lambda path, **_: [
+            key for key in objects if key.startswith(path + "/")
+        ]
+        storage.delete_files.side_effect = (
+            lambda remote_paths, **_: objects.difference_update(remote_paths)
+        )
 
         layout.delete_backup("my-backup", MagicMock())
 
-        assert delete_files.call_args.args[0] == [
-            "ch_backup/my-backup/object",
-            "ch_backup/my_backup/disks/object",
-            "ch_backup/my_backup/cloud_storage/object",
-        ]
-
-    def test_delete_backup_keeps_a_backup_named_as_the_sanitized_path(self):
-        """
-        Names differing only in '-' share the sanitized path, so listing it as a
-        whole would delete metadata and data parts of the other backup.
-        """
-        layout = make_layout()
-        layout._storage_loader.list_dir.side_effect = lambda path, **_kwargs: {  # type: ignore[attr-defined]
-            "ch_backup/my-backup": ["ch_backup/my-backup/backup_struct.json"],
-            "ch_backup/my_backup": [
-                "ch_backup/my_backup/backup_struct.json",
-                "ch_backup/my_backup/data/db/table/part.tar",
-                "ch_backup/my_backup/disks/s3/db/table.tar",
-            ],
-            "ch_backup/my_backup/disks": ["ch_backup/my_backup/disks/s3/db/table.tar"],
-        }.get(
-            path, []
-        )
-        delete_files = MagicMock()
-        setattr(layout, "_delete_files", delete_files)
-
-        with pytest.raises(StorageError, match="not owned"):
-            layout.delete_backup("my-backup", MagicMock())
-        delete_files.assert_not_called()
-
-    def test_delete_backup_without_dashes_deletes_the_path_once(self):
-        """
-        Both names match, the backup path must not be listed twice.
-        """
-        layout, delete_files = self._make_layout()
-
-        layout.delete_backup("20260101T000000", MagicMock())
-
-        assert delete_files.call_args.args[0] == ["ch_backup/20260101T000000/object"]
+        assert objects == {
+            "ch_backup/my_backup/disks/s3/table.tar",
+            "ch_backup/my_backup/cloud_storage/s3/data",
+        }
 
     def test_delete_cloud_storage_data_keeps_the_rest_of_the_backup(self):
         """
         Partially deleted backup keeps data parts shared with newer backups,
-        while its cloud storage data is deleted whole, under both names.
+        while its own cloud storage directories are removed.
         """
         layout, delete_files = self._make_layout()
 
+        data = "ch_backup/my-backup/cloud_storage/object"
+        archive = "ch_backup/my-backup/disks/object"
         layout.delete_backup_cloud_files("my-backup")
 
-        assert delete_files.call_args.args[0] == [
-            "ch_backup/my_backup/disks/object",
-            "ch_backup/my_backup/cloud_storage/object",
-        ]
+        delete_files.assert_called_once_with([data, archive])
 
 
 def test_prefix_delete_keeps_light_metadata_until_retry_succeeds() -> None:
@@ -834,6 +809,88 @@ def fallback_context_fixture():
     context.config = {"retain_count": 1, "retain_time": {}}
     backup.__dict__["_context"] = context
     return backup, layout, storage, objects
+
+
+@pytest.mark.parametrize(
+    "light_state,full_state,reads,parts",
+    [
+        ("created", "created", 1, ["all_1_1_0", "all_2_2_0"]),
+        ("created", "future_status", 1, []),
+        ("future_status", "created", 0, []),
+        ("future_status", "future_status", 0, []),
+    ],
+)
+def test_backup_dedup_checks_physical_owner_once(
+    fallback_context, monkeypatch, *, light_state, full_state, reads, parts
+):
+    """Read the owner's full manifest once and index only parts owned by a known backup."""
+    manager, layout, storage, objects = fallback_context
+    set_manifest_states(objects, "old", light=light_state, full=full_state)
+    set_manifest_states(objects, "new", light="creating", full="creating")
+    summaries = layout.get_backups(use_light_meta=True)
+    context = getattr(manager, "_context")
+    context.config.update(DEFAULT_CONFIG["backup"])
+    context.backup_meta.hostname = summaries[0].hostname
+    context.backup_meta.schema_only = False
+    monkeypatch.setattr(
+        "ch_backup.backup.deduplication.utcnow", lambda: summaries[0].start_time
+    )
+    storage.download_data.reset_mock()
+
+    collect_dedup_info(context, [Database("db", "Atomic", None, None, None)], summaries)
+
+    indexed = [
+        tuple(row.split(",")[2:4])
+        for batch in context.ch_ctl.insert_deduplication_info.call_args_list
+        for row in batch.args[0]
+    ]
+    assert sorted(indexed) == [(f"'{part}'", "'old'") for part in parts]
+    assert (
+        sum(
+            c.args[0] == "ch_backup/old/backup_struct.json"
+            for c in storage.download_data.call_args_list
+        )
+        == reads
+    )
+
+
+@pytest.mark.parametrize(
+    "full_state,recent,expected",
+    [(None, True, "new"), (None, False, "scheduled"), ("future_status", True, "old")],
+)
+def test_min_interval_uses_light_when_full_is_missing(
+    fallback_context, monkeypatch, full_state, recent, expected
+):
+    """Use the selected light timestamp on read failure and skip confirmed unknown states."""
+    fixture_manager, layout, _, objects = fallback_context
+    manager = ClickhouseBackup(Config("/dev/null"))
+    context = getattr(fixture_manager, "_context")
+    manager.__dict__["_context"] = context
+    context.config.update(DEFAULT_CONFIG["backup"], min_interval={"days": 1})
+    context.ch_ctl.get_version.return_value = "26.6"
+    context.ch_ctl.get_udf_query.return_value = {"f": "CREATE FUNCTION f AS x -> x"}
+    newest, older = layout.get_backups(use_light_meta=True)
+    monkeypatch.setattr("ch_backup.ch_backup.utcnow", lambda: newest.start_time)
+    older.end_time = newest.start_time
+    newest.end_time = newest.start_time if recent else None
+    for light in (newest, older):
+        objects[f"ch_backup/{light.name}/backup_light_struct.json"] = light.dump_json(
+            light=True
+        )
+    if full_state is None:
+        del objects["ch_backup/new/backup_struct.json"]
+    else:
+        set_manifest_states(objects, "new", light="created", full=full_state)
+
+    selected, _ = manager.backup(BackupSources.for_backup(udf=True), "scheduled")
+    assert selected == expected
+    assert ("ch_backup/scheduled/backup_struct.json" in objects) == (
+        expected == "scheduled"
+    )
+    if expected == "scheduled":
+        saved = layout.get_backup("scheduled")
+        assert saved is not None and saved.state == BackupState.CREATED
+        assert saved.get_udf() == ["f"]
 
 
 @pytest.mark.parametrize("operation", ["delete", "purge", "cli"])

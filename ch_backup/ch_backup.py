@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from enum import Enum
 from functools import partial
-from typing import Any, Callable, Mapping, Sequence, TypeVar
+from typing import Any, Callable, Mapping, Sequence
 
 import requests
 
@@ -27,6 +27,7 @@ from ch_backup.backup.deduplication import (
     DedupReferences,
     collect_dedup_info,
     collect_dedup_references_for_batch_backup_deletion,
+    iter_part_references,
 )
 from ch_backup.backup.layout import BackupLayout
 from ch_backup.backup.metadata import (
@@ -85,8 +86,6 @@ from ch_backup.storage.object_copy import (
 )
 from ch_backup.util import cached_property, now, utcnow
 from ch_backup.version import get_version
-
-_DeletionResult = TypeVar("_DeletionResult")
 
 
 class CleanZooKeeperMode(str, Enum):
@@ -247,7 +246,7 @@ class ClickhouseBackup:
                 raise ClickhouseBackupError(
                     f"Backup with name {name} conflicts with existing backup "
                     f"{backup_name}: names that differ only in '-' and '_' share "
-                    "the same cloud storage path"
+                    "the same ClickHouse shadow directory"
                 )
 
         logging.info(f"Backup sources: {sources}")
@@ -661,15 +660,6 @@ class ClickhouseBackup:
                 f"Availability check through ClickHouse failed: {error}"
             ) from error
 
-    def adopt_cloud_storage(self, backup_name: str) -> None:
-        """Record operator-confirmed legacy ownership under the shared writer lock."""
-        if self._context.lock_conf.get("zk_flock") is not True:
-            raise StorageError(
-                "Legacy adoption requires lock.zk_flock shared by all writers"
-            )
-        with self._context.locker(operation="ADOPT"):
-            self._context.backup_layout.claim_cloud_storage(backup_name, adopt=True)
-
     def delete(
         self,
         backup_name: str,
@@ -739,8 +729,26 @@ class ClickhouseBackup:
             return results.get(name, (None, None))
 
         with self._context.locker(operation="DELETE"):
-            pending = self._context.backup_layout.get_pending_deletions()
-            return self._run_deletion(delete_selected)
+            layout = self._context.backup_layout
+            pending = layout.get_pending_deletions()
+            unreadable: dict[str, str] = {}
+            backups = layout.get_backups(
+                use_light_meta=True, unreadable=unreadable, strict_inventory=True
+            )
+            try:
+                return delete_selected(backups, unreadable.copy())
+            except StaleBackupState as error:
+                logging.info("Rechecking full backup states before deletion: {}", error)
+                stale = error.summary
+            verified = [
+                (
+                    stale
+                    if backup.name == stale.name
+                    else layout.resolve_backup_state(backup) or backup
+                )
+                for backup in backups
+            ]
+            return delete_selected(verified, unreadable)
 
     def copy(
         self,
@@ -779,15 +787,12 @@ class ClickhouseBackup:
                 target_layout=BackupLayout(target_config),
                 ch_config=self._context.ch_config,
             )
-            with storage_locks(
-                [self._config, target_config], operation="COPY", target=target_config
-            ) as target_lock_held:
+            with storage_locks([self._config, target_config], operation="COPY"):
                 return copier.copy(
                     backup_names,
                     keep_going=keep_going,
                     report=report,
                     command_start=command_start,
-                    target_lock_held=target_lock_held,
                 )
         except BaseException as e:
             if report is not None:
@@ -829,11 +834,15 @@ class ClickhouseBackup:
         retain_time_limit = now() - timedelta(**retain_time) if retain_time else None
         copying_since = self._copying_since()
 
-        def purge_selected(
-            backups: Sequence[BackupMetadata], unreadable: dict[str, str]
-        ) -> tuple[Sequence[str], str | None]:
-            """Apply retention to the current inventory under the writer lock."""
-            remaining = retain_count
+        with self._context.locker(operation="PURGE"):
+            layout = self._context.backup_layout
+            pending = layout.get_pending_deletions()
+            if not has_retention and not pending:
+                return [], "Retain policies are not specified."
+            unreadable: dict[str, str] = {}
+            backups = layout.get_backups(
+                use_light_meta=True, unreadable=unreadable, strict_inventory=True
+            )
             retained_backups: list[BackupMetadata] = []
             deleting_backups: list[BackupMetadata] = []
             if unreadable and (not delete_unreadable or not has_retention):
@@ -844,7 +853,7 @@ class ClickhouseBackup:
                 if not has_retention or not backup.state.is_known:
                     retained_backups.append(backup)
                     continue
-                if remaining is not None and remaining > 0:
+                if retain_count is not None and retain_count > 0:
                     logging.info(
                         "Preserving backup per retain count policy: {}, state {}",
                         backup.name,
@@ -852,7 +861,7 @@ class ClickhouseBackup:
                     )
                     retained_backups.append(backup)
                     if backup.state == BackupState.CREATED or _is_partial_copy(backup):
-                        remaining -= 1
+                        retain_count -= 1
                     continue
 
                 if retain_time_limit and backup.start_time >= retain_time_limit:
@@ -896,14 +905,9 @@ class ClickhouseBackup:
                 unreadable,
                 delete_unreadable,
                 delete_cloud_storage_data,
+                check_state=BackupMetadata.check_state_for_purge,
             )
             return [name for name, (deleted, _) in results.items() if deleted], None
-
-        with self._context.locker(operation="PURGE"):
-            pending = self._context.backup_layout.get_pending_deletions()
-            if not has_retention and not pending:
-                return [], "Retain policies are not specified."
-            return self._run_deletion(purge_selected)
 
     def restore_access_control(self, backup_name: str) -> None:
         """Restore ClickHouse access control metadata."""
@@ -941,32 +945,6 @@ class ClickhouseBackup:
 
         return True
 
-    def _run_deletion(
-        self,
-        execute: Callable[[Sequence[BackupMetadata], dict[str, str]], _DeletionResult],
-    ) -> _DeletionResult:
-        """Replan against the same locked inventory after finding an unknown full state."""
-        layout = self._context.backup_layout
-        unreadable: dict[str, str] = {}
-        backups = layout.get_backups(
-            use_light_meta=True, unreadable=unreadable, strict_inventory=True
-        )
-        try:
-            return execute(backups, unreadable.copy())
-        except StaleBackupState as error:
-            logging.info("Rechecking full backup states before deletion: {}", error)
-            stale = error.summary
-
-        verified = [
-            (
-                stale
-                if backup.name == stale.name
-                else layout.resolve_backup_state(backup) or backup
-            )
-            for backup in backups
-        ]
-        return execute(verified, unreadable)
-
     def _copying_since(self) -> datetime | None:
         """Return the time after which an incomplete copy saved by the copy command is kept."""
         retain_time = self._context.config.get("retain_incomplete_copy_time")
@@ -1001,6 +979,10 @@ class ClickhouseBackup:
         backups_to_delete: Sequence[BackupMetadata],
         dedup_references: dict[str, DedupReferences],
         delete_cloud_storage_data: bool,
+        *,
+        check_state: Callable[
+            [BackupMetadata, BackupMetadata], None
+        ] = BackupMetadata.check_state_for_delete,
     ) -> builtins.list[tuple[BackupMetadata, bool, _CloudCleanupPlan]]:
         """Prepare each backup's deletion before changing any backup in the batch.
 
@@ -1014,8 +996,8 @@ class ClickhouseBackup:
             backup, metadata_is_light = self._load_metadata_for_deletion(
                 light_metadata, references
             )
-            if not backup.state.is_known:
-                raise StaleBackupState(backup)
+            check_state(light_metadata, backup)
+            backup.state.require_known(backup.name)
             cloud_cleanup_action = self._prepare_backup_cloud_cleanup(
                 backup, references, delete_cloud_storage_data
             )
@@ -1077,7 +1059,6 @@ class ClickhouseBackup:
                 self._context.backup_layout.delete_backup(
                     backup.name,
                     lambda: self._system_unfreeze(backup),
-                    full_backup=None if metadata_is_light else backup,
                 )
                 return backup.name, None
 
@@ -1126,6 +1107,10 @@ class ClickhouseBackup:
         unreadable: dict[str, str],
         delete_unreadable: bool,
         delete_cloud_storage_data: bool = False,
+        *,
+        check_state: Callable[
+            [BackupMetadata, BackupMetadata], None
+        ] = BackupMetadata.check_state_for_delete,
     ) -> dict[str, tuple[str | None, str | None]]:
         """Validate all retained references before changing deletion targets or intents."""
         layout = self._context.backup_layout
@@ -1141,12 +1126,9 @@ class ClickhouseBackup:
             except Exception as error:
                 unreadable[backup.name] = self._metadata_failure_reason(error)
             else:
-                if not full.state.is_known:
-                    raise StaleBackupState(full)
+                check_state(backup, full)
                 normal.append(backup)
         if delete_cloud_storage_data and (unreadable or pending):
-            # Pending deletion can recover backup-owned data from its ownership
-            # records, but cannot establish an unreadable copy's external target.
             raise InvalidBackupStruct(
                 "Cannot delete external cloud storage data without readable backup metadata"
             )
@@ -1174,9 +1156,10 @@ class ClickhouseBackup:
             retained_backups_light_meta=retained,
             deleting_backup_names={backup.name for backup in normal} | pending,
             referenced_by=referenced_by,
+            check_state=check_state,
         )
         prepared_deletions = self._prepare_deletion_batch(
-            normal, references, delete_cloud_storage_data
+            normal, references, delete_cloud_storage_data, check_state=check_state
         )
         for name, reason in unreadable.items():
             layout.save_delete_pending(
@@ -1235,11 +1218,13 @@ class ClickhouseBackup:
     def _prepare_backup_cloud_cleanup(
         self, backup: BackupMetadata, references: DedupReferences, delete_external: bool
     ) -> _CloudCleanupPlan:
+        """Prepare cloud cleanup for one backup."""
+        data_copied = backup.cloud_storage.data_copied
         # Until every scope completes, the backup retains the source installation's
         # location for resume. Only the transfer manifest identifies destination keys.
         incomplete = bool(
             backup.copied_from
-            and not backup.cloud_storage.data_copied
+            and not data_copied
             and backup.copy_scopes
             and any(
                 backup.copy_scopes.get(scope) != CopyScopeStatus.COMPLETED
@@ -1252,7 +1237,7 @@ class ClickhouseBackup:
         history = (
             self._context.backup_layout.read_cloud_copy_manifest(backup.name)
             if backup.copied_from
-            and not backup.cloud_storage.data_copied
+            and not data_copied
             and (backup.cloud_storage.enabled or source)
             else []
         )
@@ -1267,17 +1252,15 @@ class ClickhouseBackup:
 
         retained_cloud_parts = []
         if backup.cloud_storage.enabled:
-            for database, tables in references.items():
-                for table, names in tables.items():
-                    for name in names:
-                        part = backup.find_part(database, table, name)
-                        if part is None:
-                            if delete_external and source and not incomplete:
-                                raise InvalidBackupStruct(
-                                    f"Referenced part {database}.{table}/{name} is missing from {backup.name}"
-                                )
-                        elif part.disk_name in backup.cloud_storage.disks:
-                            retained_cloud_parts.append(part)
+            for database, table, name in iter_part_references(references):
+                part = backup.find_part(database, table, name)
+                if part is None:
+                    if delete_external and source and not incomplete:
+                        raise InvalidBackupStruct(
+                            f"Referenced part {database}.{table}/{name} is missing from {backup.name}"
+                        )
+                elif part.disk_name in backup.cloud_storage.disks:
+                    retained_cloud_parts.append(part)
         retained_cloud_disks = {part.disk_name for part in retained_cloud_parts}
         empty_link_disks: frozenset[str] = frozenset()
         if references and source and not incomplete:
@@ -1290,7 +1273,7 @@ class ClickhouseBackup:
                 disk
                 for disk in link_only - retained_cloud_disks
                 if not self._context.backup_layout.list_cloud_storage_metadata_archives(
-                    backup.get_sanitized_name(),
+                    backup.name,
                     disk,
                     backup.cloud_storage.compressed,
                     "all",
@@ -1300,7 +1283,7 @@ class ClickhouseBackup:
         if (
             delete_external
             and not incomplete
-            and not (retained_cloud_disks and backup.cloud_storage.data_copied)
+            and not (retained_cloud_disks and data_copied)
         ):
             external_target = self._resolve_external_cloud_deletion_target(backup)
         if retained_cloud_disks:
@@ -1316,8 +1299,7 @@ class ClickhouseBackup:
             return _CloudCleanupPlan(
                 prune_external_payload=prune,
                 empty_link_disks=empty_link_disks,
-                keep_frozen_data=not backup.copied_from
-                and not backup.cloud_storage.data_copied,
+                keep_frozen_data=not backup.copied_from and not data_copied,
             )
         if not delete_external and source and not incomplete:
             logging.warning(
@@ -1337,7 +1319,7 @@ class ClickhouseBackup:
     def _check_cloud_deletion_overlap(
         self, name: str, location: Mapping[str, Any]
     ) -> None:
-        """Recursive removal of either backup directory also removes external keys below it."""
+        """Reject external data that overlaps this backup in the same bucket."""
         storage = self._config["storage"]
         if same_storage(
             storage,
@@ -1349,15 +1331,13 @@ class ClickhouseBackup:
                 },
             },
         ):
-            root = self._config["backup"]["path_root"]
-            for directory in (name, sanitize_backup_name(name)):
-                if prefixes_overlap(
-                    location["path"].strip("/"),
-                    os.path.join(root, directory).strip("/"),
-                ):
-                    raise ConfigurationError(
-                        "External cloud storage prefix overlaps backup metadata"
-                    )
+            if prefixes_overlap(
+                location["path"].strip("/"),
+                self._context.backup_layout.get_backup_path(name).strip("/"),
+            ):
+                raise ConfigurationError(
+                    "External cloud storage prefix overlaps backup metadata"
+                )
 
     def _prepare_cloud_cleanup_plan(
         self,
@@ -1402,10 +1382,8 @@ class ClickhouseBackup:
 
         delete_backup_cloud_files = None
         if retained_part_references and (historical or not backup.cloud_storage.source):
-            # Whole-backup deletion removes these files with the rest of the backup.
-            # A partially retained backup needs this separate, prepared operation.
-            delete_backup_cloud_files = partial(
-                layout.delete_backup_cloud_files, backup.name
+            delete_backup_cloud_files = layout.prepare_cloud_file_deletion(
+                backup, iter_part_references(retained_part_references)
             )
         return _CloudCleanupPlan(
             empty_link_disks=empty_link_disks,
@@ -1519,12 +1497,14 @@ class ClickhouseBackup:
         )
 
     def _system_unfreeze(self, backup: BackupMetadata) -> None:
-        # Copied backups don't own frozen data, it belongs to the original backup.
+        """Release the frozen data of an original data backup."""
+        if backup.schema_only:
+            return
         if backup.copied_from:
             logging.info("Skipping unfreeze for the copied backup {}", backup.name)
             return
 
-        self._context.ch_ctl.system_unfreeze(backup.name)
+        self._context.ch_ctl.system_unfreeze(backup.get_sanitized_name())
 
     def _delete_data_parts(
         self,
@@ -1766,11 +1746,10 @@ class ClickhouseBackup:
                 confirmed = self._context.backup_layout.resolve_backup_state(backup)
                 if confirmed is None:
                     logging.warning(
-                        "Ignoring backup.min_interval because full metadata for {} is unavailable",
+                        "Full metadata for {} is unavailable. Checking min_interval with light metadata.",
                         backup.name,
                     )
-                    return None
-                if not confirmed.state.is_known:
+                elif not confirmed.state.is_known:
                     continue
                 if backup.end_time and utcnow() - backup.end_time < timedelta(
                     **interval

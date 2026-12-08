@@ -37,7 +37,6 @@ from ch_backup.backup.metadata import (
     BackupStorageFormat,
     PartMetadata,
     TableMetadata,
-    sanitize_backup_name,
 )
 from ch_backup.backup.metadata.cloud_storage_metadata import CloudStorageBackup
 from ch_backup.calculators import calc_aligned_files_size
@@ -210,9 +209,7 @@ class BackupChecker:
         try:
             existing = set(self._layout().get_backup_names())
             names = (
-                list(dict.fromkeys(backup_names))
-                if backup_names
-                else self._backup_names(existing)
+                list(dict.fromkeys(backup_names)) if backup_names else sorted(existing)
             )
         except Exception as error:
             raise_if_check_failed(error)
@@ -242,24 +239,6 @@ class BackupChecker:
                 name for name in names if self._backups[name].pending_state is None
             ]
         return self._results(names, results)
-
-    def _backup_names(self, existing: set[str]) -> list[str]:
-        """Exclude directories that only contain another backup's cloud payload."""
-        companions = _cloud_storage_dirs(existing)
-        owners: dict[str, list[str]] = defaultdict(list)
-        for name in existing - companions:
-            owners[sanitize_backup_name(name)].append(name)
-        for name in companions:
-            candidates = owners[name]
-            if len(candidates) == 1:
-                try:
-                    if self._layout().is_cloud_storage_companion(
-                        name, candidates[0], allow_legacy=True
-                    ):
-                        existing.remove(name)
-                except StorageError as error:
-                    raise_if_check_failed(error)
-        return sorted(existing)
 
     def _layout(self) -> BackupLayout:
         """
@@ -646,7 +625,7 @@ class BackupChecker:
             backup, key.item, [obj["table"]]
         )
         legacy_path = layout.get_legacy_disk_metadata_path(
-            backup.get_sanitized_name(), key.item, backup.cloud_storage.compressed
+            backup.name, key.item, backup.cloud_storage.compressed
         )
         if legacy_path in remote_paths:
             metadata = self._legacy_files(key, backup, legacy_path, prefix)
@@ -808,15 +787,6 @@ def _listing_key(key: _ObjectKey) -> tuple:
     if key.kind == "part":
         return (key.source, key.database, key.table)
     return (key.source, key.item)
-
-
-def _cloud_storage_dirs(names: set[str]) -> set[str]:
-    """
-    Return directories holding only cloud storage data, named after sanitized backup names.
-    """
-    return names & {
-        sanitized for name in names if (sanitized := sanitize_backup_name(name)) != name
-    }
 
 
 def _skipped_data(backup: BackupMetadata | None) -> list[str]:

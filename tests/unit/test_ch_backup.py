@@ -306,7 +306,7 @@ def test_delete_keeps_cloud_storage_data_in_use_by_other_backups():
     """
     layout = _delete_backup_with_cloud_storage(referenced_parts=["all_1_1_0"])
 
-    layout.delete_backup_cloud_files.assert_not_called()
+    layout.prepare_cloud_file_deletion.assert_not_called()
 
 
 def test_delete_removes_cloud_storage_data_that_is_not_referenced():
@@ -315,7 +315,7 @@ def test_delete_removes_cloud_storage_data_that_is_not_referenced():
     """
     layout = _delete_backup_with_cloud_storage(referenced_parts=["all_2_2_0"])
 
-    layout.delete_backup_cloud_files.assert_called_once_with("backup")
+    layout.prepare_cloud_file_deletion.return_value.assert_called_once_with()
 
 
 def _create_backup_next_to(existing_name: str, name: str) -> None:
@@ -345,8 +345,7 @@ def test_backup_rejects_an_existing_name():
 
 def test_backup_rejects_a_name_taken_by_its_sanitized_form():
     """
-    ClickHouse writes cloud storage data under the sanitized name, so such a
-    backup would share the data path with the existing one.
+    Both backup names would use the same local ClickHouse shadow directory.
     """
     with pytest.raises(ClickhouseBackupError) as exc:
         _create_backup_next_to("test_backup", "test-backup")
@@ -1195,6 +1194,7 @@ def test_delete_unfreezes_only_own_backups(
     copied_from: dict | None, unfreeze_expected: bool
 ) -> None:
     meta = _backup_metadata(copied_from=copied_from)
+    meta.name = "backup-1"
     context = MagicMock()
     context.backup_layout.get_backup.return_value = meta
     context.backup_layout.delete_backup.side_effect = (
@@ -1205,14 +1205,14 @@ def test_delete_unfreezes_only_own_backups(
 
     # pylint: disable=protected-access
     assert backup._execute_backup_deletion(meta, {}, False, _CloudCleanupPlan()) == (
-        "backup1",
+        "backup-1",
         None,
     )
 
     context.backup_layout.delete_backup.assert_called_once()
-    assert context.backup_layout.delete_backup.call_args.args[0] == "backup1"
+    assert context.backup_layout.delete_backup.call_args.args[0] == "backup-1"
     if unfreeze_expected:
-        context.ch_ctl.system_unfreeze.assert_called_once_with("backup1")
+        context.ch_ctl.system_unfreeze.assert_called_once_with("backup_1")
     else:
         context.ch_ctl.system_unfreeze.assert_not_called()
 

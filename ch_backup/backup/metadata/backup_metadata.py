@@ -191,6 +191,19 @@ class BackupMetadata:
         """
         self.end_time = now()
 
+    def check_state_for_delete(self, full: "BackupMetadata") -> None:
+        """Replan deletion if this light record hides an unknown full state."""
+        if self.state.is_known and not full.state.is_known:
+            raise StaleBackupState(full)
+
+    def check_state_for_purge(self, full: "BackupMetadata") -> None:
+        """Require matching light and full states before applying retention."""
+        if self.state != full.state:
+            raise InvalidBackupStruct(
+                f"Backup {self.name} has different states in light ({self.state}) "
+                f"and full ({full.state}) metadata"
+            )
+
     def files_copied(self) -> bool:
         """Check whether an unfinished copy has completed its files scope."""
         return (
