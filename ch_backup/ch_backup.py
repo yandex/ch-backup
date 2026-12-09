@@ -247,7 +247,7 @@ class ClickhouseBackup:
                 raise ClickhouseBackupError(
                     f"Backup with name {name} conflicts with existing backup "
                     f"{backup_name}: names that differ only in '-' and '_' share "
-                    "the same cloud storage path"
+                    "the same ClickHouse shadow directory"
                 )
 
         logging.info(f"Backup sources: {sources}")
@@ -660,15 +660,6 @@ class ClickhouseBackup:
                 f"Availability check through ClickHouse failed: {error}"
             ) from error
 
-    def adopt_cloud_storage(self, backup_name: str) -> None:
-        """Record operator-confirmed legacy ownership under the shared writer lock."""
-        if self._context.lock_conf.get("zk_flock") is not True:
-            raise StorageError(
-                "Legacy adoption requires lock.zk_flock shared by all writers"
-            )
-        with self._context.locker(operation="ADOPT"):
-            self._context.backup_layout.claim_cloud_storage(backup_name, adopt=True)
-
     def delete(
         self,
         backup_name: str,
@@ -1065,7 +1056,6 @@ class ClickhouseBackup:
                 self._context.backup_layout.delete_backup(
                     backup.name,
                     lambda: self._system_unfreeze(backup),
-                    full_backup=None if metadata_is_light else backup,
                 )
                 return backup.name, None
 
@@ -1131,8 +1121,6 @@ class ClickhouseBackup:
             else:
                 normal.append(backup)
         if delete_cloud_storage_data and (unreadable or pending):
-            # Pending deletion can recover backup-owned data from its ownership
-            # records, but cannot establish an unreadable copy's external target.
             raise InvalidBackupStruct(
                 "Cannot delete external cloud storage data without readable backup metadata"
             )
@@ -1221,11 +1209,13 @@ class ClickhouseBackup:
     def _prepare_backup_cloud_cleanup(
         self, backup: BackupMetadata, references: DedupReferences, delete_external: bool
     ) -> _CloudCleanupPlan:
+        """Prepare cloud cleanup for one backup."""
+        data_copied = backup.cloud_storage.data_copied
         # Until every scope completes, the backup retains the source installation's
         # location for resume. Only the transfer manifest identifies destination keys.
         incomplete = bool(
             backup.copied_from
-            and not backup.cloud_storage.data_copied
+            and not data_copied
             and backup.copy_scopes
             and any(
                 backup.copy_scopes.get(scope) != CopyScopeStatus.COMPLETED
@@ -1238,7 +1228,7 @@ class ClickhouseBackup:
         history = (
             self._context.backup_layout.read_cloud_copy_manifest(backup.name)
             if backup.copied_from
-            and not backup.cloud_storage.data_copied
+            and not data_copied
             and (backup.cloud_storage.enabled or source)
             else []
         )
@@ -1274,7 +1264,7 @@ class ClickhouseBackup:
                 disk
                 for disk in link_only - retained_cloud_disks
                 if not self._context.backup_layout.list_cloud_storage_metadata_archives(
-                    backup.get_sanitized_name(),
+                    backup.name,
                     disk,
                     backup.cloud_storage.compressed,
                     "all",
@@ -1284,7 +1274,7 @@ class ClickhouseBackup:
         if (
             delete_external
             and not incomplete
-            and not (retained_cloud_disks and backup.cloud_storage.data_copied)
+            and not (retained_cloud_disks and data_copied)
         ):
             external_target = self._resolve_external_cloud_deletion_target(backup)
         if retained_cloud_disks:
@@ -1300,8 +1290,7 @@ class ClickhouseBackup:
             return _CloudCleanupPlan(
                 prune_external_payload=prune,
                 empty_link_disks=empty_link_disks,
-                keep_frozen_data=not backup.copied_from
-                and not backup.cloud_storage.data_copied,
+                keep_frozen_data=not backup.copied_from and not data_copied,
             )
         if not delete_external and source and not incomplete:
             logging.warning(
@@ -1321,7 +1310,7 @@ class ClickhouseBackup:
     def _check_cloud_deletion_overlap(
         self, name: str, location: Mapping[str, Any]
     ) -> None:
-        """Recursive removal of either backup directory also removes external keys below it."""
+        """Reject external data that overlaps this backup in the same bucket."""
         storage = self._config["storage"]
         if same_storage(
             storage,
@@ -1333,15 +1322,13 @@ class ClickhouseBackup:
                 },
             },
         ):
-            root = self._config["backup"]["path_root"]
-            for directory in (name, sanitize_backup_name(name)):
-                if prefixes_overlap(
-                    location["path"].strip("/"),
-                    os.path.join(root, directory).strip("/"),
-                ):
-                    raise ConfigurationError(
-                        "External cloud storage prefix overlaps backup metadata"
-                    )
+            if prefixes_overlap(
+                location["path"].strip("/"),
+                self._context.backup_layout.get_backup_path(name).strip("/"),
+            ):
+                raise ConfigurationError(
+                    "External cloud storage prefix overlaps backup metadata"
+                )
 
     def _prepare_cloud_cleanup_plan(
         self,
@@ -1501,12 +1488,14 @@ class ClickhouseBackup:
         )
 
     def _system_unfreeze(self, backup: BackupMetadata) -> None:
-        # Copied backups don't own frozen data, it belongs to the original backup.
+        """Release the frozen data of an original data backup."""
+        if backup.schema_only:
+            return
         if backup.copied_from:
             logging.info("Skipping unfreeze for the copied backup {}", backup.name)
             return
 
-        self._context.ch_ctl.system_unfreeze(backup.name)
+        self._context.ch_ctl.system_unfreeze(backup.get_sanitized_name())
 
     def _delete_data_parts(
         self,

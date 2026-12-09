@@ -472,24 +472,6 @@ def test_cloud_fingerprint_tracks_objects_instead_of_archive_encoding(difference
         }
 
 
-def test_named_backup_claim_precedes_cloud_payload_transfer():
-    ctx = _owner_context()
-    claimed: list[str] = []
-    transfer = ctx.target_layout.copy_objects
-
-    def check_claim(entries, **kwargs):
-        assert claimed == ["owner"]
-        return transfer(entries, **kwargs)
-
-    with (
-        patch.object(
-            ctx.target_layout, "claim_cloud_storage", side_effect=claimed.append
-        ),
-        patch.object(ctx.target_layout, "copy_objects", side_effect=check_claim),
-    ):
-        ctx.copy(["owner"])
-
-
 def test_retry_that_links_to_another_owner_keeps_abandoned_upload_for_explicit_cleanup():
     ctx = _owner_context()
     _add_same_source(ctx, "B")

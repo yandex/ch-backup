@@ -45,6 +45,7 @@ from ch_backup.exceptions import (
     StorageError,
     TerminatingSignal,
 )
+from ch_backup.storage.engine.base import PipeLineCompatibleStorageEngine
 from ch_backup.storage.metadata_archive import (
     MetadataFiles,
     TemporaryMetadataArchive,
@@ -93,6 +94,8 @@ class FakeEngine:
         )
         page = entries[:128]
         return page, page[-1][0] if len(entries) > 128 else None
+
+    prefix_has_files = PipeLineCompatibleStorageEngine.prefix_has_files
 
     def download_file(self, remote_path, local_path):
         """Save an object to the requested scratch file."""
@@ -189,12 +192,10 @@ class FakeLayout:
         """Read the independently stored cloud restore settings."""
         return self.descriptors.get(backup_name)
 
-    def claim_cloud_storage(self, backup_name: str) -> None:
-        """Storage ownership is covered by the real-layout tests."""
-
     def get_backup_names(self):
         return list(dict.fromkeys([*self.backups, *sorted(self.pending)]))
 
+    write_legacy_cloud_owner = BackupLayout.write_legacy_cloud_owner
     read_cloud_copy_manifest = BackupLayout.read_cloud_copy_manifest
     get_table_data_files = BackupLayout.get_table_data_files
     check_data_part_files = BackupLayout.check_data_part_files
@@ -206,12 +207,9 @@ class FakeLayout:
     def get_backup_path(self, backup_name: str) -> str:
         return os.path.join(self.path_root, backup_name)
 
-    def get_cloud_storage_path(self, backup_name: str) -> str:
-        return self.get_backup_path(backup_name.replace("-", "_"))
-
     def get_cloud_storage_data_path(self, backup_name: str, disk_name: str) -> str:
         return os.path.join(
-            self.get_cloud_storage_path(backup_name), "cloud_storage", disk_name
+            self.get_backup_path(backup_name), "cloud_storage", disk_name
         )
 
     def get_backup(
@@ -790,6 +788,14 @@ def test_retry_recopies_existing_objects(
     # Partially copied object
     ctx.dst_objects["ch_backup_copy/b1/metadata/b.tar"] = 1
 
+    if state is None:
+        before = ctx.dst_objects.copy()
+        with pytest.raises(ClickhouseBackupError, match="already contains data"):
+            ctx.copy(["b1"])
+        assert ctx.dst_objects == before
+        assert not ctx.target_layout.uploaded
+        return
+
     assert ctx.copy(["b1"]) == (["b1"], [])
     copied = {e.dst_path for e in ctx.target_layout.copied}
     copied.update(dst for _, _, dst in ctx.store.probes)
@@ -1150,9 +1156,8 @@ def _cloud_storage_context(backup_name: str = "b1") -> CopyTestContext:
             }
         }
     }
-    sanitized_name = backup_name.replace("-", "_")
-    tarball = f"ch_backup/{sanitized_name}/disks/s3/db1/t1.tar.gz"
-    _with_files(ctx, sanitized_name, {"disks/s3/db1/t1.tar.gz": 50})
+    tarball = f"ch_backup/{backup_name}/disks/s3/db1/t1.tar.gz"
+    _with_files(ctx, backup_name, {"disks/s3/db1/t1.tar.gz": 50})
     ctx.layout.cloud_storage_files[tarball] = [
         (
             "store/abc/uuid/all_1_1_0/data.bin",
@@ -1216,7 +1221,7 @@ def test_cloud_storage(backup_name: str) -> None:
     }
     # Tarballs with cloud storage metadata are copied too.
     assert (
-        f"{ctx.target_layout.get_cloud_storage_path(backup_name)}/disks/s3/db1/t1.tar.gz"
+        f"{ctx.target_layout.get_backup_path(backup_name)}/disks/s3/db1/t1.tar.gz"
         in ctx.copied_paths().values()
     )
     assert ctx.target_layout.backups[backup_name].cloud_storage.source == {
@@ -1268,15 +1273,15 @@ def test_copy_preserves_encrypted_cloud_storage_object_size() -> None:
     )
 
 
-def test_copy_skips_sanitized_disk_prefix_folder_marker() -> None:
+def test_copy_skips_disk_prefix_folder_marker() -> None:
     ctx = _cloud_storage_context("backup-1")
-    _with_files(ctx, "backup_1", {"disks/": 0})
+    _with_files(ctx, "backup-1", {"disks/": 0})
 
     assert ctx.copy(["backup-1"]) == (["backup-1"], [])
 
     copied = ctx.copied_paths()
-    assert "ch_backup/backup_1/disks/" not in copied
-    assert "ch_backup_copy/backup_1/disks/s3/db1/t1.tar.gz" in copied.values()
+    assert "ch_backup/backup-1/disks/" not in copied
+    assert "ch_backup_copy/backup-1/disks/s3/db1/t1.tar.gz" in copied.values()
 
 
 def test_cloud_storage_source_override() -> None:
@@ -1903,7 +1908,7 @@ def test_full_cloud_storage_copy(
         ctx.layout.descriptors["base"] = CloudStorageBackup("base", owner.cloud_storage)
     ctx.target_config["copy"]["cloud_storage"]["source"]["path"] = source_path_override
     ctx.target_config["copy"]["server_side_copy_mode"] = "disabled"
-    source_name = "base" if linked else "backup_1"
+    source_name = "base" if linked else backup.name
     prefix = f"ch_backup/{source_name}/cloud_storage/s3"
     key = f"{prefix}/xyz/data" if version == 5 else "xyz/data"
     tarball = f"ch_backup/{source_name}/disks/s3/db1/t1.tar.gz"
@@ -1920,7 +1925,7 @@ def test_full_cloud_storage_copy(
 
     assert ctx.copy([backup.name]) == ([backup.name], [])
 
-    dst_prefix = "ch_backup_copy/backup_1/cloud_storage/s3"
+    dst_prefix = "ch_backup_copy/backup-1/cloud_storage/s3"
     assert ctx.copied_paths() == {f"{prefix}/xyz/data": f"{dst_prefix}/xyz/data"}
     target = ctx.target_layout.backups[backup.name]
     assert target.cloud_storage.data_copied
@@ -1928,7 +1933,7 @@ def test_full_cloud_storage_copy(
     assert target.get_parts()[0].link is None
     assert target.get_parts()[0].link_part_name is None
     assert ctx.target_layout.cloud_storage_files[
-        "ch_backup_copy/backup_1/disks/s3/db1/t1.tar.gz"
+        "ch_backup_copy/backup-1/disks/s3/db1/t1.tar.gz"
     ] == [
         (
             "store/abc/uuid/all_1_1_0_2/data.bin",
@@ -2961,13 +2966,17 @@ def test_resume_recopies_objects_missing_in_target(
     }
 
 
-def test_resume_without_target_metadata_ignores_copy_context() -> None:
+def test_resume_without_target_metadata_preserves_existing_files() -> None:
+    """An old copy journal cannot establish the identity of the target backup."""
     ctx = _interrupted_copy()
     del ctx.target_layout.backups["b1"]
+    before = ctx.dst_objects.copy()
 
-    ctx.copy(["b1"])
+    with pytest.raises(ClickhouseBackupError, match="already contains data"):
+        ctx.copy(["b1"])
 
-    assert len(ctx.copied_paths()) == 2
+    assert ctx.dst_objects == before
+    assert "b1" not in ctx.target_layout.backups
 
 
 def test_resume_recopies_objects_if_target_listing_fails() -> None:
