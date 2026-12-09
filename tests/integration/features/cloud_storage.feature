@@ -1012,7 +1012,16 @@ Feature: Backup & Clean & Restore
     """
     Then the user's data equal to saved one on clickhouse02
     And data part checksums equal to saved ones on clickhouse02
-    Then part "all_1_1_0" of test_db.restore_retry has restore state "restored" on clickhouse02
+    When we execute command on clickhouse02
+    """
+    python3 - <<'PY'
+    import sqlite3
+    with sqlite3.connect("file:/var/lib/clickhouse/ch-backup/restore.db?mode=ro", uri=True) as db:
+        state = db.execute("SELECT state FROM parts WHERE db=? AND tbl=? AND name=?", ("test_db", "restore_retry", "all_1_1_0"))
+        assert state.fetchone() == ("restored",)
+        assert not db.execute("SELECT 1 FROM parts WHERE error IS NOT NULL UNION ALL SELECT 1 FROM path_errors LIMIT 1").fetchone()
+    PY
+    """
 
     Examples:
       | mode | keep_going   | error_message                |

@@ -38,7 +38,7 @@ Feature: Incremental backup restore
     When we restore clickhouse backup #0 to clickhouse02
     Then we got same clickhouse data at clickhouse01 clickhouse02
 
-  Scenario: A newer backup cannot resume into the target of the previous backup
+  Scenario: Restore of newer backup brings new data
     Given we have executed queries on clickhouse01
     """
     INSERT INTO test_db.table_01 SELECT today(), number+1000 FROM system.numbers LIMIT 1000;
@@ -60,19 +60,10 @@ Feature: Incremental backup restore
     """
     And the user's data equal to saved one on clickhouse02
     When we drop all databases at clickhouse02
-    Given ch-backup configuration on clickhouse02
-    """
-    backup:
-        restore_context_path: /var/lib/clickhouse/ch-backup/newer.db
-    """
-    When we restore clickhouse backup #0 to clickhouse02
+    And we drop restore context at clickhouse02
+    And we restore clickhouse backup #0 to clickhouse02
     Then we got same clickhouse data at clickhouse01 clickhouse02
 
-  Scenario: Repeat the newer restore on the same target
-    Given ch-backup configuration on clickhouse02
-    """
-    backup:
-        restore_context_path: /var/lib/clickhouse/ch-backup/newer.db
-    """
+  Scenario: Repeated restore do nothing
     When we restore clickhouse backup #0 to clickhouse02
     Then we got same clickhouse data at clickhouse01 clickhouse02

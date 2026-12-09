@@ -311,8 +311,9 @@ def step_dirty_remove_data(context, node):
 @when("we drop restore context at {node:w}")
 def step_drop_restore_context(context, node):
     container = get_container(context, node)
+    path = "/var/lib/clickhouse/ch-backup/restore.db"
     assert (
-        container.exec_run("rm -rf /var/lib/clickhouse/ch-backup/restore.db").exit_code
+        container.exec_run(["rm", "-f", path, f"{path}-wal", f"{path}-shm"]).exit_code
         == 0
     )
 

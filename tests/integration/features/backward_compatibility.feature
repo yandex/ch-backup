@@ -203,11 +203,7 @@ Feature: Backward compatibility support for old backups
     """
     DROP DATABASE test_db_legacy SYNC
     """
-    Given ch-backup configuration on clickhouse02
-    """
-    backup:
-        restore_context_path: /var/lib/clickhouse/ch-backup/newer.db
-    """
+    And we drop restore context at clickhouse02
     When we restore clickhouse backup #0 to clickhouse02
     Then we got same clickhouse data at clickhouse01 clickhouse02
 

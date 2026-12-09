@@ -1372,13 +1372,28 @@ def test_restore_keeps_copy_ownership_until_attach_succeeds(
         if manager._ch_ctl.attach_part.call_count == 1:
             raise ClickhouseConnectTimeout("injected ATTACH failure")
         target.rename(tmp_path / "active-part")
+        if cleanup_fails:
+            raise ConnectionError("lost response after ATTACH")
 
+    manager._ch_ctl.attach_succeeded.return_value = True
     manager._ch_ctl.attach_part.side_effect = attach
     journal = context.restore_context
     journal.scope, journal.node = "source", "target"
     metadata = tmp_path / "table.sql"
     metadata.touch()
     table.metadata_path = str(metadata)
+
+    def restore():
+        """Run one attempt with a newly opened journal."""
+        with journal.open():
+            TableBackup._restore_data(context, [table_meta], manager, False, False)
+
+    def saved_state():
+        """Read the part state from the committed journal."""
+        with journal.open():
+            return journal.progress(part.database, part.table)[
+                part.name, part.checksum
+            ].state
 
     with (
         unittest.mock.patch(
@@ -1388,48 +1403,28 @@ def test_restore_keeps_copy_ownership_until_attach_succeeds(
             "ch_backup.clickhouse.disks._ch_disks_remove", side_effect=remove_objects
         ) as remove,
     ):
-        with (
-            pytest.raises(InterruptedError, match="after cloud copy"),
-            journal.open(),
-            unittest.mock.patch.object(
-                context.backup_layout,
-                "wait",
-                side_effect=InterruptedError("after cloud copy"),
-            ),
-        ):
-            TableBackup._restore_data(context, [table_meta], manager, False, False)
+        restore()
+        assert context.restore_context.has_failed_parts()
+        assert saved_state() == PartState.INVALID
         assert (target / "id.bin").read_text() == "complete part"
         assert mode_file.read_text() == ("inplace" if inplace else "copy")
-        manager._ch_ctl.attach_part.assert_not_called()
-        (target / "id.bin").write_text("stale after interruption")
-        with journal.open():
-            TableBackup._restore_data(context, [table_meta], manager, False, False)
-            assert context.restore_context.has_failed_parts()
-            progress = journal.progress(part.database, part.table)[
-                part.name, part.checksum
-            ]
-            assert progress.state == PartState.INVALID
-            assert (target / "id.bin").read_text() == "complete part"
-            assert mode_file.read_text() == ("inplace" if inplace else "copy")
+
         if cleanup_fails:
-            with (
-                journal.open(),
-                unittest.mock.patch.object(
-                    manager,
-                    "remove_part_copy_marker",
-                    side_effect=OSError("cleanup failed"),
-                ),
+            with unittest.mock.patch.object(
+                manager,
+                "remove_part_copy_marker",
+                side_effect=OSError("cleanup failed"),
             ):
                 with pytest.raises(OSError, match="cleanup failed"):
-                    TableBackup._restore_data(
-                        context, [table_meta], manager, False, False
-                    )
-            with journal.open():
-                progress = journal.progress(part.database, part.table)[
-                    part.name, part.checksum
-                ]
-                assert progress.state == PartState.RESTORED
+                    restore()
             assert not context.restore_context.has_failed_parts()
+            assert saved_state() == PartState.RESTORED
+            manager._ch_ctl.attach_succeeded.assert_called_once_with(
+                table,
+                part.name,
+                manager._ch_ctl.attach_part.call_args.args[2],
+                journal.node,
+            )
             assert mode_file.exists()
         local = Disk("unused", str(tmp_path / "unused"), "local")
         table.paths_with_disks.append((local.path, local))
@@ -1437,17 +1432,14 @@ def test_restore_keeps_copy_ownership_until_attach_succeeds(
         local_detached = Path(local.path) / "detached"
         for directory in (local_detached, detached):
             (directory / staged).mkdir(parents=True)
-        with journal.open():
-            TableBackup._restore_data(context, [table_meta], manager, False, False)
+        restore()
 
     assert not (local_detached / staged.parent).exists()
     assert (detached / staged).is_dir()
-    assert remove.call_count == (0 if inplace else 2)
+    assert remove.call_count == (0 if inplace else 1)
     assert manager._ch_ctl.attach_part.call_count == 2
-    with journal.open():
-        progress = journal.progress(part.database, part.table)[part.name, part.checksum]
-        assert progress.state == PartState.RESTORED
     assert not context.restore_context.has_failed_parts()
+    assert saved_state() == PartState.RESTORED
     assert (tmp_path / "active-part/id.bin").read_text() == "complete part"
     assert (source / "id.bin").read_text() == "complete part"
     assert not mode_file.exists()

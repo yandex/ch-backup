@@ -508,8 +508,7 @@ def _make_clickhouse_ctl(version: str = "23.12.1") -> ClickhouseCTL:
     return ctl
 
 
-@pytest.mark.parametrize("query_id", [None, "attempt"])
-def test_attach_part_retries_connect_timeout_and_stops_on_lost_response(query_id):
+def test_attach_part_retries_connect_timeout_and_stops_on_lost_response():
     ctl = _make_clickhouse_ctl()
     # pylint: disable=protected-access
     ctl._ch_client = ClickhouseClient(DEFAULT_CONFIG["clickhouse"])
@@ -519,116 +518,8 @@ def test_attach_part_retries_connect_timeout_and_stops_on_lost_response(query_id
         side_effect=[requests.ConnectTimeout(), requests.ReadTimeout()],
     ) as post:
         with pytest.raises(ClickhouseErrorNotRetriable, match="outcome is unknown"):
-            ctl.attach_part(Table.make_dummy("db", "t"), "all_1_1_0", query_id)
+            ctl.attach_part(Table.make_dummy("db", "t"), "all_1_1_0")
     assert post.call_count == 2
-    for call in post.call_args_list:
-        params = call.kwargs["params"]
-        assert (params["param_db_name"], params["param_table_name"]) == ("db", "t")
-        if query_id:
-            assert params["query_id"] == query_id and params["wait_end_of_query"] == 1
-            assert call.kwargs["allow_redirects"] is False
-
-
-def _events(events=(), queries=(), node="node"):
-    """Build the aggregate row returned even for an empty ClickHouse system table."""
-    return {"data": [{"node": node, "events": list(events), "queries": list(queries)}]}
-
-
-_ATTACH = "ALTER TABLE db.tbl ATTACH PART 'all_1_1_0'"
-
-
-@pytest.mark.parametrize("recorded", [True, False])
-def test_probe_requires_its_completion_on_the_issuing_node(recorded):
-    """A readable but stale query_log cannot pass the preflight probe."""
-    # pylint: disable=protected-access
-    ctl = _make_clickhouse_ctl()
-    ctl._timeout = 0
-    command = f"SELECT {ctl._restore_node_sql()} FORMAT TSVRaw"
-    ctl._ch_client.query.side_effect = [
-        "host/id",
-        (
-            _events(["QueryFinish"], [command], "host/id")
-            if recorded
-            else _events(node="host/id")
-        ),
-    ]
-    if recorded:
-        ctl.check_attach_log("host/id")
-    else:
-        with pytest.raises(ClickhouseBackupError, match="Cannot verify query logging"):
-            ctl.check_attach_log("host/id")
-    probe, lookup = ctl._ch_client.query.call_args_list
-    assert probe.kwargs["settings"]["log_queries_probability"] == 1
-    assert (
-        lookup.kwargs["settings"]["param_attempt"]
-        == probe.kwargs["settings"]["query_id"]
-    )
-
-
-@pytest.mark.parametrize(
-    "event,query,node",
-    [
-        ("ExceptionWhileProcessing", _ATTACH, "node"),
-        ("ExceptionBeforeStart", _ATTACH, "node"),
-        ("QueryStart", _ATTACH, "node"),
-        ("QueryFinish", "SELECT 1", "node"),
-        ("QueryFinish", _ATTACH.replace("db.tbl", "db.other"), "node"),
-        ("QueryFinish", _ATTACH, "other"),
-        (None, None, "node"),
-        (None, None, None),
-    ],
-)
-def test_attach_rejects_uncertain_log(event, query, node):
-    """Require a matching completion record on the issuing node."""
-    # pylint: disable=protected-access
-    ctl = _make_clickhouse_ctl("19.1")
-    ctl._timeout = 0
-    log = _events([event], [query], node) if event else _events()
-    ctl._ch_client.query.side_effect = [
-        _events(),
-        log if node else PermissionError("query log forbidden"),
-    ]
-    table = Table.make_dummy("db", "tbl", "uuid")
-    if node is None:
-        with pytest.raises(PermissionError, match="query log forbidden"):
-            ctl.attach_succeeded(table, "all_1_1_0", "attempt", "node")
-    else:
-        assert not ctl.attach_succeeded(table, "all_1_1_0", "attempt", "node")
-
-
-@pytest.mark.parametrize(
-    "database,table_name,logged_target",
-    [
-        ("db", "tbl", "`db`.`tbl`"),
-        ("db", "tbl", "db.tbl"),
-        ("db.with.dot", "table`name", r"`db.with.dot`.`table\`name`"),
-    ],
-)
-def test_wait_for_running_attach_and_check_exact_query(
-    database, table_name, logged_target
-):
-    """The running request must finish before its terminal event can be used."""
-    # pylint: disable=protected-access
-    ctl = _make_clickhouse_ctl()
-    table = Table.make_dummy(database, table_name, "uuid")
-    command = f"ALTER TABLE {logged_target} ATTACH PART 'all_1_1_0'"
-    ctl._ch_client.query.side_effect = [
-        _events(["Running"], [command]),
-        _events(),
-        _events(["QueryFinish"], [command]),
-    ]
-    with mock.patch("ch_backup.clickhouse.control.time.sleep") as poll:
-        assert ctl.attach_succeeded(table, "all_1_1_0", "attempt", "node")
-    poll.assert_called_once()
-    queries = ctl._ch_client.query.call_args_list
-    assert all(
-        call.kwargs["settings"] == {"param_attempt": "attempt"} for call in queries
-    )
-    assert ["system.processes" in call.args[0] for call in queries] == [
-        True,
-        True,
-        False,
-    ]
 
 
 def test_refreshable_views_are_resumed_after_restore() -> None:

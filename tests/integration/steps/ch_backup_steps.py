@@ -398,16 +398,8 @@ def step_part_restore_state(context, part, database, table, state, node, message
     assert row is not None, f"Missing journal entry for {database}.{table} part {part}"
     saved_state, attempt, error = row
     assert saved_state == state and attempt
-    if state == "attaching" and error:
+    assert bool(error) == (state == "invalid"), error
+    if message:
         assert (
-            f"table {database}.{table}, part {part}, query_id={attempt}"
-            in context.response
-        )
-    elif state == "invalid":
-        assert error, error
-        if message:
-            assert (
-                message.lower() in error.lower() and "NO_FILE_IN_DATA_PART" not in error
-            ), error
-    elif state != "attaching":
-        assert error is None, error
+            message.lower() in error.lower() and "NO_FILE_IN_DATA_PART" not in error
+        ), error

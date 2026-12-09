@@ -32,18 +32,6 @@ def step_part_not_published(context, part, database, table, node):
             ), f"Part was published at {path}/detached/{part}"
 
 
-@when("we run restore with ATTACH response fault {mode:w} on {node:w}")
-def step_attach_response_fault(context, mode, node):
-    """Run the same restore executable across the interruption and resume."""
-    run_fault(context, node, "attach-response", mode)
-
-
-@when('we interrupt restore before attaching part "{part}" on {node:w}')
-def step_interrupt_before_attach(context, part, node):
-    """Leave published parts in detached with their committed download state."""
-    run_fault(context, node, "interrupt-before-attach", part)
-
-
 @when('we interrupt a local restore after removing part "{part}" on {node:w}')
 def step_interrupt_local_publication(context, part, node):
     run_fault(context, node, "interrupt-local-publication", part)

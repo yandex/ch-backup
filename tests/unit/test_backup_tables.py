@@ -20,7 +20,7 @@ from ch_backup.backup.layout import BackupLayout
 from ch_backup.backup.metadata import BackupMetadata, PartMetadata, TableMetadata
 from ch_backup.backup.metadata.detached_part_metadata import DetachedPartMetadata
 from ch_backup.backup.metadata.table_metadata import DataSkippedReason
-from ch_backup.backup.restore_context import PartState
+from ch_backup.backup.restore_context import PartState, RestoreContext
 from ch_backup.backup_context import BackupContext
 from ch_backup.calculators import calc_aligned_files_size, calc_tarball_size
 from ch_backup.clickhouse.client import ClickhouseError, ClickhouseMissingDependency
@@ -2294,8 +2294,8 @@ def test_restore_skips_unreadable_database_schemas(
     tmp_path: Path,
 ) -> None:
     context = _make_backup_context()
-    context.config["restore_context_path"] = str(tmp_path / "restore.json")
-    context.restore_context.scope = "source"
+    context.restore_context = Mock(spec=RestoreContext, resuming=set())
+    context.restore_context.progress.return_value = {}
     other_db = Database("db2", "Atomic", "/metadata/db2.sql", None, None)
     context.backup_meta.add_database(other_db)
     broken = TableMetadata("db1", "existing", "MergeTree", None)
@@ -2349,15 +2349,9 @@ def test_restore_skips_unreadable_database_schemas(
     controller.get_table.side_effect = lambda db, name, **_kwargs: tables.get(
         (db, name)
     )
-
-    def create_table(table):
-        """Record the metadata file created by ClickHouse."""
-        metadata = tmp_path / f"{table.database}.{table.name}.sql"
-        metadata.write_text(table.create_statement)
-        table.metadata_path = str(metadata)
-        tables[table.database, table.name] = table
-
-    controller.create_table.side_effect = create_table
+    controller.create_table.side_effect = lambda table: tables.__setitem__(
+        (table.database, table.name), table
+    )
     controller.get_detached_part_path.side_effect = lambda table, disk, name: (
         str(tmp_path / table.database / table.name / "detached" / name)
     )
@@ -2413,12 +2407,11 @@ def test_restore_skips_unreadable_database_schemas(
                 restore_tables_in_replicated_database=False,
             )
 
-        with context.restore_context.open():
-            if keep_going:
+        if keep_going:
+            restore()
+        else:
+            with pytest.raises(S3RetryingError, match="S3 GetObject failed"):
                 restore()
-            else:
-                with pytest.raises(S3RetryingError, match="S3 GetObject failed"):
-                    restore()
     finally:
         logger.remove(sink)
 
