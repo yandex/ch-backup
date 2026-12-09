@@ -10,15 +10,19 @@ from click.testing import CliRunner
 from ch_backup.backup.deduplication import (
     collect_dedup_references_for_batch_backup_deletion,
 )
-from ch_backup.backup.metadata import BackupMetadata, CloudStorageMetadata, PartMetadata
+from ch_backup.backup.metadata import (
+    BackupMetadata,
+    BackupState,
+    CloudStorageMetadata,
+    PartMetadata,
+)
 from ch_backup.backup.metadata.cloud_storage_metadata import CloudStorageBackup
 from ch_backup.cli import (
-    adopt_cloud_storage_command,
     delete_command,
     list_command,
     purge_command,
 )
-from ch_backup.exceptions import StorageError
+from ch_backup.exceptions import InvalidBackupStruct, StorageError
 from tests.unit.test_disks import BACKUP_DISK_CLICKHOUSE_CONFIG, _make_temporary_disks
 from tests.unit.test_layout import fallback_context_fixture
 
@@ -220,17 +224,6 @@ def test_pending_cleanup_protects_escaped_and_legacy_paths(marker_storage, mutat
     )
 
 
-def test_pending_cleanup_rejects_unknown_cloud_ownership(marker_storage):
-    """No references do not prove ownership of a sanitized cloud prefix."""
-    layout, storage, objects = marker_storage
-    marker = layout.save_delete_pending("old", "missing_metadata", ["new"])
-    objects["ch_backup/old/cloud_storage/disk/shared-object"] = "data"
-    with pytest.raises(StorageError, match="ownership"):
-        clean_pending(layout, [])
-    storage.delete_files.assert_not_called()
-    assert layout.get_delete_pending("old") == marker
-
-
 @pytest.fixture(name="pending_context")
 def pending_context_fixture():
     """Run actual delete and purge against a mutable object inventory."""
@@ -314,25 +307,11 @@ def test_pending_policy_requires_distributed_writer_lock(pending_context):
     storage.delete_files.assert_not_called()
 
 
-def test_cloud_claim_cannot_adopt_legacy_objects_or_conflicting_owner(pending_context):
-    """Only an empty prefix can acquire ownership before any cloud write."""
-    _, layout, _, objects = pending_context
-    objects["ch_backup/old/cloud_storage/disk/legacy"] = "data"
-    with pytest.raises(StorageError, match="adopt-cloud-storage"):
-        layout.claim_cloud_storage("old")
-    assert not layout.cloud_storage_owned("old")
-    layout.claim_cloud_storage("fresh-backup")
-    assert layout.cloud_storage_owned("fresh-backup")
-    with pytest.raises(StorageError, match="ownership"):
-        layout.claim_cloud_storage("fresh_backup")
-
-
-def test_cloud_cleanup_removes_claimed_payload_only_after_links_disappear(
+def test_cloud_cleanup_removes_payload_only_after_links_disappear(
     pending_context,
 ):
     """A retained reference protects the entire cloud group until a fresh empty scan."""
     backup, layout, _, objects = pending_context
-    layout.claim_cloud_storage("old")
     objects["ch_backup/old/cloud_storage/disk/shared"] = "data"
     objects["ch_backup/old/disks/disk.tar"] = "metadata"
     layout.save_delete_pending("old", "missing_metadata")
@@ -355,7 +334,7 @@ def test_strict_inventory_ignores_only_empty_prefixes(pending_context, nonempty)
     assert unreadable == ({"deleted": "missing_metadata"} if nonempty else {})
 
 
-def test_strict_inventory_requires_proof_for_cloud_companions(pending_context):
+def test_strict_inventory_reports_missing_metadata_for_similar_names(pending_context):
     """A similar name and cloud-only contents cannot hide unknown outgoing links."""
     _, layout, _, objects = pending_context
     raw = json.loads(objects["ch_backup/old/backup_struct.json"])
@@ -365,12 +344,6 @@ def test_strict_inventory_requires_proof_for_cloud_companions(pending_context):
     unreadable: dict[str, str] = {}
     layout.get_backups(True, unreadable=unreadable, strict_inventory=True)
     assert unreadable == {"x_y": "missing_metadata"}
-    del objects["ch_backup/x_y/disks/disk.tar"]
-    layout.claim_cloud_storage("x-y")
-    objects["ch_backup/x_y/disks/disk.tar"] = "metadata"
-    unreadable.clear()
-    layout.get_backups(True, unreadable=unreadable, strict_inventory=True)
-    assert not unreadable
 
 
 @pytest.mark.parametrize("encrypted", [False, True])
@@ -503,17 +476,15 @@ def test_batch_reads_retained_full_once_for_all_pending_backups(pending_context)
 def test_cloud_cleanup_retry_keeps_intent_and_deletes_payload_once(
     pending_context, name
 ):
-    """One cleanup pass handles both cloud layouts and retains intent on wait failure."""
+    """A failed cleanup keeps the deletion intent until all data is gone."""
     _, layout, storage, objects = pending_context
-    layout.claim_cloud_storage(name)
-    cloud = f"{layout.get_cloud_storage_path(name)}/cloud_storage/disk/object"
+    cloud = f"{layout.get_backup_path(name)}/cloud_storage/disk/object"
     objects[cloud] = "data"
     layout.save_delete_pending(name, "missing_metadata")
     storage.wait.side_effect = [RuntimeError("delete failed"), None]
     with pytest.raises(StorageError):
         layout.clean_pending_backup(name, {}, set())
     assert layout.get_delete_pending(name) is not None
-    assert layout.cloud_storage_owned(name)
     assert layout.clean_pending_backup(name, {}, set())
     deleted = [
         key
@@ -524,100 +495,88 @@ def test_cloud_cleanup_retry_keeps_intent_and_deletes_payload_once(
     assert deleted[-1] == f"ch_backup/{name}/delete_pending.json"
 
 
-@pytest.fixture(name="legacy_cloud")
-def legacy_cloud_fixture(pending_context):
-    """Represent the old dashed-name layout without an ownership claim."""
-    backup, layout, storage, objects = pending_context
-    meta = layout.get_backup("old")
-    assert meta is not None
-    objects.clear()
-    meta.name = "legacy-backup"
-    meta.cloud_storage = CloudStorageMetadata(disks=["s3"], data_copied=True)
-    for light, filename in (
-        (False, "backup_struct.json"),
-        (True, "backup_light_struct.json"),
-    ):
-        objects[f"ch_backup/legacy-backup/{filename}"] = meta.dump_json(light=light)
-    objects["ch_backup/legacy_backup/disks/s3.tar"] = "metadata"
-    objects["ch_backup/legacy_backup/cloud_storage/s3/object"] = "payload"
-    return backup, layout, storage, objects
-
-
-def test_explicit_legacy_adoption_unblocks_delete(legacy_cloud):
-    """An operator can migrate a known legacy owner without changing its payload."""
-    backup, layout, _, objects = legacy_cloud
-    before = objects.copy()
-    with pytest.raises(StorageError, match="legacy_backup"):
-        backup.delete("legacy-backup", False)
-    runner = CliRunner()
-    app = Group(commands=[adopt_cloud_storage_command])
-    result = runner.invoke(
-        app, ["adopt-cloud-storage", "legacy-backup"], obj={"backup": backup}
+@pytest.fixture(name="referenced_legacy_cloud")
+def referenced_legacy_cloud_fixture(pending_context):
+    """The child uses one local part from an original backup that also stored S3 data."""
+    manager, layout, storage, objects = pending_context
+    owner = layout.get_backup("old")
+    owner.state = BackupState.FAILED
+    owner.cloud_storage = CloudStorageMetadata(
+        disks=["s3"], compression=False, data_copied=True
     )
-    assert result.exit_code != 0
-    assert objects == before
-    result = runner.invoke(
-        app,
-        ["adopt-cloud-storage", "legacy-backup", "--confirm-owner"],
-        obj={"backup": backup},
-    )
-    assert result.exit_code == 0, result.output
-    assert layout.cloud_storage_owned("legacy-backup")
-    assert all(objects[key] == value for key, value in before.items())
-    backup.adopt_cloud_storage("legacy-backup")
-    assert backup.delete("legacy-backup", False)[0] == "legacy-backup"
-    assert not objects
+    layout.upload_backup_metadata(owner)
+    archive = "ch_backup/old/disks/s3/db/table.tar"
+    objects[archive] = "disk metadata"
+    layout.save_delete_pending("target", "metadata_unavailable")
+    return manager, layout, storage, objects, archive
 
 
-@pytest.mark.parametrize(
-    "obstacle", ["full", "collision", "pending", "owner", "lock", "write"]
-)
-def test_legacy_adoption_refuses_unknown_or_conflicting_ownership(
-    legacy_cloud, obstacle
+def test_purge_partial_finishes_target_and_keeps_shared_parts(
+    referenced_legacy_cloud,
 ):
-    """Failed validation or persistence never grants ownership or removes data."""
-    backup, layout, storage, objects = legacy_cloud
-    if obstacle == "full":
-        del objects["ch_backup/legacy-backup/backup_struct.json"]
-    elif obstacle == "collision":
-        objects["ch_backup/legacy_backup/backup_struct.json"] = "unreadable"
-    elif obstacle == "pending":
-        layout.save_delete_pending("legacy-backup", "missing_metadata")
-    elif obstacle == "owner":
-        objects["ch_backup/legacy_backup/.cloud_storage_owner.json"] = json.dumps(
-            {"version": 1, "backup_name": "legacy_backup"}
-        )
-    elif obstacle == "lock":
-        getattr(backup, "_context").lock_conf = {"zk_flock": False}
-    else:
-        storage.upload_data.side_effect = StorageError("S3 unavailable")
-    before = objects.copy()
-    with pytest.raises(StorageError):
-        backup.adopt_cloud_storage("legacy-backup")
-    assert objects == before
-    storage.delete_files.assert_not_called()
+    manager, layout, _, objects, archive = referenced_legacy_cloud
+    assert manager.delete("target", purge_partial=True)[0] == "target"
+    assert layout.get_delete_pending("target") is None
+    assert archive not in objects
+    assert "ch_backup/old/data/db/table/all_1_1_0/data.bin" in objects
+    assert "ch_backup/old/data/db/table/all_2_2_0/data.bin" not in objects
+    assert layout.get_backup("old").state == BackupState.PARTIALLY_DELETED
+    assert layout.get_backup("new").state == BackupState.CREATED
 
 
-@pytest.mark.parametrize("name", ["plain", "with-dash"])
-@pytest.mark.parametrize("whole", [False, True])
-def test_cloud_deletion_requires_ownership_before_touching_payload(
-    pending_context, name, whole
+@pytest.mark.parametrize("key", ["disks/s3/db/other.tar", "cloud_storage/s3/extra"])
+def test_partial_cleanup_removes_files_only_from_its_own_prefix(
+    referenced_legacy_cloud, key
 ):
-    """Both deletion paths preserve unknown cloud data, including same-name prefixes."""
-    _, layout, storage, objects = pending_context
-    objects[f"ch_backup/{name}/data/part/data.bin"] = "local"
-    cloud = layout.get_cloud_storage_data_path(name) + "/s3/object"
-    objects[cloud] = "cloud"
+    """Partial cleanup deletes unlisted files and preserves the child backup."""
+    manager, _, _, objects, _ = referenced_legacy_cloud
+    objects[f"ch_backup/old/{key}"] = "old"
+    objects[f"ch_backup/new/{key}"] = "child"
+    assert manager.delete("old", purge_partial=False)[0] is None
+    assert f"ch_backup/old/{key}" not in objects
+    assert objects[f"ch_backup/new/{key}"] == "child"
+    assert "ch_backup/old/data/db/table/all_1_1_0/data.bin" in objects
+
+
+@pytest.mark.parametrize("has_archive", [True, False])
+def test_missing_referenced_part_stops_the_batch(referenced_legacy_cloud, has_archive):
+    manager, layout, _, objects, archive = referenced_legacy_cloud
+    if not has_archive:
+        del objects[archive]
+    owner = layout.get_backup("old")
+    part = owner.find_part("db", "table", "all_1_1_0")
+    owner.remove_parts(owner.get_table("db", "table"), [part])
+    layout.upload_backup_metadata(owner)
     before = objects.copy()
-    unfreeze = MagicMock()
-    with pytest.raises(StorageError, match="not owned"):
-        if whole:
-            layout.delete_backup(name, unfreeze)
-        else:
-            layout.delete_backup_cloud_files(name)
+    with pytest.raises(InvalidBackupStruct, match="Referenced part db.table/all_1_1_0"):
+        manager.delete("target", purge_partial=True)
     assert objects == before
-    storage.delete_files.assert_not_called()
-    unfreeze.assert_not_called()
+
+
+def test_partial_deletion_retries_remaining_cloud_files(referenced_legacy_cloud):
+    """Retry removes the remaining archive and preserves the referenced local part."""
+    manager, layout, storage, objects, archive = referenced_legacy_cloud
+    blob = "ch_backup/old/cloud_storage/s3/object"
+    objects[blob] = "payload"
+    delete_files = storage.delete_files.side_effect
+
+    def interrupt_cloud_deletion(remote_paths, **kwargs):
+        """Fail one deletion batch after removing the other objects."""
+        if archive in remote_paths:
+            delete_files([path for path in remote_paths if path != archive], **kwargs)
+            raise RuntimeError("interrupted")
+        delete_files(remote_paths, **kwargs)
+
+    storage.delete_files.side_effect = interrupt_cloud_deletion
+    with pytest.raises(StorageError, match="Failed to delete files"):
+        manager.delete("old", purge_partial=False)
+    assert blob not in objects
+    assert archive in objects
+    assert layout.get_backup("old").state == BackupState.FAILED
+    storage.delete_files.side_effect = delete_files
+    manager.delete("old", purge_partial=False)
+    assert archive not in objects
+    assert "ch_backup/old/data/db/table/all_1_1_0/data.bin" in objects
 
 
 def test_named_owner_preserves_published_restore_descriptor(pending_context):

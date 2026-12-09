@@ -752,7 +752,7 @@ class ClickHouseBackupDisks(ClickHouseDiskManager):
     """
 
     def __enter__(self) -> "ClickHouseBackupDisks":
-        self._backup_layout.claim_cloud_storage(self._backup_meta.name)
+        self._backup_layout.write_legacy_cloud_owner(self._backup_meta.name)
         self._read_configured_disks()
         self._render_ch_disks_config()
         try:
