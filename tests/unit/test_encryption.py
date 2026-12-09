@@ -6,8 +6,8 @@ from nacl.exceptions import CryptoError
 
 from ch_backup.config import DEFAULT_CONFIG
 from ch_backup.encryption import (
+    build_data_encryption_identity,
     get_cloud_storage_data_encryption_config,
-    get_cloud_storage_data_encryption_metadata,
     get_encryption,
     validate_cloud_storage_data_encryption_config,
 )
@@ -58,7 +58,7 @@ def test_validate_cloud_storage_data_encryption_config() -> None:
         "encryption": {"type": "nacl", "key": "k" * 32, "chunk_size": 1024},
         "cloud_storage": {"data_encryption": {}},
     }
-    metadata = get_cloud_storage_data_encryption_metadata(config["encryption"])
+    metadata = build_data_encryption_identity(config["encryption"])
 
     assert (
         validate_cloud_storage_data_encryption_config(config, metadata)
