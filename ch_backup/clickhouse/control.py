@@ -770,7 +770,8 @@ class ClickhouseCTL:
     def restore_node(self) -> str:
         """Identify the ClickHouse node behind the configured HTTP endpoint."""
         return self._ch_client.query(
-            "SELECT " + self._restore_node_sql() + " FORMAT TSVRaw"
+            "SELECT " + self._restore_node_sql() + " FORMAT TSVRaw",
+            allow_redirects=False,
         )
 
     def _restore_node_sql(self) -> str:
@@ -787,6 +788,7 @@ class ClickhouseCTL:
             query,
             settings={"query_id": query_id, **ATTACH_LOG_SETTINGS},
             should_retry=False,
+            allow_redirects=False,
         )
         if actual_node != node or not self._wait_query(
             re.compile(re.escape(query)), query_id, node, running=False
@@ -855,7 +857,10 @@ class ClickhouseCTL:
         while True:
             try:
                 row = self._ch_client.query(
-                    sql, settings={"param_attempt": query_id}, should_retry=False
+                    sql,
+                    settings={"param_attempt": query_id},
+                    should_retry=False,
+                    allow_redirects=False,
                 )["data"][0]
             except ClickhouseMissingDependency as error:
                 if running or not error.has_error_name("UNKNOWN_TABLE"):
