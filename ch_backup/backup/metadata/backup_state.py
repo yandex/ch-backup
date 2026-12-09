@@ -1,28 +1,39 @@
 """Backup lifecycle states and the operations they support."""
 
 import json
-from dataclasses import dataclass
-from typing import ClassVar
+from enum import Enum
 
 from ch_backup.exceptions import ClickhouseBackupError, UnknownBackupStateError
 
 
-@dataclass(frozen=True)
-class BackupState:
+class BackupState(Enum):
     """Preserve the stored state, including values introduced by newer writers."""
 
-    value: str
+    CREATED = "created"
+    CREATING = "creating"
+    DELETING = "deleting"
+    PARTIALLY_DELETED = "partially_deleted"
+    FAILED = "failed"
 
-    CREATED: ClassVar["BackupState"]
-    CREATING: ClassVar["BackupState"]
-    DELETING: ClassVar["BackupState"]
-    PARTIALLY_DELETED: ClassVar["BackupState"]
-    FAILED: ClassVar["BackupState"]
-
-    def __post_init__(self) -> None:
-        """Reject malformed metadata while preserving every non-empty string."""
-        if not isinstance(self.value, str) or not self.value:
+    @classmethod
+    def _missing_(cls, value: object) -> "BackupState":
+        """Preserve a new state without registering it as a supported enum member."""
+        if not isinstance(value, str) or not value:
             raise ValueError("Backup state must be a non-empty string")
+        state = object.__new__(cls)
+        state._name_ = ""
+        state._value_ = value
+        return state
+
+    def __eq__(self, other: object) -> bool:
+        """Compare stored values so unknown states from separate manifests match."""
+        if not isinstance(other, BackupState):
+            return NotImplemented
+        return self.value == other.value
+
+    def __hash__(self) -> int:
+        """Hash the stored value used for equality."""
+        return hash(self.value)
 
     def __str__(self) -> str:
         """Show printable states verbatim and quote whitespace or control characters."""
@@ -37,38 +48,32 @@ class BackupState:
     @property
     def fails_check_if_broken(self) -> bool:
         """Make a broken completed backup or an unrecognized state visible to monitoring."""
-        return self == self.CREATED or not self.is_known
+        return self == BackupState.CREATED or not self.is_known
 
     @property
     def is_known(self) -> bool:
         """Check whether this version understands the stored state."""
-        return self in (
-            self.CREATED,
-            self.CREATING,
-            self.DELETING,
-            self.PARTIALLY_DELETED,
-            self.FAILED,
-        )
+        return type(self).__members__.get(self.name) is self
 
     @property
     def can_purge_partial(self) -> bool:
         """Check whether partial cleanup may select this state."""
         return self in (
-            self.CREATING,
-            self.FAILED,
-            self.DELETING,
-            self.PARTIALLY_DELETED,
+            BackupState.CREATING,
+            BackupState.FAILED,
+            BackupState.DELETING,
+            BackupState.PARTIALLY_DELETED,
         )
 
     @property
     def can_resume_copy(self) -> bool:
         """Check whether completed copy scopes can be reused."""
-        return self in (self.CREATING, self.FAILED)
+        return self in (BackupState.CREATING, BackupState.FAILED)
 
     @property
     def has_published_parts(self) -> bool:
         """Check whether surviving parts can serve as published copy owners."""
-        return self in (self.CREATED, self.PARTIALLY_DELETED)
+        return self in (BackupState.CREATED, BackupState.PARTIALLY_DELETED)
 
     def require_known(self, backup_name: str) -> None:
         """Refuse to operate on a backup in an unrecognized state."""
@@ -80,15 +85,8 @@ class BackupState:
     def require_copy_source(self, backup_name: str) -> None:
         """Require a completed source backup for a copy including files."""
         self.require_known(backup_name)
-        if self != self.CREATED:
+        if self != BackupState.CREATED:
             raise ClickhouseBackupError(
                 f'Backup {backup_name} is in the state "{self.value}", '
-                f'only backups in the state "{self.CREATED.value}" can be copied'
+                f'only backups in the state "{BackupState.CREATED.value}" can be copied'
             )
-
-
-BackupState.CREATED = BackupState("created")
-BackupState.CREATING = BackupState("creating")
-BackupState.DELETING = BackupState("deleting")
-BackupState.PARTIALLY_DELETED = BackupState("partially_deleted")
-BackupState.FAILED = BackupState("failed")
