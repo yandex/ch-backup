@@ -8,6 +8,7 @@ import pytest
 from kazoo.exceptions import ConnectionLoss, LockTimeout
 
 from ch_backup.backup.copy_report import BackupCopyResult, CopyReport
+from ch_backup.backup.sources import BackupSources
 from ch_backup.ch_backup import ClickhouseBackup
 from ch_backup.config import Config
 from ch_backup.exceptions import TerminatingSignal
@@ -159,6 +160,25 @@ def _zk_lock():
         ctl = ZookeeperCTL(config["zookeeper"])
         manager = LockManager(config["lock"], ctl)(operation="TEST")
         yield manager, ctl.zk_client, factory.return_value
+
+
+@pytest.mark.parametrize("exitcode", [0, 71])
+def test_data_restore_timeout_uses_configured_exitcode(exitcode):
+    """Use the configured exit code when a data restore cannot acquire its lock."""
+    config = _config()
+    config["lock"]["exitcode"] = exitcode
+    ctl = MagicMock()
+    ctl.zk_client.__enter__.return_value.Lock.return_value.acquire.return_value = False
+    locker = LockManager(config["lock"], ctl)
+    backup = ClickhouseBackup(config)
+    context = MagicMock(locker=locker)
+    context.backup_layout.get_backup.return_value.copy_encryption = None
+    backup.__dict__["_context"] = context
+
+    with pytest.raises(SystemExit) as failure:
+        backup.restore(BackupSources.for_restore(data=True), "new", [], [])
+    assert failure.value.code == exitcode
+    context.backup_layout.get_backup.assert_called_once_with("new", True)
 
 
 def test_release_failure_closes_zookeeper(zk_lock):

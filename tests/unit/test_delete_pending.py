@@ -25,6 +25,7 @@ from ch_backup.cli import (
 from ch_backup.exceptions import InvalidBackupStruct, StorageError
 from tests.unit.test_disks import BACKUP_DISK_CLICKHOUSE_CONFIG, _make_temporary_disks
 from tests.unit.test_layout import fallback_context_fixture
+from tests.unit.utils import set_manifest_states
 
 
 def clean_pending(layout, retained):
@@ -249,6 +250,49 @@ def pending_context_fixture():
     storage.list_dir.side_effect = list_dir
     storage.delete_files.side_effect = delete_files
     return backup, layout, storage, objects
+
+
+@pytest.mark.parametrize("name", ["new", "old"], ids=["retained", "deletion-target"])
+@pytest.mark.parametrize("delete_unreadable", [False, True])
+def test_purge_rejects_stale_light_before_writes(
+    pending_context, name, delete_unreadable
+):
+    """A disagreement must preserve the whole batch and all references."""
+    backup, _, storage, objects = pending_context
+    set_manifest_states(objects, name, light="created", full="future_status")
+    before = objects.copy()
+
+    with pytest.raises(
+        InvalidBackupStruct, match=rf"{name}.*light .*created.*full .*future_status"
+    ):
+        backup.purge(delete_unreadable=delete_unreadable)
+
+    assert objects == before
+    storage.upload_file.assert_not_called()
+    storage.upload_data.assert_not_called()
+    storage.delete_files.assert_not_called()
+
+
+@pytest.mark.parametrize("quota", [0, 1])
+def test_purge_protects_unknown_backups_and_their_references(pending_context, quota):
+    """Keep unknown backups outside the quota and preserve the parts they reference."""
+    backup, layout, _, objects = pending_context
+    set_manifest_states(objects, "new", light="future_status", full="future_status")
+    getattr(backup, "_context").config["retain_count"] = quota
+    before = objects.copy()
+
+    backup.purge()
+
+    assert (
+        objects["ch_backup/new/backup_struct.json"]
+        == before["ch_backup/new/backup_struct.json"]
+    )
+    assert layout.get_backup("new").get_parts()[0].link == "old"
+    assert objects["ch_backup/old/data/db/table/all_1_1_0/data.bin"] == "payload"
+    if quota:
+        assert objects == before
+    else:
+        assert "ch_backup/old/data/db/table/all_2_2_0/data.bin" not in objects
 
 
 @pytest.mark.parametrize("corrupt", [False, True])

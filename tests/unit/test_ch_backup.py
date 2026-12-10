@@ -38,7 +38,7 @@ from ch_backup.clickhouse.client import ClickhouseError
 from ch_backup.clickhouse.disks import ClickHouseTemporaryDisks
 from ch_backup.clickhouse.models import Database
 from ch_backup.config import DEFAULT_CONFIG, Config
-from ch_backup.encryption import get_cloud_storage_data_encryption_metadata
+from ch_backup.encryption import build_data_encryption_identity
 from ch_backup.exceptions import (
     ClickhouseBackupError,
     ConfigurationError,
@@ -516,6 +516,7 @@ def _mock_backup_metadata(name: str, **attributes: object) -> Mock:
     """Build a minimal named backup for deletion tests."""
     attributes.setdefault("copy_scopes", {})
     meta = Mock(state=BackupState.CREATED, **attributes)
+    meta.files_copied.side_effect = lambda: BackupMetadata.files_copied(meta)
     meta.name = name
     return meta
 
@@ -1360,12 +1361,9 @@ def test_wrong_export_key_fails_before_restore(
     config = Config(str(path))
     config["encryption"]["key"] = "a" * 32
     backup = ClickhouseBackup(config)
-    target = get_cloud_storage_data_encryption_metadata(
-        {**config["encryption"], "key": "b" * 32}
-    )
+    target = build_data_encryption_identity({**config["encryption"], "key": "b" * 32})
     metadata = MagicMock(copy_encryption={"version": 1, "target": target})
     context = MagicMock()
-    context.backup_layout.export_is_published.return_value = True
     backup.__dict__["_context"] = context
     with (
         patch.object(backup, "_get_backup", return_value=metadata),

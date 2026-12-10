@@ -50,6 +50,8 @@ class ReplicaLayout(BackupLayout):
 
     # pylint: disable=too-many-instance-attributes
 
+    stores_light_metadata = False
+
     def __init__(
         self,
         config: Config,

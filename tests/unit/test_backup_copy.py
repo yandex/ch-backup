@@ -34,12 +34,14 @@ from ch_backup.backup.metadata.cloud_storage_metadata import (
 )
 from ch_backup.config import DEFAULT_CONFIG
 from ch_backup.encryption import (
-    get_cloud_storage_data_encryption_metadata,
+    build_data_encryption_identity,
     get_encryption_class,
 )
 from ch_backup.exceptions import (
+    BackupMetadataDecryptionError,
     ClickhouseBackupError,
     ConfigurationError,
+    InvalidBackupStruct,
     StorageError,
     TerminatingSignal,
 )
@@ -257,6 +259,11 @@ class FakeLayout:
                 self.copied.append(entry)
                 self._copy_content(entry)
                 if self.store:
+                    source_key = (storage_id(entry.src_storage), entry.src_path)
+                    if source_key in self.store.data:
+                        self.store.data[
+                            (storage_id(entry.dst_storage), entry.dst_path)
+                        ] = self.store.data[source_key]
                     self.store.buckets.setdefault(storage_id(entry.dst_storage), {})[
                         entry.dst_path
                     ] = entry.dst_size
@@ -372,6 +379,7 @@ def _backup(
     database: str = "db1",
     table_uuid: str | None = None,
     cloud_storage_disks: list[str] | None = None,
+    local_key: str | None = "k" * 32,
 ) -> BackupMetadata:
     parts = parts or {}
     size = sum(p["bytes"] for p in parts.values())
@@ -389,6 +397,15 @@ def _backup(
                 "bytes": size,
                 "real_bytes": real_size,
                 "labels": {},
+                **(
+                    {
+                        "local_data_encryption": build_data_encryption_identity(
+                            {**DEFAULT_CONFIG["encryption"], "key": local_key}
+                        )
+                    }
+                    if local_key is not None
+                    else {}
+                ),
                 "version": "1.0.0",
                 "ch_version": "25.3.1.1",
             },
@@ -730,7 +747,7 @@ def test_copy_skips_created_backup_with_different_data_encryption(
 ) -> None:
     ctx = _cloud_storage_context()
     target = copy.deepcopy(ctx.layout.backups["b1"])
-    target.cloud_storage.data_encryption = get_cloud_storage_data_encryption_metadata(
+    target.cloud_storage.data_encryption = build_data_encryption_identity(
         {
             "type": "nacl",
             "key": "x" * 32,
@@ -2579,6 +2596,9 @@ def test_copy_reuses_materialized_parts_from_skipped_backup(
 ) -> None:
     ctx = CopyTestContext(
         [
+            _backup(
+                "a", state=BackupState.PARTIALLY_DELETED, parts={"all_1_1_0": _part()}
+            ),
             _backup(
                 "b", parts={"all_1_1_0_2": _part(link="a", link_part_name="all_1_1_0")}
             ),
@@ -4547,15 +4567,16 @@ def test_materialized_reuse_resolves_the_same_stored_dependency(change, equal):
     )
     first = PartMetadata(**fields)
     second = PartMetadata(**{**fields, **change})
+    backup = _backup("child")
     assert (
-        BackupCopier._materialized_part_key(first)
-        == BackupCopier._materialized_part_key(second)
+        BackupCopier._materialized_part_key(first, backup)
+        == BackupCopier._materialized_part_key(second, backup)
     ) is equal
     first.raw_metadata.link_part_name = None
     first.name = "all_1_1_0_9"
     assert BackupCopier._materialized_part_key(
-        first
-    ) != BackupCopier._materialized_part_key(second)
+        first, backup
+    ) != BackupCopier._materialized_part_key(second, backup)
 
 
 @pytest.mark.parametrize(
@@ -4707,3 +4728,133 @@ def test_export_of_staged_cloud_owner(embedded: bool) -> None:
     )
     assert payload.encrypt == (not embedded)
     assert payload.dst_size > 100
+
+
+def test_completed_copy_accepts_missing_source_identity():
+    """A read-only retry skips a complete copy after an older source writer drops the field."""
+    ctx = CopyTestContext([_backup("a", local_key=None)], [_backup("a")])
+    assert ctx.copy(["a"], scopes=["files"]) == ([], ["a"])
+    assert not ctx.target_layout.uploaded
+
+
+def _interrupted_schema_copy():
+    """Leave a confirmed first file and interrupt the second file of an ordinary copy."""
+    backup = _backup("a", local_key=None)
+    backup.encrypted = False
+    ctx = CopyTestContext([backup])
+    ctx.target_layout.store = ctx.store
+    ctx.target_config["copy"]["server_side_copy_mode"] = "disabled"
+    source = ctx.store.engine(ctx.config["storage"])
+    source.upload_data(b"old", "ch_backup/a/metadata/a.tar")
+    source.upload_data(b"two", "ch_backup/a/metadata/b.tar")
+    ctx.target_layout.object_errors["ch_backup/a/metadata/b.tar"] = StorageError(
+        "interrupted"
+    )
+    with pytest.raises(StorageError, match="interrupted"):
+        ctx.copy(["a"])
+    ctx.target_layout.object_errors.clear()
+    return ctx
+
+
+def test_source_owner_read_failures_are_reported():
+    """A storage outage while reading a linked owner propagates before any publication."""
+    child = _backup(
+        "child", parts={f"all_{i}_{i}_0": _part(link="owner") for i in range(10)}
+    )
+    ctx = CopyTestContext([child])
+    read = ctx.layout.get_backup
+    owners = []
+
+    def read_owner(name, *args, **kwargs):
+        """Fail the same metadata read that an S3 outage would interrupt."""
+        if name == "owner":
+            owners.append(name)
+            raise StorageError("source owner unavailable")
+        return read(name, *args, **kwargs)
+
+    report = CopyReport()
+    with (
+        patch.object(ctx.layout, "get_backup", side_effect=read_owner),
+        pytest.raises(ClickhouseBackupError, match="Copy failed"),
+    ):
+        ctx.copy(["child"], keep_going=True, report=report)
+    assert owners == ["owner"]
+    assert (
+        report.backups[0].errors[0]["message"]
+        == "StorageError: source owner unavailable"
+    )
+    assert ctx.target_layout.backups["child"].state == BackupState.FAILED
+
+
+def test_invalid_local_key_descriptor_is_rejected():
+    """An explicitly unsupported key descriptor cannot take the legacy fallback."""
+    raw = _backup("a").dump()
+    raw["meta"]["local_data_encryption"]["version"] = 2
+    with pytest.raises(
+        InvalidBackupStruct, match="Invalid local_data_encryption descriptor"
+    ):
+        BackupMetadata.load(raw)
+
+
+def test_keyless_copy_materializes_a_part_with_unreadable_legacy_owner():
+    """Copy the original TAR when only its owner's full JSON needs an unavailable key."""
+    part = "all_1_1_0"
+    child = _backup("child", parts={part: _part(link="owner")})
+    ctx = CopyTestContext([child])
+    ctx.config["encryption"]["key"] = ctx.target_config["encryption"]["key"] = None
+    ctx.target_config["copy"]["server_side_copy_mode"] = "disabled"
+    ctx.target_layout.store = ctx.store
+    path = f"data/db1/t1/{part}/{part}.tar"
+    ctx.store.engine(ctx.config["storage"]).upload_data(
+        b"ciphertext", f"ch_backup/owner/{path}"
+    )
+    read = ctx.layout.get_backup
+
+    def read_backup(name, *args, **kwargs):
+        """Keep the child readable and require the old key for the owner's metadata."""
+        if name == "owner":
+            raise BackupMetadataDecryptionError("legacy owner metadata")
+        return read(name, *args, **kwargs)
+
+    with patch.object(ctx.layout, "get_backup", side_effect=read_backup):
+        ctx.copy(["child"])
+    assert ctx.target_layout.backups["child"].get_parts()[0].link is None
+    assert ctx.target_layout.backups["child"].local_data_encryption is None
+    assert (
+        ctx.store.engine(ctx.target_config["storage"]).download_data(
+            f"ch_backup_copy/child/{path}"
+        )
+        == b"ciphertext"
+    )
+
+
+@pytest.mark.parametrize("mode", ["disabled", "strict"])
+def test_plaintext_resume_writes_only_the_missing_file(mode, monkeypatch):
+    """Reuse plaintext confirmations without reading file contents during planning."""
+    ctx = _interrupted_schema_copy()
+    ctx.target_config["copy"]["server_side_copy_mode"] = mode
+    source = ctx.store.engine(ctx.config["storage"])
+    target = ctx.store.engine(ctx.target_config["storage"])
+
+    def copy_probe(engine, _bucket, src, dst):
+        """Perform the successful server-side probe in fixture storage."""
+        engine.upload_data(source.download_data(src), dst)
+        return True
+
+    monkeypatch.setattr(FakeEngine, "try_copy_object", copy_probe)
+    report = CopyReport()
+    with patch.object(
+        FakeEngine,
+        "create_multipart_download",
+        side_effect=AssertionError("unexpected payload read"),
+        create=True,
+    ):
+        ctx.copy(["a"], report=report)
+    assert (report.backups[0].objects_copied, report.backups[0].objects_skipped) == (
+        1,
+        1,
+    )
+    assert [
+        target.download_data(f"ch_backup_copy/a/metadata/{name}.tar")
+        for name in ("a", "b")
+    ] == [b"old", b"two"]

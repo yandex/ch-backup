@@ -5,9 +5,11 @@ Data part deduplication.
 from collections import defaultdict
 from copy import copy
 from datetime import timedelta
-from typing import Iterator, Sequence
+from functools import cache, lru_cache
+from typing import Callable, Iterator, Sequence
 
 from ch_backup import logging
+from ch_backup.backup.copy_deduplication import local_files_published
 from ch_backup.backup.layout import BackupLayout
 from ch_backup.backup.metadata import (
     BackupMetadata,
@@ -18,8 +20,12 @@ from ch_backup.backup.metadata import (
 from ch_backup.backup_context import BackupContext
 from ch_backup.clickhouse.models import Database, FrozenPart, Table
 from ch_backup.config import as_datetime
-from ch_backup.encryption import get_cloud_storage_data_encryption_metadata
-from ch_backup.exceptions import StorageError
+from ch_backup.encryption import (
+    build_data_encryption_identity,
+    read_local_data_encryption,
+)
+from ch_backup.exceptions import StorageError, is_broken_executor
+from ch_backup.storage.engine.s3 import S3RetryingError
 from ch_backup.util import Slotted, sql_string_literal, utcnow
 
 
@@ -155,14 +161,14 @@ def collect_dedup_info(
         if not backup_age_limit or backup.start_time < backup_age_limit:
             break
 
-        if backup.schema_only:
+        if backup.schema_only or not backup.state.is_known:
             continue
 
         if backup.copy_encryption is not None:
             encryption = context.config_root["encryption"]
             if not encryption.get("key") or (
                 backup.copy_encryption.get("target")
-                != get_cloud_storage_data_encryption_metadata(encryption)
+                != build_data_encryption_identity(encryption)
             ):
                 continue
         dedup_backups.append(backup)
@@ -188,11 +194,61 @@ class _DatabaseToHandle:
         return self.replicated_tables_handled and self.nonreplicated_tables_handled
 
 
+def _local_read_key(context: BackupContext) -> dict | None:
+    """A plaintext backup can still link to encrypted parts readable with its configured key."""
+    if context.backup_meta.encrypted is not False:
+        return context.backup_meta.local_data_encryption
+    encryption = context.config_root["encryption"]
+    if isinstance(key := encryption.get("key"), str) and key:
+        return read_local_data_encryption(build_data_encryption_identity(encryption))
+    return None
+
+
+def _local_dedup_formats(
+    owner: BackupMetadata, target_key: dict | None
+) -> tuple[bool, ...]:
+    """Return the reusable local part formats for this owner."""
+    if (owner.copied_from or owner.copy_scopes) and not local_files_published(owner):
+        return ()
+    if (
+        owner.local_data_encryption is not None
+        and owner.local_data_encryption != target_key
+    ):
+        return (False,)
+    return (False, True)
+
+
+def _linked_owner_formats(
+    layout: BackupLayout,
+    read_full: Callable[[BackupMetadata], BackupMetadata],
+    read_key: dict | None,
+    owner: BackupMetadata | None,
+) -> tuple[bool, ...] | None:
+    """Return None for an unusable owner, or the local formats its parts can use."""
+    if owner is None or layout.get_delete_pending(owner.name) is not None:
+        return None
+    try:
+        full = read_full(owner)
+    except (StorageError, S3RetryingError) as error:
+        if is_broken_executor(error):
+            raise
+        logging.warning(
+            "Cannot verify deduplication owner {} ({})",
+            owner.name,
+            type(error).__name__,
+        )
+        return None
+    if not full.state.is_known:
+        return None
+    return _local_dedup_formats(full, read_key)
+
+
 def _populate_dedup_info(
     context: BackupContext,
     dedup_backups_with_light_meta: list[BackupMetadata],
     databases: Sequence[Database],
 ) -> None:
+    """Insert parts from readable backup owners into the deduplication table."""
     # pylint: disable=too-many-locals,too-many-branches
     layout = context.backup_layout
     # Used to check if part is already collected for deduplication
@@ -201,10 +257,24 @@ def _populate_dedup_info(
     verify_links = context.config["deduplication_verify_links"]
 
     databases_to_handle = {db.name: _DatabaseToHandle(db.name) for db in databases}
-    dedup_backup_names = {backup.name for backup in dedup_backups_with_light_meta}
-    for backup in dedup_backups_with_light_meta:
-        backup = layout.reload_backup(backup, use_light_meta=False)
+    candidates = {backup.name: backup for backup in dedup_backups_with_light_meta}
+    read_key = _local_read_key(context) if candidates else None
 
+    @lru_cache(maxsize=1)
+    def read_full(light: BackupMetadata) -> BackupMetadata:
+        """Share the last full manifest between owner checks and the ordered scan."""
+        return layout.reload_backup(light, use_light_meta=False)
+
+    @cache
+    def linked_owner_formats(name: str) -> tuple[bool, ...] | None:
+        """Validate each physical owner once per scan."""
+        return _linked_owner_formats(layout, read_full, read_key, candidates.get(name))
+
+    for light in candidates.values():
+        backup = read_full(light)
+        if not backup.state.is_known:
+            continue
+        local_formats = _local_dedup_formats(backup, read_key)
         # Process only replicated tables if backup is created on replica.
         only_replicated = context.backup_meta.hostname != backup.hostname
 
@@ -250,9 +320,16 @@ def _populate_dedup_info(
                         continue
 
                     owner_backup_name = part.resolve_stored_reference(backup.name).owner
-                    if part.link and owner_backup_name not in dedup_backup_names:
+                    owner_formats = (
+                        linked_owner_formats(owner_backup_name)
+                        if part.link
+                        else local_formats
+                    )
+                    if owner_formats is None or (
+                        part.disk_name not in backup.cloud_storage.disks
+                        and part.encrypted not in owner_formats
+                    ):
                         continue
-
                     part_dedup = PartDedupInfo(
                         database=db.name,
                         table=table.name,
@@ -452,6 +529,10 @@ def collect_dedup_references_for_batch_backup_deletion(
     retained_backups_light_meta: list[BackupMetadata],
     deleting_backup_names: set[str],
     referenced_by: dict[str, set[str]] | None = None,
+    *,
+    check_state: Callable[
+        [BackupMetadata, BackupMetadata], None
+    ] = BackupMetadata.check_state_for_delete,
 ) -> dict[str, DedupReferences]:
     """Collect protected parts and their retaining backups in one full scan."""
     dedup_references: dict[str, DedupReferences] = defaultdict(
@@ -460,6 +541,7 @@ def collect_dedup_references_for_batch_backup_deletion(
 
     for light_metadata in retained_backups_light_meta:
         backup = layout.reload_backup(light_metadata, use_light_meta=False)
+        check_state(light_metadata, backup)
         if backup.name in deleting_backup_names:
             raise StorageError("Deleting backup cannot be retained")
         referenced_parts: dict[str, int] = defaultdict(int)

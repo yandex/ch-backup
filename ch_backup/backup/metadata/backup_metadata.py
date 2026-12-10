@@ -9,15 +9,17 @@ import socket
 from contextlib import suppress
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Any, Iterator, Sequence
+from typing import Any, Iterator, Literal, Sequence
 
 from ch_backup.backup.metadata.access_control_metadata import AccessControlMetadata
+from ch_backup.backup.metadata.backup_state import BackupState
 from ch_backup.backup.metadata.cloud_storage_metadata import CloudStorageMetadata
 from ch_backup.backup.metadata.common import BackupStorageFormat
 from ch_backup.backup.metadata.detached_part_metadata import DetachedPartMetadata
 from ch_backup.backup.metadata.part_metadata import PartMetadata
 from ch_backup.backup.metadata.table_metadata import DataSkippedReason, TableMetadata
 from ch_backup.clickhouse.models import Database
+from ch_backup.encryption import read_local_data_encryption
 from ch_backup.exceptions import (
     ConfigurationError,
     InvalidBackupStruct,
@@ -35,16 +37,15 @@ def sanitize_backup_name(name: str) -> str:
     return name.replace("-", "_")
 
 
-class BackupState(Enum):
-    """
-    Backup states.
-    """
+class StaleBackupState(UnknownBackupStateError):
+    """The light record still has a known state after the full record changed."""
 
-    CREATED = "created"
-    CREATING = "creating"
-    DELETING = "deleting"
-    PARTIALLY_DELETED = "partially_deleted"
-    FAILED = "failed"
+    def __init__(self, backup: "BackupMetadata") -> None:
+        """Keep the corrected summary for replanning under the writer lock."""
+        super().__init__(
+            f"Full metadata of backup {backup.name} has unknown state {backup.state}"
+        )
+        self.summary = backup.to_light()
 
 
 class CopyScope(Enum):
@@ -129,6 +130,7 @@ class BackupMetadata:
         self.files_manifest: dict | None = None
         self.copy_reencrypted = False
         self.copy_encryption: dict[str, Any] | None = None
+        self.local_data_encryption: dict | None = None
         self.copy_scopes: dict[CopyScope, CopyScopeStatus] = {}
         self.copy_updated_at: datetime | None = None
         self._skipped_data_counts = (0, 0)
@@ -154,8 +156,10 @@ class BackupMetadata:
 
     @state.setter
     def state(self, value: BackupState) -> None:
-        if value not in BackupState:
-            raise UnknownBackupStateError
+        """Assign a state explicitly supported by this writer."""
+        if not isinstance(value, BackupState):
+            raise UnknownBackupStateError(f"Invalid state for backup {self.name}")
+        value.require_known(self.name)
         self._state = value
 
     @property
@@ -189,6 +193,32 @@ class BackupMetadata:
         """
         self.end_time = now()
 
+    def check_state_for_delete(self, full: "BackupMetadata") -> None:
+        """Replan deletion if this light record hides an unknown full state."""
+        if self.state.is_known and not full.state.is_known:
+            raise StaleBackupState(full)
+
+    def check_state_for_purge(self, full: "BackupMetadata") -> None:
+        """Stop purge if the manifests disagree and either state is unknown."""
+        if self.state != full.state and not (
+            self.state.is_known and full.state.is_known
+        ):
+            raise InvalidBackupStruct(
+                f"Backup {self.name} has different states in light ({self.state}) "
+                f"and full ({full.state}) metadata"
+            )
+
+    def files_copied(self) -> bool:
+        """Check whether an unfinished copy has completed its files scope."""
+        return (
+            self.state.can_resume_copy
+            and self.copy_scopes.get(CopyScope.FILES) == CopyScopeStatus.COMPLETED
+        )
+
+    def to_light(self) -> "BackupMetadata":
+        """Return the summary represented by the light manifest."""
+        return BackupMetadata.load(self.dump(light=True))
+
     def dump(self, light: bool = False) -> dict:
         """Serialize metadata with legacy part links for older readers."""
         databases = {} if light else self._databases_with_legacy_part_links()
@@ -199,6 +229,8 @@ class BackupMetadata:
         meta: dict[str, Any] = {}
         if self.copied_from:
             meta["copied_from"] = self.copied_from
+        if self.local_data_encryption is not None and self.copy_encryption is None:
+            meta["local_data_encryption"] = self.local_data_encryption
         if self.copy_scopes or self.copy_updated_at or self.copy_encryption is not None:
             meta["copy"] = {
                 "scopes": {
@@ -427,6 +459,17 @@ class BackupMetadata:
             backup.copy_scopes = {}
             copy_meta = meta.get("copy") or {}
             backup.copy_encryption = copy_meta.get("encryption")
+            backup.local_data_encryption = read_local_data_encryption(
+                backup.copy_encryption.get("target")
+                if backup.copy_encryption is not None
+                else meta.get("local_data_encryption")
+            )
+            if (
+                "local_data_encryption" in meta
+                and backup.copy_encryption is None
+                and backup.local_data_encryption is None
+            ):
+                raise ValueError("Invalid local_data_encryption descriptor")
             backup.copy_reencrypted = copy_meta.get("reencrypted", False)
             backup.files_manifest = copy_meta.get("files_manifest")
             for scope in CopyScope:
@@ -641,6 +684,14 @@ class BackupMetadata:
         self.size += part.size
         if not part.link:
             self.real_size += part.size
+
+    def local_part_encryption(self, part: PartMetadata) -> dict | Literal[False] | None:
+        """Return the local part's key and format, False for plaintext, or None if unknown."""
+        if part.disk_name in self.cloud_storage.disks:
+            return None
+        if part.encrypted is True:
+            return self.local_data_encryption
+        return False if part.encrypted is False else None
 
     def fork_for_copy(self) -> "BackupMetadata":
         """Start a copy-planning view. Its source part tree stays read-only.
