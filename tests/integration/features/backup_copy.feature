@@ -803,7 +803,7 @@ Feature: Copy backups to another storage
     And light metadata of clickhouse01 backup "next" in bucket "ch-backup-copy" has state "failed"
 
   @require_version_22.8
-  Scenario: Copy keeps going within a metadata file and completes on retry
+  Scenario: Copy keeps valid objects and uses published disk metadata on retry
     Given we have executed queries on clickhouse01
     """
     CREATE DATABASE test_db;
@@ -820,6 +820,8 @@ Feature: Copy backups to another storage
     storage:
         credentials:
             bucket: ch-backup-copy
+    backup:
+        path_root: recovered/
     """
     When we put object in S3
     """
@@ -860,7 +862,7 @@ Feature: Copy backups to another storage
     """
     And full metadata of clickhouse01 backup "cloud" in bucket "ch-backup-copy" has state "failed"
     When we restore saved cloud storage metadata
-    And we execute command on clickhouse01
+    And we try to execute command on clickhouse01
     """
     ch-backup -c /etc/yandex/ch-backup/ch-backup.conf copy cloud --keep-going \
         --target-config-parameter copy.server_side_copy_mode '"disabled"' \
@@ -868,22 +870,30 @@ Feature: Copy backups to another storage
         --target-cloud-storage-bucket cloud-storage-02 \
         --report-path /tmp/copy-retry-report.json
     """
-    Then we get response contains
-    """
-    cloud: copied
-    """
+    Then command exits with code 1
     When we execute command on clickhouse01
     """
     python3 - <<'PY'
     import json
     with open('/tmp/copy-retry-report.json') as f:
         result = json.load(f)['backups'][0]
-    assert result['objects_skipped'] > 0
-    assert result['objects_failed'] == 0
-    assert result['objects_copied'] + result['objects_skipped'] == result['objects_total']
+    assert result['scopes'] == {'files': 'completed', 'cloud_storage': 'failed'}, result
+    errors = result['errors']
+    assert [e['source'].rsplit(':', 1)[-1] for e in errors] == ['../invalid1', '../invalid2'], errors
+    assert all(e['stage'] == 'planning' and '/copy_context/' in e['source'] for e in errors), errors
+    assert result['objects_skipped'] == result['objects_total'] > 0, result
+    assert result['objects_copied'] == result['objects_failed'] == 0, result
     PY
     """
-    And we restore clickhouse backup #0 to clickhouse02
+    And we execute command on clickhouse01
+    """
+    ch-backup -c /etc/yandex/ch-backup/ch-backup.conf copy cloud \
+        --target-config-parameter copy.server_side_copy_mode '"disabled"' \
+        --target-config-parameter storage.credentials.bucket '"ch-backup-copy"' \
+        --target-config-parameter backup.path_root '"recovered/"' \
+        --target-cloud-storage-bucket cloud-storage-02 --target-cloud-storage-path recovered
+    """
+    And we restore clickhouse backup "cloud" to clickhouse02
     Then we got same clickhouse data at clickhouse01 clickhouse02
 
   @require_version_22.8
