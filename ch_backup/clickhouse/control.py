@@ -798,16 +798,12 @@ class ClickhouseCTL:
             )
 
     @retry(ClickhouseConnectTimeout)
-    def attach_part(
-        self, table: Table, part_name: str, query_id: str | None = None
-    ) -> None:
-        """Use a tracked, single-dispatch request when restoring a journaled attempt."""
-        sql = PART_ATTACH_SQL.format(part_name=sql_string_literal(part_name))
-        if query_id is None:
-            self._execute_ddl(sql, db_name=table.database, table_name=table.name)
-            return
+    def attach_part(self, table: Table, part_name: str, query_id: str) -> None:
+        """Attach a part with the query ID recorded in the restore journal."""
+        if not query_id:
+            raise ValueError("ATTACH PART requires a query ID")
         result = self._ch_client.query(
-            sql,
+            PART_ATTACH_SQL.format(part_name=sql_string_literal(part_name)),
             settings={
                 "param_db_name": table.database,
                 "param_table_name": table.name,

@@ -518,7 +518,7 @@ def test_attach_part_retries_connect_timeout_and_stops_on_lost_response():
         side_effect=[requests.ConnectTimeout(), requests.ReadTimeout()],
     ) as post:
         with pytest.raises(ClickhouseErrorNotRetriable, match="outcome is unknown"):
-            ctl.attach_part(Table.make_dummy("db", "t"), "all_1_1_0")
+            ctl.attach_part(Table.make_dummy("db", "t"), "all_1_1_0", "attempt")
     assert post.call_count == 2
 
 

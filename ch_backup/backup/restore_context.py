@@ -141,43 +141,30 @@ class RestoreContext:
     def _prepare_file(self, source: Path) -> None:
         """Migrate the former default or an in-place JSON journal before using it."""
         legacy: dict = {}
-        sqlite_source = False
         diagnostic = None
         if os.path.lexists(source):
             with restore_file(source, os.O_RDONLY) as stream:
-                sqlite_source = stream.read(16) == b"SQLite format 3\x00"
-                if sqlite_source and source == self.path:
-                    return
-                if sqlite_source:
-                    archive = Path(str(source) + ".legacy.json")
-                    if os.path.lexists(archive):
-                        with restore_file(archive, os.O_RDONLY) as original:
-                            diagnostic = original.read()
-                else:
-                    stream.seek(0)
-                    diagnostic = stream.read()
-                    try:
-                        legacy = json.loads(diagnostic)
-                    except (UnicodeError, json.JSONDecodeError) as error:
-                        raise ClickhouseBackupError(
-                            f"Invalid legacy restore journal: {source}"
-                        ) from error
-                    if not isinstance(legacy, dict) or "databases" not in legacy:
-                        raise ClickhouseBackupError(
-                            f"Invalid restore journal: {source}"
-                        )
+                if stream.read(16) == b"SQLite format 3\x00":
+                    if source == self.path:
+                        return
+                    raise ClickhouseBackupError(
+                        f"Found a SQLite restore journal at {source}. "
+                        f"Set backup.restore_context_path to {source} to use it."
+                    )
+                stream.seek(0)
+                diagnostic = stream.read()
+                try:
+                    legacy = json.loads(diagnostic)
+                except (UnicodeError, json.JSONDecodeError) as error:
+                    raise ClickhouseBackupError(
+                        f"Invalid legacy restore journal: {source}"
+                    ) from error
+                if not isinstance(legacy, dict) or "databases" not in legacy:
+                    raise ClickhouseBackupError(f"Invalid restore journal: {source}")
         with _publish(self.path) as stage:
             with closing(sqlite3.connect(stage)) as db:
                 db.execute("PRAGMA fullfsync=ON")
-                if sqlite_source:
-                    with closing(
-                        sqlite3.connect(
-                            source.absolute().as_uri() + "?mode=ro", uri=True
-                        )
-                    ) as old:
-                        old.backup(db)
-                else:
-                    self._initialize(db, legacy)
+                self._initialize(db, legacy)
             if diagnostic is not None:
                 archive = Path(str(self.path) + ".legacy.json")
                 if os.path.lexists(archive):
