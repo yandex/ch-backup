@@ -8,6 +8,7 @@ from ch_backup.backup.metadata.backup_metadata import (
     BackupState,
     CopyScope,
     CopyScopeStatus,
+    StaleBackupState,
     parse_copy_scopes,
     sanitize_backup_name,
 )

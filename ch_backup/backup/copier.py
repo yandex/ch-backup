@@ -282,6 +282,7 @@ class BackupCopier:
         self._engines: dict[tuple, PipeLineCompatibleStorageEngine] = {}
         # Metadata of backups in target storage used to resolve deduplication links.
         self._target_backups: dict[str, BackupMetadata | None] = {}
+        self._unusable_target_owners: set[str] = set()
         self._target_table_files: StoredFiles = {}
         # Files of backups in source storage used to resolve deduplication links.
         self._source_backup_files: dict[str, TemporaryDiskIndex] = {}
@@ -328,6 +329,7 @@ class BackupCopier:
         self._unchecked_targets.clear()
         self._local_referrers.clear()
         self._materialized_parts.clear()
+        self._unusable_target_owners.clear()
         self._target_table_files.clear()
         self._cloud_storage_parts.clear()
         self._source_cloud_fingerprints = None
@@ -463,6 +465,10 @@ class BackupCopier:
                         raise ClickhouseBackupError(
                             f'Target backup metadata name does not match "{name}"'
                         )
+                    if not backup.state.is_known:
+                        self._unusable_target_owners.add(name)
+                        if name in results:
+                            backup.state.require_known(name)
                     if (
                         self._target_deduplication is not None
                         and self._target_deduplication.eligible(backup)
@@ -470,6 +476,7 @@ class BackupCopier:
                     ):
                         candidates.append(backup)
                 except Exception as e:
+                    self._unusable_target_owners.add(name)
                     if name not in results:
                         results[name] = BackupCopyResult(name)
                         self._report.backups.append(results[name])
@@ -693,8 +700,10 @@ class BackupCopier:
                             if staged
                             else BackupNotFound(name)
                         )
-                    if not staged:
-                        _check_backup_state(backup)
+                    if staged:
+                        backup.state.require_known(name)
+                    else:
+                        backup.state.require_copy_source(name)
                     if backup.name != name:
                         raise ClickhouseBackupError(
                             f'Backup metadata name does not match "{name}"'
@@ -727,8 +736,10 @@ class BackupCopier:
         self._scopes = self._requested_scopes
         backup_name = selected.name
         target_backup = self._target_layout.get_backup(backup_name)
+        if target_backup:
+            target_backup.state.require_known(backup_name)
         files_owner = (
-            target_backup if target_backup and _files_copied(target_backup) else None
+            target_backup if target_backup and target_backup.files_copied() else None
         )
         backup = (
             selected
@@ -1141,11 +1152,11 @@ class BackupCopier:
             backup = self._layout.get_backup(backup_name)
             if not backup:
                 raise BackupNotFound(backup_name)
-            _check_backup_state(backup)
+            backup.state.require_copy_source(backup_name)
             return backup
         if target_backup and target_backup.state == BackupState.CREATED:
             return target_backup
-        if not target_backup or not _files_copied(target_backup):
+        if not target_backup or not target_backup.files_copied():
             raise _files_scope_required(backup_name)
         return target_backup
 
@@ -2090,7 +2101,9 @@ class BackupCopier:
                 if not self._raw_export(backup):
                     if self._target_deduplication is not None:
                         owner = self._target_deduplication.find_part(part, target_meta)
-                        if owner is not None:
+                        if owner is not None and self._can_link_to_owner(
+                            owner.backup_name
+                        ):
                             target_meta.link_part(
                                 part, owner.backup_name, owner.part_name
                             )
@@ -2368,6 +2381,8 @@ class BackupCopier:
                 stored.link or stored.disk_name in target.cloud_storage.disks
             ):
                 continue
+            if stored.link and not self._is_link_valid_in_target(stored):
+                continue
             if (
                 stored.checksum == part.checksum
                 and stored.disk_name == part.disk_name
@@ -2397,8 +2412,17 @@ class BackupCopier:
             owner.encryption, target.local_part_encryption(part)
         ):
             return False
+        if not self._can_link_to_owner(owner.backup_name):
+            return False
         target.link_part(part, owner.backup_name, owner.part_name)
         return True
+
+    def _can_link_to_owner(self, name: str) -> bool:
+        """Check the physical owner and its current deletion marker before linking."""
+        return (
+            name not in self._unusable_target_owners
+            and self._target_layout.get_delete_pending(name) is None
+        )
 
     def _is_link_valid_in_target(
         self,
@@ -2407,7 +2431,7 @@ class BackupCopier:
     ) -> bool:
         """Check the target owner and verify stored files in an incomplete local copy."""
         assert part.link
-        if self._target_layout.get_delete_pending(part.link) is not None:
+        if not self._can_link_to_owner(part.link):
             return False
         if part.link not in self._target_backups:
             try:
@@ -2440,10 +2464,7 @@ class BackupCopier:
             or (local is not None and not self._local_owner_in_window(target_backup))
         ):
             return False
-        complete = target_backup.state in (
-            BackupState.CREATED,
-            BackupState.PARTIALLY_DELETED,
-        )
+        complete = target_backup.state.has_published_parts
         if local is not None:
             if not local_files_published(target_backup):
                 return False
@@ -3017,6 +3038,8 @@ class BackupCopier:
                     self._target_data_encryption,
                 )
             )
+            if owner and not self._can_link_to_owner(owner.reference.owner):
+                owner = None
             if owner and owner.reference.owner != backup.name:
                 target.link_part(
                     part,
@@ -4297,14 +4320,6 @@ def _add_cloud_storage_copy_entry(entries: EntryIndex, entry: CopyEntry) -> None
         )
 
 
-def _check_backup_state(backup: BackupMetadata) -> None:
-    if backup.state != BackupState.CREATED:
-        raise ClickhouseBackupError(
-            f'Backup {backup.name} is in the state "{backup.state.value}", '
-            f'only backups in the state "{BackupState.CREATED.value}" can be copied'
-        )
-
-
 def _files_scope_required(backup_name: str) -> ClickhouseBackupError:
     """Return the error for copying of the scope "cloud_storage" before the scope "files"."""
     return ClickhouseBackupError(
@@ -4313,18 +4328,10 @@ def _files_scope_required(backup_name: str) -> ClickhouseBackupError:
     )
 
 
-def _files_copied(backup: BackupMetadata) -> bool:
-    """Check that the backup is an incomplete copy with the scope "files" completed."""
-    return (
-        backup.state in (BackupState.CREATING, BackupState.FAILED)
-        and backup.copy_scopes.get(CopyScope.FILES) == CopyScopeStatus.COMPLETED
-    )
-
-
 def _ready_for_cloud_storage_copy(backup: BackupMetadata) -> bool:
     """Check that the scope "cloud_storage" of the copy is not completed and can be copied alone."""
     return (
-        _files_copied(backup)
+        backup.files_copied()
         and backup.cloud_storage.requires_source_bucket
         and backup.copy_scopes.get(CopyScope.CLOUD_STORAGE) != CopyScopeStatus.COMPLETED
     )
