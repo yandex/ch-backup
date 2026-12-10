@@ -8,6 +8,8 @@ Feature: Backup & Restore
     And a working clickhouse on clickhouse01
     And a working clickhouse on clickhouse02
     And clickhouse on clickhouse01 has test schema
+    When we drop restore context at clickhouse01
+    And we drop restore context at clickhouse02
 
   Scenario: Create backup
     Given we have executed queries on clickhouse01
@@ -344,19 +346,8 @@ Feature: Backup & Restore
     """
     0	<attached>
     """
-    When we execute command on clickhouse02
-    """
-    python3 - <<'PY'
-    import json
-    with open('/tmp/ch_backup_restore_state.json') as stream:
-        state = json.load(stream)
-    assert state['databases']['test_db']['test_table']['0_1_1_0'] == 'invalid', state
-    error = state['failed']['test_db']['test_table']['failed_parts']['0_1_1_0']
-    assert 'ciphertext' in error.lower(), error
-    assert 'NO_FILE_IN_DATA_PART' not in error, error
-    PY
-    """
-    And we drop restore context at clickhouse02
+    Then part "0_1_1_0" of test_db.test_table has restore state "invalid" with error "ciphertext" on clickhouse02
+    When we drop restore context at clickhouse02
 
     Examples:
       | mode    | keep_going   | fail_on_error | exit_code | rows | attached |
@@ -712,6 +703,7 @@ Feature: Backup & Restore
     8
     """
     When we drop all databases at clickhouse02
+    And we drop restore context at clickhouse02
     When we restore clickhouse backup #0 to clickhouse02
     """
     table_included_patterns: test_db1.table2,test_db2.*table*
@@ -727,6 +719,7 @@ Feature: Backup & Restore
     "test_db2","test_table2"
     """
     When we drop all databases at clickhouse02
+    And we drop restore context at clickhouse02
     When we restore clickhouse backup #0 to clickhouse02
     """
     table_excluded_patterns: test_db1.table1
@@ -749,6 +742,7 @@ Feature: Backup & Restore
     test_db1
     """
     When we drop all databases at clickhouse02
+    And we drop restore context at clickhouse02
     When we restore clickhouse backup #0 to clickhouse02
     """
     table_excluded_patterns: test_db1.table1,test_db2.*

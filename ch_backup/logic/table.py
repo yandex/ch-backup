@@ -6,6 +6,7 @@ Clickhouse backup logic for tables
 
 import os
 import shutil
+import sqlite3
 from contextlib import AbstractContextManager, ExitStack, nullcontext
 from dataclasses import dataclass
 from functools import partial
@@ -20,14 +21,19 @@ from ch_backup import logging
 from ch_backup.backup.deduplication import StoredFiles, deduplicate_parts
 from ch_backup.backup.metadata import DetachedPartMetadata, PartMetadata, TableMetadata
 from ch_backup.backup.metadata.table_metadata import DataSkippedReason, split_part_name
-from ch_backup.backup.restore_context import PartState
+from ch_backup.backup.restore_context import PartState, Progress
 from ch_backup.backup_context import BackupContext
-from ch_backup.clickhouse.client import ClickhouseError, ClickhouseMissingDependency
+from ch_backup.clickhouse.client import (
+    ClickhouseConnectTimeout,
+    ClickhouseError,
+    ClickhouseMissingDependency,
+)
 from ch_backup.clickhouse.disks import ClickHouseBackupDisks, ClickHouseTemporaryDisks
 from ch_backup.clickhouse.metadata_cleaner import MetadataCleaner
 from ch_backup.clickhouse.models import Database, Disk, FrozenPart, Table
 from ch_backup.clickhouse.part_checksums import check_part_files
 from ch_backup.clickhouse.schema import (
+    CreateQuery,
     rewrite_table_schema,
     to_attach_query,
     to_create_query,
@@ -35,6 +41,7 @@ from ch_backup.clickhouse.schema import (
 from ch_backup.exceptions import ClickhouseBackupError, is_broken_executor
 from ch_backup.logic.backup_manager import BackupManager
 from ch_backup.logic.part_restore import LOCAL_RESTORE_DIR, LocalPartRestorer
+from ch_backup.logic.restore_progress import reconcile_attach
 from ch_backup.logic.storage_schema_restore import (
     StorageSchemaRestore,
     restore_disk_name,
@@ -1343,6 +1350,11 @@ class TableBackup(BackupManager):
     ) -> tuple[list[Table], int, set[tuple[str, str]]]:
         # Prepare table schema to restore.
 
+        tables = [
+            t
+            for t in tables
+            if (t.database, t.name) not in context.restore_context.resuming
+        ]
         detached_tables_by_uuid = {}
         detached_tables_by_name = {}
         for table in context.ch_ctl.get_detached_tables():
@@ -1572,6 +1584,8 @@ class TableBackup(BackupManager):
                     f'Running SYSTEM RESTORE REPLICA for "{table.database}"."{table.name}"'
                 )
                 context.ch_ctl.restore_replica(table)
+            except sqlite3.Error:
+                raise
             except Exception as e:
                 logging.warning(
                     f'SYSTEM RESTORE REPLICA failed for "{table.database}"."{table.name}", will attempt to recreate: {repr(e)}'
@@ -1764,6 +1778,32 @@ class TableBackup(BackupManager):
             preprocessing_failed_skipped,
         )
 
+    def protect_resume_views(
+        self,
+        context: BackupContext,
+        views: dict[tuple[str, str], Table],
+        prepared: PreparedTableRestore,
+    ) -> None:
+        """Pin views whose implicit inner tables already have durable progress."""
+        schemas = {(t.database, t.name): t for t in prepared.tables}
+        for key, live in views.items():
+            view = schemas.get(key)
+            if view is not None and prepared.storage_restore is None:
+                self._rewrite_table_schema(
+                    context, context.backup_meta.get_database(view.database), view, True
+                )
+            if (
+                view is None
+                or live.uuid != view.uuid
+                or not CreateQuery.parse(live.create_statement).same_definition(
+                    CreateQuery.parse(view.create_statement)
+                )
+            ):
+                raise ClickhouseBackupError(
+                    f"Cannot replace materialized view {live.database}.{live.name} with restored inner table"
+                )
+            context.restore_context.resuming.add(key)
+
     # pylint: disable=too-many-positional-arguments
     def _restore_tables(
         self,
@@ -1810,9 +1850,11 @@ class TableBackup(BackupManager):
     ) -> None:
         # pylint: disable=too-many-branches,too-many-locals
         logging.info("Restoring tables data")
+        journal = context.restore_context
+
         for table_meta in tables:
             cloud_storage_parts = []
-            try:
+            with ExitStack() as downloads:
                 maybe_table_short = context.ch_ctl.get_table(
                     table_meta.database, table_meta.name, short_query=True
                 )
@@ -1856,42 +1898,47 @@ class TableBackup(BackupManager):
                 table: Table = context.ch_ctl.get_table(
                     table_meta.database, table_meta.name
                 )  # type: ignore
+                journal.bind(table)
+                saved = journal.progress(table.database, table.name)
                 attach_parts: list[PartMetadata] = []
-                failed_part_identities: set[tuple[str, str, str]] = set()
 
-                # Both pools collect these callbacks before the next table.
-                # pylint: disable=cell-var-from-loop
-                def downloaded(part: PartMetadata) -> None:
-                    context.restore_context.change_part_state(
-                        PartState.DOWNLOADED, part
-                    )
-                    attach_parts.append(part)
-
-                def download_failed(part: PartMetadata, error: BaseException) -> None:
-                    if (
-                        not isinstance(error, Exception)
-                        or part.logical_identity in failed_part_identities
+                def finish_download(
+                    started: dict[tuple[str, str], Progress],
+                    ready: list[PartMetadata],
+                    part: PartMetadata,
+                    error: BaseException | None = None,
+                ) -> None:
+                    """Only the winning callback queues the part or records its failure."""
+                    if isinstance(error, sqlite3.Error):
+                        raise error
+                    if error is not None and not isinstance(error, Exception):
+                        return
+                    previous = started[part.name, part.checksum]
+                    state = PartState.DOWNLOADED if error is None else PartState.INVALID
+                    reason = None if error is None else repr(error)
+                    if not journal.transition(
+                        part, previous, Progress(state, previous.attempt), reason
                     ):
                         return
-                    failed_part_identities.add(part.logical_identity)
-                    context.restore_context.add_failed_part(part, error)
-                    context.restore_context.change_part_state(PartState.INVALID, part)
+                    if error is None:
+                        ready.append(part)
+                        return
                     logging.warning(
                         'Restoring part {} of "{}"."{}" from backup {} failed: {}',
                         part.name,
                         part.database,
                         part.table,
                         context.backup_meta.name,
-                        repr(error),
+                        reason,
                     )
 
-                # pylint: enable=cell-var-from-loop
+                on_download = partial(finish_download, saved, attach_parts)
                 local_parts = LocalPartRestorer(
                     context.backup_layout,
                     context.backup_meta,
                     keep_going=keep_going,
-                    on_success=downloaded,
-                    on_error=download_failed,
+                    on_success=on_download,
+                    on_error=on_download,
                 )
                 for data_path, disk in table.paths_with_disks:
                     if disk.type == "local":
@@ -1905,9 +1952,12 @@ class TableBackup(BackupManager):
                             else -part.size
                         )
                     )
+                downloads.callback(context.backup_layout.wait, keep_going=True)
                 for part in parts:
-                    if context.restore_context.part_restored(part):
-                        if part.disk_name in context.backup_meta.cloud_storage.disks:
+                    previous = saved.get((part.name, part.checksum))
+                    cloud = part.disk_name in context.backup_meta.cloud_storage.disks
+                    if previous and previous.state == PartState.RESTORED:
+                        if cloud:
                             # Retry marker cleanup if the previous invocation stopped
                             # after persisting RESTORED but before removing the marker.
                             disks.remove_part_copy_marker(table, part)
@@ -1915,43 +1965,41 @@ class TableBackup(BackupManager):
                             f"{table.database}.{table.name} part {part.name} already restored, skipping it"
                         )
                         continue
-
-                    if (
-                        part.disk_name in context.backup_meta.cloud_storage.disks
-                        and context.restore_context.part_downloaded(part)
-                    ):
+                    if previous and previous.state == PartState.ATTACHING:
+                        raise ClickhouseBackupError(
+                            f"Unresolved ATTACH for {part.name}, query_id={previous.attempt}"
+                        )
+                    if cloud and skip_cloud_storage:
+                        logging.debug(
+                            f"Skipping restoring of {table.database}.{table.name} part {part.name} "
+                            "on cloud storage because of --skip-cloud-storage flag"
+                        )
+                        continue
+                    if previous and previous.state == PartState.DOWNLOADED and cloud:
                         logging.debug(
                             f"{table.database}.{table.name} part {part.name} already downloaded, only attach it"
                         )
                         attach_parts.append(part)
                         continue
-
+                    saved[part.name, part.checksum] = journal.advance(
+                        part, previous, PartState.NOT_DOWNLOADED
+                    )
+                    if cloud:
+                        cloud_storage_parts.append((table, part))
+                        continue
                     try:
-                        if part.disk_name in context.backup_meta.cloud_storage.disks:
-                            if skip_cloud_storage:
-                                logging.debug(
-                                    f"Skipping restoring of {table.database}.{table.name} part {part.name} "
-                                    "on cloud storage because of --skip-cloud-storage flag"
-                                )
-                                continue
-                            cloud_storage_parts.append((table, part))
-                        else:
-                            # Keep the backup part's identity for download; only
-                            # its local destination changes with the target policy.
-                            fs_part_path = context.ch_ctl.get_detached_part_path(
-                                table,
-                                restore_disk_name(table, part.disk_name, storage_disks),
-                                part.name,
-                            )
-                            context.restore_context.change_part_state(
-                                PartState.NOT_DOWNLOADED, part
-                            )
-                            local_parts.download(part, fs_part_path)
+                        # Keep the backup part's identity for download; only
+                        # its local destination changes with the target policy.
+                        fs_part_path = context.ch_ctl.get_detached_part_path(
+                            table,
+                            restore_disk_name(table, part.disk_name, storage_disks),
+                            part.name,
+                        )
+                        local_parts.download(part, fs_part_path)
                     except Exception as error:
-                        download_failed(part, error)
+                        on_download(part, error)
                         if not keep_going or is_broken_executor(error):
                             raise
-
                 disks.copy_parts(
                     context.backup_meta,
                     cloud_storage_parts,
@@ -1959,11 +2007,12 @@ class TableBackup(BackupManager):
                         "cloud_storage_restore_workers"
                     ],
                     keep_going,
-                    part_callback=downloaded,
-                    on_error=download_failed,
+                    part_callback=on_download,
+                    on_error=on_download,
                 )
-
+                downloads.pop_all()
                 local_parts.wait()
+                journal.flush()
 
                 context.ch_ctl.chown_detached_table_parts(
                     table, context.restore_context
@@ -1971,6 +2020,8 @@ class TableBackup(BackupManager):
                 # Downloads finish out of order, but ATTACH assigns new block
                 # numbers. Preserve the original order for ReplacingMergeTree.
                 attach_parts.sort(key=lambda part: split_part_name(part.name))
+                confirmed: tuple[PartMetadata, Progress] | None = None
+                copied_markers = []
                 for part in attach_parts:
                     logging.debug(
                         'Attaching "{}.{}" part: {}',
@@ -1978,31 +2029,32 @@ class TableBackup(BackupManager):
                         table.name,
                         part.name,
                     )
+                    ready = Progress(
+                        PartState.DOWNLOADED, saved[part.name, part.checksum].attempt
+                    )
+                    pending = journal.begin_attach(part, ready, confirmed)
+                    confirmed = None
                     try:
-                        context.ch_ctl.attach_part(table, part.name)
-                    except Exception as e:
+                        context.ch_ctl.attach_part(table, part.name, pending.attempt)
+                    except ClickhouseConnectTimeout as error:
                         logging.warning(
-                            'Attaching "{}.{}" part {} failed: {}',
-                            table.database,
-                            table.name,
+                            "ATTACH for {} part {} was not sent: {}",
+                            table.qualified_name,
                             part.name,
-                            repr(e),
+                            error,
                         )
-                        context.restore_context.add_failed_part(part, e)
-                        # if part failed to attach due to corrupted data during download
-                        context.restore_context.change_part_state(
-                            PartState.INVALID, part
-                        )
+                        journal.advance(part, pending, PartState.INVALID, repr(error))
+                        continue
+                    except Exception as error:
+                        reconcile_attach(context, table, part, pending, repr(error))
                     else:
-                        context.restore_context.change_part_state(
-                            PartState.RESTORED, part
-                        )
-                        if part.disk_name in context.backup_meta.cloud_storage.disks:
-                            # A marker cleanup failure must not mark an attached part
-                            # INVALID and cause it to be copied again.
-                            disks.remove_part_copy_marker(table, part)
-            finally:
-                context.restore_context.dump_state()
+                        confirmed = (part, pending)
+                    if part.disk_name in context.backup_meta.cloud_storage.disks:
+                        copied_markers.append(part)
+                if confirmed:
+                    journal.advance(*confirmed, PartState.RESTORED)
+                for part in copied_markers:
+                    disks.remove_part_copy_marker(table, part)
 
         logging.info("Restoring tables data completed")
 
@@ -2256,6 +2308,8 @@ class TableBackup(BackupManager):
                     progress = True
                     if table.is_replicated():
                         restored_replicas.append(table)
+                except sqlite3.Error:
+                    raise
                 except ClickhouseMissingDependency as error:
                     rejected.append((table, error))
                 except Exception as error:
@@ -2337,6 +2391,8 @@ class TableBackup(BackupManager):
         try:
             TableBackup._download_parts_of_other_replicas(context, table)
             context.ch_ctl.restore_replica(table)
+        except sqlite3.Error:
+            raise
         except Exception as error:
             raise ClickhouseBackupError(
                 f"Attached {table.database}.{table.name}, but replica restoration failed: {error}"

@@ -1,6 +1,7 @@
 """Persist old diagnostics independently of the current command's exit status."""
 
-import json
+import sqlite3
+from contextlib import closing
 
 import pytest
 
@@ -8,13 +9,19 @@ from ch_backup.backup.metadata import PartMetadata
 from ch_backup.backup.restore_context import PartState, RestoreContext
 
 
+def _row(path, part):
+    """Read what a separate process would see after a commit."""
+    with closing(sqlite3.connect(path)) as db:
+        return db.execute(
+            "SELECT state,attempt,error FROM parts WHERE db=? AND tbl=? AND name=?",
+            part.logical_identity,
+        ).fetchone()
+
+
 @pytest.fixture(name="renamed_part_state")
 def fixture_renamed_part_state(tmp_path):
     path = tmp_path / "restore.json"
-    config = {
-        "restore_context_path": str(path),
-        "restore_context_sync_threshold_ops": 1,
-    }
+    config = {"restore_context_path": str(path)}
     part = PartMetadata(
         "db",
         "table",
@@ -30,52 +37,38 @@ def fixture_renamed_part_state(tmp_path):
 
 
 def test_other_table_preserves_errors_until_successful_retry(tmp_path):
-    path = tmp_path / "restore.json"
-    config = {
-        "restore_context_path": str(path),
-        "restore_context_sync_threshold_ops": 1,
-    }
-    failed = PartMetadata("db", "failed", "all_1_1_0", "", 1, [], True)
-    other = PartMetadata("db", "other", "all_1_1_0", "", 1, [], True)
-    context = RestoreContext(config)
-    context.add_failed_part(failed, OSError("original failure"))
-    context.change_part_state(PartState.INVALID, failed)
-    previous_errors = json.loads(path.read_text())["failed"]
-
-    context = RestoreContext(config)
-    context.change_part_state(PartState.RESTORED, other)
-    state = json.loads(path.read_text())
-    assert state["failed"] == previous_errors
-    assert state["databases"]["db"]["failed"][failed.name] == "invalid"
-    assert not context.has_failed_parts()
-
-    context = RestoreContext(config)
-    context.add_failed_chown(other.database, other.table, "/detached")
-    context.change_part_state(PartState.DOWNLOADED, failed)
-    assert (
-        json.loads(path.read_text())["failed"]["db"]["failed"]
-        == previous_errors["db"]["failed"]
-    )
-    context.change_part_state(PartState.RESTORED, failed)
-    assert json.loads(path.read_text())["failed"] == {
-        "db": {"other": {"failed_paths": ["/detached"], "failed_parts": {}}}
-    }
-    assert context.has_failed_parts()
+    """Keep earlier diagnostics until the owning part resumes."""
+    journal = RestoreContext({"restore_context_path": tmp_path / "restore.db"})
+    failed = PartMetadata("db", "failed", "all_1_1_0", "checksum", 1, [], True)
+    other = PartMetadata("db", "other", "all_1_1_0", "checksum", 1, [], True)
+    with journal.open():
+        invalid = journal.advance(failed, None, PartState.INVALID, "original failure")
+        assert journal.has_failed_parts()
+    with journal.open():
+        journal.advance(other, None, PartState.RESTORED)
+        assert _row(journal.path, failed) == (*invalid, "original failure")
+        assert not journal.has_failed_parts()
+        journal.add_failed_chown("db", "other", "/detached")
+        done = journal.advance(failed, invalid, PartState.RESTORED)
+        assert _row(journal.path, failed) == (*done, None)
+        assert journal.has_failed_parts()
+    with closing(sqlite3.connect(journal.path)) as db:
+        assert db.execute("SELECT * FROM path_errors").fetchall() == [
+            ("db", "other", "/detached")
+        ]
 
 
 def test_legacy_state_without_diagnostics(tmp_path):
+    """Keep the original file and reserve tables whose owner is unknown."""
     path = tmp_path / "legacy.json"
-    path.write_text(
-        json.dumps({"databases": {"db": {"tbl": {"all_1_1_0": "downloaded"}}}})
-    )
-    context = RestoreContext(
-        {"restore_context_path": str(path), "restore_context_sync_threshold_ops": 1}
-    )
-    part = PartMetadata("db", "tbl", "all_1_1_0", "", 1, [], True)
-    assert context.part_downloaded(part)
-    context.change_part_state(PartState.RESTORED, part)
-    assert json.loads(path.read_text())["failed"] == {}
-    assert not context.has_failed_parts()
+    original = b'{"databases":{"db":{"tbl":{"all_1_1_0":"downloaded"}}}}'
+    path.write_bytes(original)
+    journal = RestoreContext({"restore_context_path": path})
+    with journal.open():
+        assert journal.targets["db", "tbl"] == ("", "[null]")
+        assert not journal.progress("db", "tbl")
+        assert not journal.has_failed_parts()
+    assert (tmp_path / "legacy.json.legacy.json").read_bytes() == original
 
 
 @pytest.mark.parametrize(
@@ -100,40 +93,27 @@ def test_restore_progress_follows_requested_address(
     """
     _, config, part = renamed_part_state
     context = RestoreContext(config)
-    context.change_part_state(PartState.RESTORED, part)
+    with context.open():
+        done = context.advance(part, None, PartState.RESTORED)
     if field in ("link", "link_part_name"):
         setattr(part.raw_metadata, field, value)
     else:
         setattr(part, field, value)
-    assert RestoreContext(config).part_restored(part) is restored
-    assert not context.part_downloaded(
-        PartMetadata("db", "table", "unknown", "c", 1, [], True)
-    )
+    with context.open():
+        saved = context.progress(part.database, part.table)
+        assert (saved.get((part.name, part.checksum)) == done) is restored
+        assert ("unknown", part.checksum) not in saved
 
 
-def test_renamed_failure_and_unread_state_survive_dump(renamed_part_state):
-    """
-    Persist DOWNLOADED and an attach failure under all_1_1_0_7, not its stored
-    name all_1_1_0. A fresh context's dump must load that journal before writing,
-    or it would erase progress without reading it. A successful retry then
-    persists RESTORED and removes the saved failure.
-    """
+def test_renamed_part_retains_attach_error_across_restart(renamed_part_state):
+    """Retry a linked part under its requested name and clear its diagnostic on success."""
     path, config, part = renamed_part_state
-    config["restore_context_sync_threshold_ops"] = 2
-    context = RestoreContext(config)
-    context.change_part_state(PartState.DOWNLOADED, part)
-    assert not path.exists()
-    context.add_failed_part(part, ValueError("attach failed"))
-    saved = json.loads(path.read_text())
-    assert saved["databases"] == {"db": {"table": {"all_1_1_0_7": "downloaded"}}}
-    assert saved["failed"]["db"]["table"]["failed_parts"] == {
-        "all_1_1_0_7": "ValueError('attach failed')"
-    }
-    RestoreContext(config).dump_state()
-    assert json.loads(path.read_text()) == saved
-    loaded = RestoreContext(config)
-    assert loaded.part_downloaded(part)
-    loaded.change_part_state(PartState.RESTORED, part)
-    loaded.dump_state()
-    assert RestoreContext(config).part_restored(part)
-    assert json.loads(path.read_text())["failed"] == {}
+    journal = RestoreContext(config)
+    with journal.open():
+        ready = journal.advance(part, None, PartState.DOWNLOADED)
+        pending = journal.advance(part, ready, PartState.ATTACHING)
+        journal.transition(part, pending, pending, "lost response")
+    with journal.open():
+        assert _row(path, part) == (*pending, "lost response")
+        done = journal.advance(part, pending, PartState.RESTORED)
+    assert _row(path, part) == (*done, None)

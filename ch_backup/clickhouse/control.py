@@ -13,6 +13,7 @@ from hashlib import md5
 from pathlib import Path
 from tarfile import BLOCKSIZE  # type: ignore
 from typing import Any, Callable, Generator, Iterable, Sequence
+from uuid import uuid4
 
 from ch_backup import logging
 from ch_backup.backup.metadata import DetachedPartMetadata, TableMetadata
@@ -23,6 +24,7 @@ from ch_backup.clickhouse.client import (
     ClickhouseClient,
     ClickhouseConnectTimeout,
     ClickhouseError,
+    ClickhouseMissingDependency,
 )
 from ch_backup.clickhouse.ddl import has_query_parameters, replace_ddl_target
 from ch_backup.clickhouse.models import (
@@ -243,6 +245,18 @@ PART_ATTACH_SQL = strip_query(
     ALTER TABLE {{db_name:Identifier}}.{{table_name:Identifier}}
     ATTACH PART {part_name}
 """
+)
+
+ATTACH_LOG_SETTINGS = {
+    "log_queries": 1,
+    "log_queries_probability": 1,
+    "log_queries_min_type": "QUERY_START",
+    "log_queries_min_query_duration_ms": 0,
+}
+
+RESTORE_QUERY_EVENTS_SQL = (
+    "SELECT {node} AS node, groupArray(query) AS queries, groupArray({event}) AS events "
+    "FROM system.{source} WHERE query_id = {{attempt:String}} AND is_initial_query FORMAT JSON"
 )
 
 TABLE_ATTACH_SQL = strip_query(
@@ -753,16 +767,116 @@ class ClickhouseCTL:
                 )
                 context.add_failed_chown(table.database, table.name, detached_path)
 
-    @retry(ClickhouseConnectTimeout)
-    def attach_part(self, table: Table, part_name: str) -> None:
-        """
-        Attach data part to the specified table.
-        """
-        self._execute_ddl(
-            PART_ATTACH_SQL.format(part_name=sql_string_literal(part_name)),
-            db_name=table.database,
-            table_name=table.name,
+    def restore_node(self) -> str:
+        """Identify the ClickHouse node behind the configured HTTP endpoint."""
+        return self._ch_client.query(
+            "SELECT " + self._restore_node_sql() + " FORMAT TSVRaw",
+            allow_redirects=False,
         )
+
+    def _restore_node_sql(self) -> str:
+        """ClickHouse 20.1 introduced the persistent server UUID."""
+        if self.ch_version_ge("20.1"):
+            return "concat(hostName(), '/', toString(serverUUID()))"
+        return "hostName()"
+
+    def check_attach_log(self, node: str) -> None:
+        """Require one completed probe in the issuing node's log before target changes."""
+        query_id = str(uuid4())
+        query = f"SELECT {self._restore_node_sql()} FORMAT TSVRaw"
+        actual_node = self._ch_client.query(
+            query,
+            settings={"query_id": query_id, **ATTACH_LOG_SETTINGS},
+            should_retry=False,
+            allow_redirects=False,
+        )
+        if actual_node != node or not self._wait_query(
+            re.compile(re.escape(query)), query_id, node, running=False
+        ):
+            raise ClickhouseBackupError(
+                f"Cannot verify query logging on restore node {node} for probe {query_id}"
+            )
+
+    @retry(ClickhouseConnectTimeout)
+    def attach_part(self, table: Table, part_name: str, query_id: str) -> None:
+        """Attach a part with the query ID recorded in the restore journal."""
+        if not query_id:
+            raise ValueError("ATTACH PART requires a query ID")
+        result = self._ch_client.query(
+            PART_ATTACH_SQL.format(part_name=sql_string_literal(part_name)),
+            settings={
+                "param_db_name": table.database,
+                "param_table_name": table.name,
+                "query_id": query_id,
+                "wait_end_of_query": 1,
+                **ATTACH_LOG_SETTINGS,
+            },
+            sensitive=True,
+            should_retry=False,
+            allow_redirects=False,
+        )
+        if result != "":
+            raise ClickhouseBackupError("Unexpected response to ATTACH PART")
+
+    def attach_succeeded(
+        self, table: Table, part_name: str, query_id: str, node: str
+    ) -> bool:
+        """Wait for a terminal event on the issuing node, including the log flush delay."""
+
+        # ClickHouse logs the substituted identifiers and may omit their backticks.
+        def identifier(name: str) -> str:
+            """Match how ClickHouse logs a bound identifier."""
+            quoted = re.escape(f"`{escape(name)}`")
+            if re.fullmatch(r"[a-zA-Z_][a-zA-Z_0-9]*", name):
+                return f"(?:{quoted}|{name})"
+            return quoted
+
+        action = rf"ATTACH PART {re.escape(sql_string_literal(part_name))}"
+        command = re.compile(
+            rf"ALTER TABLE {identifier(table.database)}\.{identifier(table.name)}"
+            rf"\s+(?:{action}|\({action}\))"
+        )
+        return self._wait_query(
+            command, query_id, node, running=True
+        ) and self._wait_query(command, query_id, node, running=False)
+
+    def _wait_query(
+        self, command: re.Pattern, query_id: str, node: str, *, running: bool
+    ) -> bool:
+        """Wait for the request to leave processes or its exact completion to reach the log."""
+        sql = RESTORE_QUERY_EVENTS_SQL.format(
+            node=self._restore_node_sql(),
+            source="processes" if running else "query_log",
+            event="'Running'" if running else "toString(type)",
+        )
+        deadline = time.monotonic() + self._timeout
+        while True:
+            try:
+                row = self._ch_client.query(
+                    sql,
+                    settings={"param_attempt": query_id},
+                    should_retry=False,
+                    allow_redirects=False,
+                )["data"][0]
+            except ClickhouseMissingDependency as error:
+                if running or not error.has_error_name("UNKNOWN_TABLE"):
+                    raise
+            else:
+                if row["node"] != node or any(
+                    not command.fullmatch(q) for q in row["queries"]
+                ):
+                    return False
+                events = sorted(row["events"])
+                if running:
+                    if not events:
+                        return True
+                elif events in (["QueryFinish"], ["QueryFinish", "QueryStart"]):
+                    return True
+                elif events not in ([], ["QueryStart"]):
+                    return False
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.25)
 
     def attach_table(self, table: TableMetadata | Table) -> None:
         """Attach a detached table."""
@@ -977,6 +1091,8 @@ class ClickhouseCTL:
         db_name: str = None,
         tables: Sequence[str] | None = None,
         short_query: bool = False,
+        *,
+        include_uuids: bool = False,
     ) -> Sequence[Table]:
         """
         Get database tables.
@@ -1004,7 +1120,12 @@ class ClickhouseCTL:
             tables_condition=tables_condition,
         )
         result: list[Table] = []
-        for row in self._ch_client.query(query_sql)["data"]:
+        settings = (
+            {"show_table_uuid_in_table_create_query_if_not_nil": 1}
+            if include_uuids
+            else None
+        )
+        for row in self._ch_client.query(query_sql, settings=settings)["data"]:
             result.append(self._make_table(row))
 
         return result

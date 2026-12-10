@@ -26,10 +26,11 @@ import xmltodict
 
 from ch_backup.backup.layout import BackupLayout
 from ch_backup.backup.metadata import BackupMetadata, PartMetadata, TableMetadata
-from ch_backup.backup.restore_context import RestoreContext
+from ch_backup.backup.restore_context import PartState
 from ch_backup.backup.sources import BackupSources
 from ch_backup.backup_context import BackupContext
 from ch_backup.ch_backup import ClickhouseBackup
+from ch_backup.clickhouse.client import ClickhouseConnectTimeout
 from ch_backup.clickhouse.config import ClickhouseConfig
 from ch_backup.clickhouse.disks import (
     CH_DISK_CONFIG_PATH,
@@ -1367,12 +1368,33 @@ def test_restore_keeps_copy_ownership_until_attach_succeeds(
     def remove_objects(*_args):
         shutil.rmtree(target)
 
-    def attach(_table, _name):
+    def attach(_table, _name, _query_id):
         if manager._ch_ctl.attach_part.call_count == 1:
-            raise RuntimeError("injected ATTACH failure")
+            raise ClickhouseConnectTimeout("injected ATTACH failure")
         target.rename(tmp_path / "active-part")
+        if cleanup_fails:
+            raise ConnectionError("lost response after ATTACH")
 
+    manager._ch_ctl.attach_succeeded.return_value = True
     manager._ch_ctl.attach_part.side_effect = attach
+    journal = context.restore_context
+    journal.scope, journal.node = "source", "target"
+    metadata = tmp_path / "table.sql"
+    metadata.touch()
+    table.metadata_path = str(metadata)
+
+    def restore():
+        """Run one attempt with a newly opened journal."""
+        with journal.open():
+            TableBackup._restore_data(context, [table_meta], manager, False, False)
+
+    def saved_state():
+        """Read the part state from the committed journal."""
+        with journal.open():
+            return journal.progress(part.database, part.table)[
+                part.name, part.checksum
+            ].state
+
     with (
         unittest.mock.patch(
             "ch_backup.clickhouse.disks._ch_disks_copy", side_effect=copy_objects
@@ -1381,14 +1403,12 @@ def test_restore_keeps_copy_ownership_until_attach_succeeds(
             "ch_backup.clickhouse.disks._ch_disks_remove", side_effect=remove_objects
         ) as remove,
     ):
-        TableBackup._restore_data(context, [table_meta], manager, False, False)
+        restore()
         assert context.restore_context.has_failed_parts()
-        assert not context.restore_context.part_downloaded(part)
+        assert saved_state() == PartState.INVALID
         assert (target / "id.bin").read_text() == "complete part"
         assert mode_file.read_text() == ("inplace" if inplace else "copy")
 
-        # A separate CLI invocation loads INVALID from disk and copies again.
-        context.restore_context = RestoreContext(config["backup"])
         if cleanup_fails:
             with unittest.mock.patch.object(
                 manager,
@@ -1396,27 +1416,30 @@ def test_restore_keeps_copy_ownership_until_attach_succeeds(
                 side_effect=OSError("cleanup failed"),
             ):
                 with pytest.raises(OSError, match="cleanup failed"):
-                    TableBackup._restore_data(
-                        context, [table_meta], manager, False, False
-                    )
-            assert context.restore_context.part_restored(part)
+                    restore()
             assert not context.restore_context.has_failed_parts()
+            assert saved_state() == PartState.RESTORED
+            manager._ch_ctl.attach_succeeded.assert_called_once_with(
+                table,
+                part.name,
+                manager._ch_ctl.attach_part.call_args.args[2],
+                journal.node,
+            )
             assert mode_file.exists()
-            context.restore_context = RestoreContext(config["backup"])
         local = Disk("unused", str(tmp_path / "unused"), "local")
         table.paths_with_disks.append((local.path, local))
         staged = Path(".ch-backup-restore") / part.name
         local_detached = Path(local.path) / "detached"
         for directory in (local_detached, detached):
             (directory / staged).mkdir(parents=True)
-        TableBackup._restore_data(context, [table_meta], manager, False, False)
+        restore()
 
     assert not (local_detached / staged.parent).exists()
     assert (detached / staged).is_dir()
     assert remove.call_count == (0 if inplace else 1)
     assert manager._ch_ctl.attach_part.call_count == 2
-    assert context.restore_context.part_restored(part)
     assert not context.restore_context.has_failed_parts()
+    assert saved_state() == PartState.RESTORED
     assert (tmp_path / "active-part/id.bin").read_text() == "complete part"
     assert (source / "id.bin").read_text() == "complete part"
     assert not mode_file.exists()

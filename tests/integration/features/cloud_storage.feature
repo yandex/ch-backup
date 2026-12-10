@@ -1002,18 +1002,7 @@ Feature: Backup & Clean & Restore
     """
     0
     """
-    When we execute command on clickhouse02
-    """
-    python3 - <<'PY'
-    import json
-    with open('/tmp/ch_backup_restore_state.json') as stream:
-        state = json.load(stream)
-    assert state['databases']['test_db']['restore_retry']['all_1_1_0'] == 'invalid', state
-    error = state['failed']['test_db']['restore_retry']['failed_parts']['all_1_1_0']
-    assert 'clickhouse-disks call failed' in error, error
-    assert 'NO_FILE_IN_DATA_PART' not in error, error
-    PY
-    """
+    Then part "all_1_1_0" of test_db.restore_retry has restore state "invalid" with error "clickhouse-disks call failed" on clickhouse02
     # Leave the destination and restore state intact. Only repair the source.
     When we restore saved S3 objects
     And we restore clickhouse backup #0 to clickhouse02
@@ -1026,11 +1015,11 @@ Feature: Backup & Clean & Restore
     When we execute command on clickhouse02
     """
     python3 - <<'PY'
-    import json
-    with open('/tmp/ch_backup_restore_state.json') as stream:
-        state = json.load(stream)
-    assert state['databases']['test_db']['restore_retry']['all_1_1_0'] == 'restored', state
-    assert not state['failed'], state
+    import sqlite3
+    with sqlite3.connect("file:/var/lib/clickhouse/ch-backup/restore.db?mode=ro", uri=True) as db:
+        state = db.execute("SELECT state FROM parts WHERE db=? AND tbl=? AND name=?", ("test_db", "restore_retry", "all_1_1_0"))
+        assert state.fetchone() == ("restored",)
+        assert not db.execute("SELECT 1 FROM parts WHERE error IS NOT NULL UNION ALL SELECT 1 FROM path_errors LIMIT 1").fetchone()
     PY
     """
 

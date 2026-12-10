@@ -311,7 +311,11 @@ def step_dirty_remove_data(context, node):
 @when("we drop restore context at {node:w}")
 def step_drop_restore_context(context, node):
     container = get_container(context, node)
-    assert container.exec_run("rm -rf /tmp/ch_backup_restore_state.json").exit_code == 0
+    path = "/var/lib/clickhouse/ch-backup/restore.db"
+    assert (
+        container.exec_run(["rm", "-f", path, f"{path}-wal", f"{path}-shm"]).exit_code
+        == 0
+    )
 
 
 @given("we have dirty enabled replicated access on {node:w} with restart")

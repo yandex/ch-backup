@@ -14,6 +14,7 @@ from click import Command
 from ch_backup.backup.layout import BackupLayout
 from ch_backup.backup.metadata import BackupState
 from ch_backup.cli import cli
+from ch_backup.clickhouse.client import ClickhouseConnectTimeout
 from ch_backup.clickhouse.control import ClickhouseCTL
 from ch_backup.clickhouse.disks import (
     ClickHouseDisksException,
@@ -143,10 +144,11 @@ def fail_part_attach(database: str, table_name: str, arguments: list[str]) -> No
     """Let copying finish, then fail before ATTACH consumes the detached part."""
     attach = ClickhouseCTL.attach_part
 
-    def fail_attach(controller, table, part_name):
+    def fail_attach(controller, table, part_name, query_id):
+        """Fail before the selected ATTACH reaches the server."""
         if (table.database, table.name) == (database, table_name):
-            raise RuntimeError("injected ATTACH failure after copying")
-        return attach(controller, table, part_name)
+            raise ClickhouseConnectTimeout("injected ATTACH failure after copying")
+        return attach(controller, table, part_name, query_id)
 
     with patch.object(ClickhouseCTL, "attach_part", fail_attach):
         _run_patched_cli(arguments)

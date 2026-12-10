@@ -189,6 +189,11 @@ Feature: Backward compatibility support for old backups
       | 0   | created | 0          | 1          |
       | 1   | created | 0          | 1          |
       | 2   | created | 1          | 0          |
+    When we execute query on clickhouse02
+    """
+    DROP DATABASE test_db_legacy SYNC
+    """
+    And we drop restore context at clickhouse02
     When we restore clickhouse backup #0 to clickhouse02
     Then we got same clickhouse data at clickhouse01 clickhouse02
 

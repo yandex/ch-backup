@@ -38,6 +38,7 @@ from ch_backup.backup.metadata.table_metadata import TableMetadata
 from ch_backup.clickhouse.config import ClickhouseConfig
 from ch_backup.clickhouse.control import ClickhouseCTL
 from ch_backup.clickhouse.models import Disk, FrozenPart, Table
+from ch_backup.command_context import restore_fds
 from ch_backup.config import Config
 from ch_backup.encryption import validate_cloud_storage_data_encryption_config
 from ch_backup.exceptions import StorageError
@@ -1143,7 +1144,9 @@ def _exec(
     logging.debug("Executing {}", shlex.join(args))
 
     try:
-        proc = Popen(args, stdout=PIPE, stderr=PIPE, shell=False)  # noqa: S603
+        proc = Popen(  # noqa: S603
+            args, stdout=PIPE, stderr=PIPE, shell=False, pass_fds=restore_fds.get()
+        )
     except OSError as e:
         raise ClickHouseDisksException(f"Failed to start {exe}: {e}") from e
 
