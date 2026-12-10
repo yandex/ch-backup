@@ -13,6 +13,7 @@ import pytest
 from click import Group
 from click.testing import CliRunner
 
+from ch_backup.backup.deduplication import collect_dedup_info
 from ch_backup.backup.layout import (
     BackupLayout,
     CloudArchiveTables,
@@ -27,15 +28,17 @@ from ch_backup.backup.metadata import (
 )
 from ch_backup.backup.metadata.cloud_storage_metadata import CloudStorageBackup
 from ch_backup.backup.metadata.table_metadata import TableMetadata
+from ch_backup.backup.sources import BackupSources
 from ch_backup.ch_backup import ClickhouseBackup
 from ch_backup.cli import delete_command
-from ch_backup.clickhouse.models import Disk, Table
+from ch_backup.clickhouse.models import Database, Disk, Table
 from ch_backup.command_context import command_context, get_current_command
-from ch_backup.config import DEFAULT_CONFIG
+from ch_backup.config import DEFAULT_CONFIG, Config
 from ch_backup.exceptions import ClickhouseBackupError, StorageError
 from ch_backup.storage.async_pipeline import pipeline_executor
 from ch_backup.storage.async_pipeline.base_pipeline.exec_pool import ThreadExecPool
 from ch_backup.storage.engine.s3 import S3RetryingError
+from tests.unit.utils import set_manifest_states
 
 
 def test_disk_archive_uses_the_member_layout() -> None:
@@ -806,6 +809,88 @@ def fallback_context_fixture():
     context.config = {"retain_count": 1, "retain_time": {}}
     backup.__dict__["_context"] = context
     return backup, layout, storage, objects
+
+
+@pytest.mark.parametrize(
+    "light_state,full_state,reads,parts",
+    [
+        ("created", "created", 1, ["all_1_1_0", "all_2_2_0"]),
+        ("created", "future_status", 1, []),
+        ("future_status", "created", 0, []),
+        ("future_status", "future_status", 0, []),
+    ],
+)
+def test_backup_dedup_checks_physical_owner_once(
+    fallback_context, monkeypatch, *, light_state, full_state, reads, parts
+):
+    """Read the owner's full manifest once and index only parts owned by a known backup."""
+    manager, layout, storage, objects = fallback_context
+    set_manifest_states(objects, "old", light=light_state, full=full_state)
+    set_manifest_states(objects, "new", light="creating", full="creating")
+    summaries = layout.get_backups(use_light_meta=True)
+    context = getattr(manager, "_context")
+    context.config.update(DEFAULT_CONFIG["backup"])
+    context.backup_meta.hostname = summaries[0].hostname
+    context.backup_meta.schema_only = False
+    monkeypatch.setattr(
+        "ch_backup.backup.deduplication.utcnow", lambda: summaries[0].start_time
+    )
+    storage.download_data.reset_mock()
+
+    collect_dedup_info(context, [Database("db", "Atomic", None, None, None)], summaries)
+
+    indexed = [
+        tuple(row.split(",")[2:4])
+        for batch in context.ch_ctl.insert_deduplication_info.call_args_list
+        for row in batch.args[0]
+    ]
+    assert sorted(indexed) == [(f"'{part}'", "'old'") for part in parts]
+    assert (
+        sum(
+            c.args[0] == "ch_backup/old/backup_struct.json"
+            for c in storage.download_data.call_args_list
+        )
+        == reads
+    )
+
+
+@pytest.mark.parametrize(
+    "full_state,recent,expected",
+    [(None, True, "new"), (None, False, "scheduled"), ("future_status", True, "old")],
+)
+def test_min_interval_uses_light_when_full_is_missing(
+    fallback_context, monkeypatch, full_state, recent, expected
+):
+    """Use the selected light timestamp on read failure and skip confirmed unknown states."""
+    fixture_manager, layout, _, objects = fallback_context
+    manager = ClickhouseBackup(Config("/dev/null"))
+    context = getattr(fixture_manager, "_context")
+    manager.__dict__["_context"] = context
+    context.config.update(DEFAULT_CONFIG["backup"], min_interval={"days": 1})
+    context.ch_ctl.get_version.return_value = "26.6"
+    context.ch_ctl.get_udf_query.return_value = {"f": "CREATE FUNCTION f AS x -> x"}
+    newest, older = layout.get_backups(use_light_meta=True)
+    monkeypatch.setattr("ch_backup.ch_backup.utcnow", lambda: newest.start_time)
+    older.end_time = newest.start_time
+    newest.end_time = newest.start_time if recent else None
+    for light in (newest, older):
+        objects[f"ch_backup/{light.name}/backup_light_struct.json"] = light.dump_json(
+            light=True
+        )
+    if full_state is None:
+        del objects["ch_backup/new/backup_struct.json"]
+    else:
+        set_manifest_states(objects, "new", light="created", full=full_state)
+
+    selected, _ = manager.backup(BackupSources.for_backup(udf=True), "scheduled")
+    assert selected == expected
+    assert ("ch_backup/scheduled/backup_struct.json" in objects) == (
+        expected == "scheduled"
+    )
+    if expected == "scheduled":
+        saved = layout.get_backup("scheduled")
+        assert saved is not None and saved.state == BackupState.CREATED
+        assert saved.get_udf() == ["f"]
 
 
 @pytest.mark.parametrize("operation", ["delete", "purge", "cli"])

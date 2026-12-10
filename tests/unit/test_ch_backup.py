@@ -516,6 +516,7 @@ def _mock_backup_metadata(name: str, **attributes: object) -> Mock:
     """Build a minimal named backup for deletion tests."""
     attributes.setdefault("copy_scopes", {})
     meta = Mock(state=BackupState.CREATED, **attributes)
+    meta.files_copied.side_effect = lambda: BackupMetadata.files_copied(meta)
     meta.name = name
     return meta
 
@@ -1363,7 +1364,6 @@ def test_wrong_export_key_fails_before_restore(
     target = build_data_encryption_identity({**config["encryption"], "key": "b" * 32})
     metadata = MagicMock(copy_encryption={"version": 1, "target": target})
     context = MagicMock()
-    context.backup_layout.export_is_published.return_value = True
     backup.__dict__["_context"] = context
     with (
         patch.object(backup, "_get_backup", return_value=metadata),

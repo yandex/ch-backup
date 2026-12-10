@@ -88,6 +88,15 @@ class _BackupCheck:
     skipped: list[str] = field(default_factory=list)
     unverified: int = 0
 
+    @property
+    def state(self) -> str | None:
+        """Report an unknown state from either manifest, preferring full on disagreement."""
+        for backup in (self.meta, self.light):
+            if backup is not None and not backup.state.is_known:
+                return backup.state.value
+        backup = self.meta or self.light
+        return backup.state.value if backup else self.pending_state
+
 
 class _Listing:
     """
@@ -751,12 +760,10 @@ class BackupChecker:
         results_by_name = []
         for name in names:
             check = self._backups[name]
-            backup = check.meta or check.light
-            state = backup.state.value if backup else check.pending_state
             results_by_name.append(
                 BackupCheckResult(
                     name,
-                    state,
+                    check.state,
                     problems[name],
                     unverified[name],
                     check.skipped,

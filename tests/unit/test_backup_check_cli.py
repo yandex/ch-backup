@@ -83,6 +83,7 @@ def test_check_command_checks_all_backups() -> None:
     [
         ("created", 2),
         (None, 2),
+        ("future_status", 2),
         ("failed", 0),
         ("creating", 0),
         ("partially_deleted", 0),

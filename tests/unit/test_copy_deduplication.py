@@ -331,6 +331,52 @@ def test_failed_restart_invalidates_owner(state: BackupState) -> None:
     assert target.real_size == 100
 
 
+@pytest.mark.parametrize("age_limit", [{"days": 7}, {"days": 0}])
+def test_copy_materializes_links_to_unknown_target_owner(age_limit):
+    """Copy the part payload when the existing physical owner has an unknown state."""
+    owner = _backup("owner", state=BackupState("future_status"), parts={PART: _part()})
+    owner.start_time = NOW - timedelta(days=2)
+    ctx = _context(_part(link="owner"), [owner])
+    ctx.target_layout.store = ctx.store
+    ctx.target_config["copy"]["deduplication_age_limit"] = age_limit
+    ctx.layout.backups["owner"] = _backup("owner", parts={PART: _part()})
+
+    ctx.copy(["new"])
+
+    result = ctx.target_layout.backups["new"]
+    assert result.get_parts()[0].link is None
+    assert result.real_size == 100
+    assert all(
+        f"ch_backup_copy/new/{path}" in ctx.dst_objects
+        for path in _files(result, ctx.target_layout)
+    )
+
+
+def test_copy_checks_deletion_marker_after_indexing(monkeypatch):
+    """A marker created after indexing prevents a new link to that owner."""
+    ctx = _context()
+    ctx.target_layout.store = ctx.store
+    find_part = CopyDeduplication.find_part
+
+    def mark_owner(index, part, name):
+        """Mark the selected owner for deletion before the copier reuses it."""
+        selected = find_part(index, part, name)
+        assert selected is not None
+        ctx.target_layout.pending.add(selected.backup_name)
+        return selected
+
+    monkeypatch.setattr(CopyDeduplication, "find_part", mark_owner)
+    ctx.copy(["new"])
+
+    result = ctx.target_layout.backups["new"]
+    assert result.get_parts()[0].link is None
+    assert result.real_size == 100
+    assert all(
+        f"ch_backup_copy/new/{path}" in ctx.dst_objects
+        for path in _files(result, ctx.target_layout)
+    )
+
+
 def test_truncated_target_part_is_materialized():
     ctx = _context()
     for path in ctx.dst_objects:

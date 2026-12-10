@@ -381,11 +381,7 @@ def list_command(
         record["metadata_error"] = error
         records.append(record)
 
-    if format_ == "json":
-        json.dump(records, sys.stdout, indent=2)
-        print()
-    else:
-        print(tabulate(records, headers="keys"))
+    _print_backup_records(records, format_)
     if unreadable and include_unreadable:
         print(f"Unreadable metadata: {len(unreadable)}", file=sys.stderr, flush=True)
         _ctx.exit(2)
@@ -416,7 +412,7 @@ def show_command(
     table: str | None,
 ) -> None:
     """Show details for a particular backup."""
-    name = _validate_and_resolve_name(ctx, ch_backup, name)
+    name = _validate_and_resolve_name(ctx, ch_backup, name, allow_unknown_state=True)
 
     try:
         print(
@@ -1273,14 +1269,11 @@ def check_command(
         }
         for result in results
     ]
-    if format_ == "json":
-        json.dump(records, sys.stdout, indent=2)
-        print()
-    else:
-        print(tabulate(records, headers="keys"))
+    _print_backup_records(records, format_)
 
     if any(
-        result.broken and result.state in (BackupState.CREATED.value, None)
+        result.broken
+        and (result.state is None or BackupState(result.state).fails_check_if_broken)
         for result in results
     ):
         ctx.exit(2)
@@ -1353,12 +1346,28 @@ def get_cloud_storage_metadata(
         print(f"Metadata for disk {disk} and backup {name} is already present")
 
 
+def _print_backup_records(records: list[dict], format_: str) -> None:
+    """Print backup records with terminal-safe states in table output."""
+    if format_ == "json":
+        json.dump(records, sys.stdout, indent=2)
+        print()
+    else:
+        for record in records:
+            if record["state"] is not None:
+                record["state"] = str(BackupState(record["state"]))
+        print(
+            tabulate(records, headers="keys", disable_numparse=[1] if records else [])
+        )
+
+
 def _validate_and_resolve_name(
     ctx: Context,
     ch_backup: ClickhouseBackup,
     name: str,
     backup_state: BackupState = None,
     only_with_data: bool = False,
+    *,
+    allow_unknown_state: bool = False,
 ) -> str:
     """
     Check that the backup exists; LAST is refused while any metadata is unreadable.
@@ -1366,7 +1375,9 @@ def _validate_and_resolve_name(
     With only_with_data, LAST is resolved to the latest backup with data parts.
     """
     unreadable: dict[str, str] = {}
-    backups = ch_backup.list(backup_state, unreadable=unreadable)
+    backups = ch_backup.list(
+        backup_state if name == "LAST" else None, unreadable=unreadable
+    )
 
     if name == "LAST":
         if unreadable:
@@ -1379,12 +1390,19 @@ def _validate_and_resolve_name(
             backups = [b for b in backups if not b.is_empty()]
             if not backups:
                 ctx.fail("There are no backups with data.")
-        return backups[0].name
+        backup = backups[0]
+    else:
+        if name in unreadable:
+            return name
+        backup = next((b for b in backups if b.name == name), None)
+        if backup is None:
+            ctx.fail(f'No backups with name "{name}" were found.')
+        if backup_state and backup.state.is_known and backup.state != backup_state:
+            ctx.fail(f'No backups with name "{name}" were found.')
 
-    if name not in unreadable and name not in (b.name for b in backups):
-        ctx.fail(f'No backups with name "{name}" were found.')
-
-    return name
+    if not allow_unknown_state:
+        backup.state.require_known(backup.name)
+    return backup.name
 
 
 def _list_to_database_names(dbs: list[str] | None) -> list[str]:
