@@ -230,12 +230,11 @@ def test_local_tar_pipeline_restores_files(
     assert chunker.call_count == int(encrypted) + int(not skip_rechunk)
     if not skip_rechunk:
         assert chunker.call_args.args == (write_chunk, 4096)
-    restored = {
+    assert {
         str(path.relative_to(tmp_path)): path.read_bytes()
         for path in tmp_path.rglob("*")
         if path.is_file()
-    }
-    assert restored == files
+    } == files
     if range_size:
         assert all(body.closed for body in bodies)
         assert all(
