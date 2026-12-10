@@ -54,6 +54,7 @@ from ch_backup.clickhouse.object_storage_metadata import (
 from ch_backup.config import Config
 from ch_backup.encryption import get_encryption_class
 from ch_backup.exceptions import (
+    BackupMetadataDecryptionError,
     ConfigurationError,
     InvalidBackupStruct,
     StorageError,
@@ -737,6 +738,7 @@ class BackupLayout:
     def _load_metadata(
         self, path: str, allow_legacy_encryption: bool
     ) -> BackupMetadata:
+        """Read metadata and identify failures specific to legacy decryption."""
         try:
             data = self._storage_loader.download_data(path, encoding=None)
             try:
@@ -748,19 +750,22 @@ class BackupLayout:
                 if not allow_legacy_encryption:
                     raise
             # Reuse the download pipeline's decryption without fetching the object again.
-            data = self._storage_loader.decrypt_data(data)
+            try:
+                data = self._storage_loader.decrypt_data(data)
+            except CryptoError as e:
+                raise BackupMetadataDecryptionError(
+                    f"Failed to decrypt legacy backup metadata {path}: "
+                    "incorrect encryption key or corrupt ciphertext"
+                ) from e
+            except ConfigurationError as e:
+                raise BackupMetadataDecryptionError(
+                    f"Backup metadata {path} is not valid plaintext JSON; {e}"
+                ) from e
             backup = BackupMetadata.load_json(data)
             backup.metadata_encrypted = True
             return backup
-        except CryptoError as e:
-            raise StorageError(
-                f"Failed to decrypt legacy backup metadata {path}: "
-                "incorrect encryption key or corrupt ciphertext"
-            ) from e
-        except ConfigurationError as e:
-            raise StorageError(
-                f"Backup metadata {path} is not valid plaintext JSON; {e}"
-            ) from e
+        except BackupMetadataDecryptionError:
+            raise
         except Exception as e:
             raise StorageError(f"Failed to download backup metadata {path}") from e
 
@@ -822,12 +827,14 @@ class BackupLayout:
     def read_light_and_check_state(
         self, backup: BackupMetadata
     ) -> BackupMetadata | None:
-        """Require known states in full and light and return the stored light record, if any."""
+        """Check both states. Exports require the stored light manifest for publication."""
         backup.state.require_known(backup.name)
         if not self.stores_light_metadata:
             return None
         light = self.get_backup(
-            backup.name, use_light_meta=True, fallback_to_full=False
+            backup.name,
+            use_light_meta=True,
+            fallback_to_full=backup.copy_encryption is None,
         )
         if light is not None:
             light.state.require_known(backup.name)

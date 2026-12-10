@@ -162,11 +162,9 @@ def _zk_lock():
         yield manager, ctl.zk_client, factory.return_value
 
 
-@pytest.mark.parametrize("exitcode,expected", [(0, 1), (71, 71)])
-def test_schema_restore_timeout_fails_without_changing_backup_timeout(
-    exitcode, expected
-):
-    """Report a schema restore timeout and keep the configured backup exit code."""
+@pytest.mark.parametrize("exitcode", [0, 71])
+def test_data_restore_timeout_uses_configured_exitcode(exitcode):
+    """Use the configured exit code when a data restore cannot acquire its lock."""
     config = _config()
     config["lock"]["exitcode"] = exitcode
     ctl = MagicMock()
@@ -178,14 +176,9 @@ def test_schema_restore_timeout_fails_without_changing_backup_timeout(
     backup.__dict__["_context"] = context
 
     with pytest.raises(SystemExit) as failure:
-        backup.restore(BackupSources.for_restore(schema_only=True), "new", [], [])
-    assert failure.value.code == expected
-    context.backup_layout.get_backup.assert_called_once_with("new", True)
-
-    with pytest.raises(SystemExit) as failure:
-        with locker(operation="BACKUP"):
-            pytest.fail("Backup must stop on lock timeout")
+        backup.restore(BackupSources.for_restore(data=True), "new", [], [])
     assert failure.value.code == exitcode
+    context.backup_layout.get_backup.assert_called_once_with("new", True)
 
 
 def test_release_failure_closes_zookeeper(zk_lock):

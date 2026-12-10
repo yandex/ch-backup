@@ -14,7 +14,7 @@ from ch_backup.backup.copier import BackupCopier, _cloud_part_reuse_key
 from ch_backup.backup.layout import BackupLayout
 from ch_backup.backup.metadata import BackupState
 from ch_backup.encryption import (
-    get_cloud_storage_data_encryption_metadata,
+    build_data_encryption_identity,
 )
 from ch_backup.exceptions import ClickhouseBackupError, StorageError
 from tests.unit.test_backup_copy import (
@@ -204,7 +204,7 @@ def test_full_cloud_copy_rejects_inconsistent_owner_encryption():
     owner = ctx.layout.backups["owner"]
     child.cloud_storage.data_copied = owner.cloud_storage.data_copied = True
     owner.cloud_storage.source = None
-    owner.cloud_storage.data_encryption = get_cloud_storage_data_encryption_metadata(
+    owner.cloud_storage.data_encryption = build_data_encryption_identity(
         ctx.config["encryption"]
     )
     with pytest.raises(Exception, match="encryption metadata differ"):
@@ -231,9 +231,7 @@ def test_staged_owner_payload_is_forwarded_unchanged(
     owner.cloud_storage.data_copied = True
     owner.cloud_storage.source = None
     if encrypted_source:
-        encryption = get_cloud_storage_data_encryption_metadata(
-            ctx.config["encryption"]
-        )
+        encryption = build_data_encryption_identity(ctx.config["encryption"])
         owner.cloud_storage.data_encryption = encryption
         child.cloud_storage.data_encryption = encryption
         ctx.target_config["cloud_storage"]["data_encryption"]["key"] = None
@@ -342,9 +340,7 @@ def test_cloud_reuse_requires_complete_encryption_descriptor(field):
     """
     ctx = _owner_context()
     part = ctx.layout.backups["owner"].get_parts()[0]
-    representation = get_cloud_storage_data_encryption_metadata(
-        ctx.config["encryption"]
-    )
+    representation = build_data_encryption_identity(ctx.config["encryption"])
     original = _cloud_part_reuse_key(part, None, "f", representation)
     different = {**representation, field: "different"}
     assert _cloud_part_reuse_key(part, None, "f", different) != original

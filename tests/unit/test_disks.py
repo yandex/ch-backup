@@ -45,7 +45,7 @@ from ch_backup.clickhouse.disks import (
 )
 from ch_backup.clickhouse.models import Disk, FrozenPart, Table
 from ch_backup.config import DEFAULT_CONFIG, Config
-from ch_backup.encryption import get_cloud_storage_data_encryption_metadata
+from ch_backup.encryption import build_data_encryption_identity
 from ch_backup.logic.table import TableBackup
 from tests.unit.utils import assert_equal, parametrize
 
@@ -1608,9 +1608,7 @@ def test_restore_validates_owners_before_creating_disks(mismatch):
         BACKUP_DISK_CLICKHOUSE_CONFIG, ["object_storage"], True, parts
     )
     context.config_root["encryption"]["key"] = "a" * 32
-    encryption = get_cloud_storage_data_encryption_metadata(
-        context.config_root["encryption"]
-    )
+    encryption = build_data_encryption_identity(context.config_root["encryption"])
     context.backup_meta.cloud_storage.data_encryption = encryption
     owners = {}
     for part in parts:

@@ -50,6 +50,8 @@ from ch_backup.clickhouse.models import Database, Table
 from ch_backup.clickhouse.part_checksums import CLICKHOUSE_BINARY
 from ch_backup.config import Config, as_datetime
 from ch_backup.encryption import (
+    build_data_encryption_identity,
+    read_local_data_encryption,
     validate_cloud_storage_data_encryption_config,
     validate_export_encryption,
 )
@@ -296,6 +298,11 @@ class ClickhouseBackup:
             schema_only=sources.schema_only,
             encrypted=self._config.get(EncryptStage.stype, {}).get("enabled", True),
         )
+        encryption = self._config["encryption"]
+        if self._context.backup_meta.encrypted and encryption.get("key"):
+            self._context.backup_meta.local_data_encryption = (
+                read_local_data_encryption(build_data_encryption_identity(encryption))
+            )
 
         skip_lock = self._check_schema_only_backup_skip_lock(sources)
 
@@ -415,13 +422,12 @@ class ClickhouseBackup:
         Restore specified backup
         """
         logging.info(f"Restore sources: {sources}")
-        stored = self._context.backup_layout.stores_light_metadata
-        if stored:
+        if self._context.backup_layout.stores_light_metadata:
             header = self._get_backup(backup_name, use_light_meta=True)
             if header.copy_encryption is not None and any(vars(sources).values()):
                 validate_export_encryption(self._config, header.copy_encryption)
         with self._context.locker(
-            distributed=stored or not sources.schema_only, operation="RESTORE"
+            distributed=not sources.schema_only, operation="RESTORE"
         ):
             backup = self.get(backup_name)
             layout = self._context.backup_layout

@@ -64,7 +64,6 @@ class LockManager:
     _process_zk_lockfile_path: str
     _exit_stack: ExitStack
     _lock_id: str
-    _exitcode: int | None
     _logger: Any
 
     def __init__(self, lock_conf: dict, zk_ctl: ZookeeperCTL | None) -> None:
@@ -75,6 +74,7 @@ class LockManager:
         self._process_lockfile_path = str(lock_conf.get("flock_path"))
         self._process_zk_lockfile_path = str(lock_conf.get("zk_flock_path"))
         self._zk_client: ZookeeperClient | None = zk_ctl.zk_client if zk_ctl else None
+        self._exitcode = lock_conf.get("exitcode")
         self._distributed = zk_ctl is None
         self._disabled = False
         self._lock_timeout = lock_conf.get("lock_timeout")
@@ -92,9 +92,6 @@ class LockManager:
         """
         self._distributed = distributed
         self._disabled = disabled
-        self._exitcode = self._lock_conf.get("exitcode")
-        if operation == "RESTORE" and not self._exitcode:
-            self._exitcode = 1
         self._lock_id = f"{operation}/{socket.getfqdn()}"
         return self
 

@@ -9,6 +9,7 @@ from functools import cache, lru_cache
 from typing import Callable, Iterator, Sequence
 
 from ch_backup import logging
+from ch_backup.backup.copy_deduplication import local_files_published
 from ch_backup.backup.layout import BackupLayout
 from ch_backup.backup.metadata import (
     BackupMetadata,
@@ -19,8 +20,12 @@ from ch_backup.backup.metadata import (
 from ch_backup.backup_context import BackupContext
 from ch_backup.clickhouse.models import Database, FrozenPart, Table
 from ch_backup.config import as_datetime
-from ch_backup.encryption import get_cloud_storage_data_encryption_metadata
-from ch_backup.exceptions import StorageError
+from ch_backup.encryption import (
+    build_data_encryption_identity,
+    read_local_data_encryption,
+)
+from ch_backup.exceptions import StorageError, is_broken_executor
+from ch_backup.storage.engine.s3 import S3RetryingError
 from ch_backup.util import Slotted, sql_string_literal, utcnow
 
 
@@ -163,7 +168,7 @@ def collect_dedup_info(
             encryption = context.config_root["encryption"]
             if not encryption.get("key") or (
                 backup.copy_encryption.get("target")
-                != get_cloud_storage_data_encryption_metadata(encryption)
+                != build_data_encryption_identity(encryption)
             ):
                 continue
         dedup_backups.append(backup)
@@ -189,11 +194,61 @@ class _DatabaseToHandle:
         return self.replicated_tables_handled and self.nonreplicated_tables_handled
 
 
+def _local_read_key(context: BackupContext) -> dict | None:
+    """A plaintext backup can still link to encrypted parts readable with its configured key."""
+    if context.backup_meta.encrypted is not False:
+        return context.backup_meta.local_data_encryption
+    encryption = context.config_root["encryption"]
+    if isinstance(key := encryption.get("key"), str) and key:
+        return read_local_data_encryption(build_data_encryption_identity(encryption))
+    return None
+
+
+def _local_dedup_formats(
+    owner: BackupMetadata, target_key: dict | None
+) -> tuple[bool, ...]:
+    """Return the reusable local part formats for this owner."""
+    if (owner.copied_from or owner.copy_scopes) and not local_files_published(owner):
+        return ()
+    if (
+        owner.local_data_encryption is not None
+        and owner.local_data_encryption != target_key
+    ):
+        return (False,)
+    return (False, True)
+
+
+def _linked_owner_formats(
+    layout: BackupLayout,
+    read_full: Callable[[BackupMetadata], BackupMetadata],
+    read_key: dict | None,
+    owner: BackupMetadata | None,
+) -> tuple[bool, ...] | None:
+    """Return None for an unusable owner, or the local formats its parts can use."""
+    if owner is None or layout.get_delete_pending(owner.name) is not None:
+        return None
+    try:
+        full = read_full(owner)
+    except (StorageError, S3RetryingError) as error:
+        if is_broken_executor(error):
+            raise
+        logging.warning(
+            "Cannot verify deduplication owner {} ({})",
+            owner.name,
+            type(error).__name__,
+        )
+        return None
+    if not full.state.is_known:
+        return None
+    return _local_dedup_formats(full, read_key)
+
+
 def _populate_dedup_info(
     context: BackupContext,
     dedup_backups_with_light_meta: list[BackupMetadata],
     databases: Sequence[Database],
 ) -> None:
+    """Insert parts from readable backup owners into the deduplication table."""
     # pylint: disable=too-many-locals,too-many-branches
     layout = context.backup_layout
     # Used to check if part is already collected for deduplication
@@ -203,23 +258,23 @@ def _populate_dedup_info(
 
     databases_to_handle = {db.name: _DatabaseToHandle(db.name) for db in databases}
     candidates = {backup.name: backup for backup in dedup_backups_with_light_meta}
+    read_key = _local_read_key(context) if candidates else None
 
     @lru_cache(maxsize=1)
-    def read_full(name: str) -> BackupMetadata:
+    def read_full(light: BackupMetadata) -> BackupMetadata:
         """Share the last full manifest between owner checks and the ordered scan."""
-        return layout.reload_backup(candidates[name], use_light_meta=False)
+        return layout.reload_backup(light, use_light_meta=False)
 
     @cache
-    def can_link_to(owner: str) -> bool:
-        """Check the deletion marker and full state of each physical owner."""
-        return (
-            layout.get_delete_pending(owner) is None and read_full(owner).state.is_known
-        )
+    def linked_owner_formats(name: str) -> tuple[bool, ...] | None:
+        """Validate each physical owner once per scan."""
+        return _linked_owner_formats(layout, read_full, read_key, candidates.get(name))
 
-    for name in candidates:
-        backup = read_full(name)
+    for light in candidates.values():
+        backup = read_full(light)
         if not backup.state.is_known:
             continue
+        local_formats = _local_dedup_formats(backup, read_key)
         # Process only replicated tables if backup is created on replica.
         only_replicated = context.backup_meta.hostname != backup.hostname
 
@@ -265,12 +320,16 @@ def _populate_dedup_info(
                         continue
 
                     owner_backup_name = part.resolve_stored_reference(backup.name).owner
-                    if part.link and (
-                        owner_backup_name not in candidates
-                        or not can_link_to(owner_backup_name)
+                    owner_formats = (
+                        linked_owner_formats(owner_backup_name)
+                        if part.link
+                        else local_formats
+                    )
+                    if owner_formats is None or (
+                        part.disk_name not in backup.cloud_storage.disks
+                        and part.encrypted not in owner_formats
                     ):
                         continue
-
                     part_dedup = PartDedupInfo(
                         database=db.name,
                         table=table.name,

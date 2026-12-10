@@ -24,7 +24,13 @@ from ch_backup.backup.metadata import (
 from ch_backup.ch_backup import ClickhouseBackup
 from ch_backup.command_context import command_context, get_current_command
 from ch_backup.exceptions import ClickhouseBackupError, StorageError
-from tests.unit.test_backup_copy import CopyTestContext, _backup, _part, _with_files
+from tests.unit.test_backup_copy import (
+    CopyTestContext,
+    FakeEngine,
+    _backup,
+    _part,
+    _with_files,
+)
 
 NOW = datetime(2026, 10, 22, tzinfo=timezone.utc)
 PART = "all_1_1_0"
@@ -104,7 +110,7 @@ def test_full_metadata_prefetch_is_bounded_and_indexed_in_order(workers, monkeyp
 
     assert indexed == [owner.name for owner in owners]
     assert all(ref() is None for ref in references)
-    stored = index.find_part(owners[0].get_parts()[0], "new")
+    stored = index.find_part(owners[0].get_parts()[0], ctx.layout.backups["new"])
     assert stored is not None and stored.backup_name == owners[-1].name
 
 
@@ -195,6 +201,10 @@ def test_physical_owner_must_be_in_window(date, expected, linked):
         parts={PART: _part(link="owner")},
     )
     ctx = _context(_part(link="owner" if linked else None), [owner, recent])
+    if linked:
+        ctx.layout.backups["owner"] = _backup(
+            "owner", state=BackupState.PARTIALLY_DELETED, parts={PART: _part()}
+        )
     ctx.copy()
     target = ctx.target_layout.backups["new"]
     assert target.get_parts()[0].link == expected
@@ -488,3 +498,119 @@ def test_file_list_boundaries_do_not_alias(left, right, equal):
     assert (_part_key(first) == _part_key(second)) is equal
     second.name = "other"
     assert _part_key(first) != _part_key(second)
+
+
+@pytest.mark.parametrize("window", [0, 7])
+@pytest.mark.parametrize(
+    "source_key,owner_key,same_bytes,expected_link",
+    [
+        (None, None, True, True),
+        (None, "k", True, True),
+        ("k", None, True, True),
+        ("k", "k", True, True),
+        ("k", "b", False, False),
+        (None, "b", False, True),
+        (None, None, False, True),
+    ],
+)
+def test_encrypted_copy_rejects_only_known_key_mismatches(
+    window, source_key, owner_key, same_bytes, expected_link
+):
+    """Known mismatches copy the source bytes; missing keys preserve eligible target links."""
+    from_key = source_key * 32 if source_key else None
+    to_key = owner_key * 32 if owner_key else None
+    source_owner = _backup("owner", local_key=from_key, parts={PART: _part()})
+    child = _backup("child", local_key=from_key, parts={PART: _part(link="owner")})
+    owner = _backup("owner", local_key=to_key, parts={PART: _part()})
+    for backup in (child, owner, source_owner):
+        backup.start_time = NOW - timedelta(days=1)
+    ctx = CopyTestContext([child, source_owner], [owner])
+    ctx.target_config["copy"].update(
+        deduplication_age_limit={"days": window}, server_side_copy_mode="disabled"
+    )
+    ctx.target_layout.store = ctx.store
+    path, size = next(iter(_files(owner, ctx.target_layout).items()))
+    source = b"a" * size
+    ctx.store.engine(ctx.config["storage"]).upload_data(
+        source, f"ch_backup/owner/{path}"
+    )
+    target_engine = ctx.store.engine(ctx.target_config["storage"])
+    target = source if same_bytes else b"b" * size
+    target_engine.upload_data(target, f"ch_backup_copy/owner/{path}")
+    ctx.copy(["child"])
+    part = ctx.target_layout.backups["child"].get_parts()[0]
+    assert part.link == ("owner" if expected_link else None)
+    assert target_engine.download_data(
+        f"ch_backup_copy/{part.link or 'child'}/{path}"
+    ) == (target if expected_link else source)
+
+
+@pytest.mark.parametrize("age", [0, 7])
+@pytest.mark.parametrize("offset,link", [(-1, None), (0, "owner"), (1, "owner")])
+def test_local_start_time_checks_physical_owner(age, offset, link):
+    """The absolute cutoff is inclusive even when independent discovery is disabled."""
+    cutoff = NOW - timedelta(days=2)
+    owner = _backup("owner", parts={PART: _part()})
+    owner.start_time = cutoff + timedelta(seconds=offset)
+    ctx = _context(_part(link="owner"), [owner])
+    ctx.layout.backups["owner"] = owner
+    ctx.target_config["copy"].update(
+        deduplication_age_limit={"days": age},
+        deduplication_start_time=cutoff.isoformat(),
+    )
+    ctx.copy(["new"])
+    assert ctx.target_layout.backups["new"].get_parts()[0].link == link
+    assert bool(ctx.target_layout.copied) == (link is None)
+
+
+def test_legacy_materialized_part_is_reused():
+    """Two children of an old source owner need one physical archive in the destination."""
+    owners = [_backup(name, parts={PART: _part(link="owner")}) for name in ("b", "c")]
+    source = _backup("owner", local_key=None, parts={PART: _part()})
+    ctx = CopyTestContext([source, *owners])
+    ctx.target_config["copy"]["server_side_copy_mode"] = "disabled"
+    ctx.target_layout.store = ctx.store
+    path, size = next(iter(_files(source, ctx.layout).items()))
+    ctx.store.engine(ctx.config["storage"]).upload_data(
+        b"a" * size, f"ch_backup/owner/{path}"
+    )
+    ctx.copy(["b", "c"])
+    assert ctx.target_layout.backups["b"].get_parts()[0].link is None
+    assert ctx.target_layout.backups["c"].get_parts()[0].link == "b"
+    assert (
+        ctx.store.engine(ctx.target_config["storage"]).download_data(
+            f"ch_backup_copy/b/{path}"
+        )
+        == b"a" * size
+    )
+    assert f"ch_backup_copy/c/{path}" not in ctx.dst_objects
+
+
+def test_window_falls_back_to_older_compatible_key():
+    """A newer owner under a different key cannot hide the earlier compatible owner."""
+    older = _backup("older", parts={PART: _part()})
+    newer = _backup("newer", local_key="b" * 32, parts={PART: _part()})
+    older.start_time = NOW - timedelta(days=2)
+    newer.start_time = NOW - timedelta(days=1)
+    ctx = _context(owners=[older, newer])
+    ctx.copy(["new"])
+    assert ctx.target_layout.backups["new"].get_parts()[0].link == "older"
+    assert not ctx.target_layout.copied
+
+
+def test_legacy_link_does_not_read_stored_archives():
+    """Selecting a legacy target link leaves both TAR payloads untouched."""
+    owner = _backup("owner", local_key=None, parts={PART: _part()})
+    owner.start_time = NOW - timedelta(days=1)
+    ctx = _context(_part(link="owner"), [owner])
+    ctx.layout.backups["owner"] = owner
+
+    with patch.object(
+        FakeEngine,
+        "create_multipart_download",
+        side_effect=AssertionError("TAR read"),
+        create=True,
+    ):
+        ctx.copy(["new"])
+    assert ctx.target_layout.backups["new"].get_parts()[0].link == "owner"
+    assert not ctx.target_layout.copied
