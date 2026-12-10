@@ -20,10 +20,11 @@ from pypeln.thread import Worker
 from pypeln.utils import Element
 
 from ch_backup.backup.metadata import PartMetadata
-from ch_backup.config import DEFAULT_CONFIG
+from ch_backup.config import DEFAULT_CONFIG, Config
 from ch_backup.encryption import get_encryption
 from ch_backup.exceptions import StorageError
 from ch_backup.logic.part_restore import LocalPartRestorer
+from ch_backup.storage.async_pipeline import pipeline_builder
 from ch_backup.storage.async_pipeline.base_pipeline.handler import Handler
 from ch_backup.storage.async_pipeline.base_pipeline.map import OrderedMap, thread_map
 from ch_backup.storage.async_pipeline.pipeline_builder import PipelineBuilder
@@ -31,6 +32,7 @@ from ch_backup.storage.async_pipeline.pipelines import (
     download_files_pipeline,
     run_and_collect_all,
 )
+from ch_backup.storage.async_pipeline.stages.filesystem import write_files_stage
 from ch_backup.storage.async_pipeline.stages.filesystem.chunking_stage import (
     ChunkingStage,
 )
@@ -173,8 +175,11 @@ def test_restore_queue_caps_preserve_lower_global_limits(global_limit: int) -> N
         (True, False, False, 1, 0),
     ],
 )
+@pytest.mark.parametrize("write_chunk,fifo_size", [(1025, 1536), (2048, 2048)])
 def test_local_tar_pipeline_restores_files(
     tmp_path: Path,
+    write_chunk: int,
+    fifo_size: int,
     *,
     encrypted: bool,
     direct_chunks: bool,
@@ -192,7 +197,7 @@ def test_local_tar_pipeline_restores_files(
     plaintext = tar_files(files)
     config = copy.deepcopy(DEFAULT_CONFIG)
     config["encryption"].update(key="k" * 32, chunk_size=2048, buffer_size=8192)
-    config["filesystem"].update(chunk_size=1024, buffer_size=4096)
+    config["filesystem"].update(chunk_size=write_chunk, buffer_size=4096)
     config["storage"]["chunk_size"] = 713
     config["restore"]["local_data"].update(
         direct_chunks=direct_chunks,
@@ -212,17 +217,24 @@ def test_local_tar_pipeline_restores_files(
         else plaintext
     )
     storage, _, bodies = make_storage(data, fail_after=1426 if range_size else None)
-    with patch(
-        "ch_backup.storage.async_pipeline.pipeline_builder.get_storage_engine",
-        return_value=storage,
+    with (
+        patch.object(pipeline_builder, "get_storage_engine", return_value=storage),
+        patch.object(pipeline_builder, "ChunkingStage", wraps=ChunkingStage) as chunker,
+        patch.object(
+            write_files_stage, "BytesFIFO", wraps=write_files_stage.BytesFIFO
+        ) as tar_buffer,
     ):
         download_files_pipeline(config, "part.tar", tmp_path, encrypted, False)
-    restored = {
+    tar_buffer.assert_called_once_with(fifo_size)
+    skip_rechunk = encrypted and direct_chunks and write_chunk == 2048
+    assert chunker.call_count == int(encrypted) + int(not skip_rechunk)
+    if not skip_rechunk:
+        assert chunker.call_args.args == (write_chunk, 4096)
+    assert {
         str(path.relative_to(tmp_path)): path.read_bytes()
         for path in tmp_path.rglob("*")
         if path.is_file()
-    }
-    assert restored == files
+    } == files
     if range_size:
         assert all(body.closed for body in bodies)
         assert all(
@@ -230,6 +242,30 @@ def test_local_tar_pipeline_restores_files(
             for body in bodies
             for size in body.read_sizes
         )
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {},
+        {"storage": {"chunk_size": 8388648}},
+        {"restore": {"local_data": {"download_range_size": 134218368}}},
+    ],
+)
+def test_plain_tar_reads(tmp_path, override):
+    """Align default plaintext reads and preserve explicit read or range settings."""
+    config_path = tmp_path / "config.yaml"
+    config_path.touch()
+    config = Config(str(config_path), restore=True)
+    config.merge(override)
+    storage = Mock()
+    storage.download_part.side_effect = [tar_files({"data": b"payload"}), None]
+    with patch.object(pipeline_builder, "get_storage_engine", return_value=storage):
+        download_files_pipeline(config, "part.tar", tmp_path, False, False)
+    chunk = 8388648 if override else 8 * 1024**2
+    assert storage.download_part.call_args.kwargs["part_len"] == chunk
+    assert storage.download_part.call_args.kwargs["range_len"] == 16 * chunk
+    assert (tmp_path / "data").read_bytes() == b"payload"
 
 
 @pytest.mark.parametrize("size", [0, 1, 63, 64, 65, 8192])
@@ -563,15 +599,16 @@ def test_parallel_map_drains_after_cancellation_interrupts_shutdown() -> None:
 
 
 @pytest.mark.parametrize("threads", [1, 2])
+@pytest.mark.parametrize("write_chunk", [512, 1024])
 def test_corrupt_frame_never_replaces_existing_part(
-    tmp_path: Path, threads: int
+    tmp_path: Path, threads: int, write_chunk: int
 ) -> None:
     """An authenticated-stream failure keeps old data and removes failed staging."""
     files = {"checksums.txt": b"checksums", "data.bin": b"payload" * 2000}
     plaintext = tar_files(files)
     config = copy.deepcopy(DEFAULT_CONFIG)
     config["encryption"].update(key="k" * 32, chunk_size=1024, buffer_size=4096)
-    config["filesystem"].update(chunk_size=512, buffer_size=2048)
+    config["filesystem"].update(chunk_size=write_chunk, buffer_size=2048)
     config["storage"]["chunk_size"] = 713
     config["restore"]["local_data"].update(
         decrypt_threads=threads, download_range_size=8192

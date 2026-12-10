@@ -24,6 +24,7 @@ from ch_backup.calculators import (
     calc_tarball_size,
     calc_tarball_size_scan,
 )
+from ch_backup.config import Config
 from ch_backup.encryption import (
     calc_encrypted_size_from_config,
     get_cloud_storage_data_encryption_config,
@@ -265,7 +266,7 @@ def download_file_pipeline(
 
 
 def download_files_pipeline(
-    config: dict,
+    config: Config | dict,
     remote_path: str,
     local_path: Path,
     decrypt: bool,
@@ -276,12 +277,15 @@ def download_files_pipeline(
     """Download and extract a TAR with the profile appropriate for its contents."""
     builder = PipelineBuilder(config, local_restore=local_part)
 
-    builder.build_download_storage_stage(remote_path)
+    local_tar = local_part and not decompress
+    builder.build_download_storage_stage(
+        remote_path, plain_tar=local_tar and not decrypt
+    )
     if decrypt:
         builder.build_decrypt_stage()
     if decompress:
         builder.build_decompress_stage()
-    builder.build_write_files_stage(local_path)
+    builder.build_write_files_stage(local_path, decrypted_tar=local_tar and decrypt)
 
     run(builder.pipeline())
 
