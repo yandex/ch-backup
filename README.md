@@ -512,11 +512,10 @@ Behavior and limitations:
 - Set `multiprocessing.full_metadata_read_threads` to control concurrent full-metadata reads
   for copy deduplication (default: `2`). Copy uses the target configuration.
   Use `1` for sequential reads. Higher values can reduce waiting but retain more metadata.
-- By default, deduplicated data parts of the backup are stored in older backups. If such a backup is already
-  present in the target storage, the deduplication link is kept. A link to a local part is also kept
-  if the copy of that backup is not completed but already holds files of the part, e.g. after its
-  scope `files`, as deduplication of new backups does. Otherwise, the data part is copied
-  into the copied backup. `--all` copies older backups first, so deduplication is kept in the target storage.
+- By default, copy keeps a deduplication link when the older backup already exists in target storage.
+  For an unfinished copy, a local part can be reused only if its owner's `files` scope is
+  `completed` and the part files are present. Otherwise, copy writes the part from source.
+  `--all` copies older backups first so later backups can reuse their parts.
 - With a positive target `copy.deduplication_age_limit`, cloud copy can discover a matching
   part in a completed target backup within that window. Both source references and encryption
   settings must match. With the default zero window, copy still honors usable source links.
@@ -541,7 +540,17 @@ Behavior and limitations:
   This additional lookup reuses only TAR parts, whose stored archive size can be checked.
   Legacy per-file parts are copied from source because their metadata has no individual file sizes.
   This applies to source links too: without an eligible target owner, the part is copied from source.
-  The window is independent of `backup.deduplication_age_limit`, `deduplication_start_time`
+  Set `copy.deduplication_start_time` to an ISO 8601 timestamp with a time zone
+  (for example `2026-10-18T00:00:00Z`) to exclude older physical local owners.
+  The timestamp is inclusive. With a positive age limit the later lower bound applies.
+  With a zero age limit it restricts existing source links and reuse of parts copied
+  earlier in the command. It does not enable discovery of unrelated target parts.
+  Copy rejects encrypted parts with different known keys or formats. If either
+  key identifier is missing, the part is eligible without reading the TAR.
+  With `copy.reencrypt`, the owner must also be a published export under the target key.
+  After a key rotation, reusing a legacy part can leave the copy unreadable with
+  the new key. Set `copy.deduplication_start_time` after the rotation to exclude older owners.
+  The window is independent of `backup.deduplication_age_limit`, `backup.deduplication_start_time`
   and `deduplicate_parts`; historical backups copied with `--all` use the same current-time bound.
   Reading full metadata and listing part files in eligible target backups costs additional S3
   requests. Each candidate's full metadata is read once for the index, file listings are grouped
@@ -934,18 +943,6 @@ access. `delete BACKUP`, `delete BACKUP --purge-partial` and `purge` retry clean
 without the flag; purge retries even without retention. The marker is deleted last.
 Unknown original/copy provenance prevents automatic UNFREEZE.
 
-New cloud backups record restore settings in `cloud_storage_info.json` and claim
-an empty prefix with `.cloud_storage_owner.json`. Restore and copy of dependent
-backups require readable manifests or the descriptor.
-
-`delete` and `purge` can verify an original legacy backup with an alphanumeric
-name and no descriptor or owner marker. Its full manifest must identify every
-cloud archive, and each copied blob must appear in an archive for its disk.
+New cloud backups store restore settings in `cloud_storage_info.json`.
+Dependent cloud restore/copy requires readable manifests or the descriptor.
 Partial deletion keeps cloud files while other backups still reference cloud parts.
-
-Writers require an owner marker for nonempty cloud prefixes. Before adoption, use
-storage history to verify exclusive ownership of the entire sanitized prefix.
-Enable the shared `lock.zk_flock` and run
-`ch-backup adopt-cloud-storage BACKUP --confirm-owner`. Adoption requires readable
-full cloud metadata and records ownership without changing payload. Conflicting
-names, metadata or owner claims block adoption.

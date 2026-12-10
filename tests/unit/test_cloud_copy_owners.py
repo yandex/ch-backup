@@ -14,7 +14,7 @@ from ch_backup.backup.copier import BackupCopier, _cloud_part_reuse_key
 from ch_backup.backup.layout import BackupLayout
 from ch_backup.backup.metadata import BackupState
 from ch_backup.encryption import (
-    get_cloud_storage_data_encryption_metadata,
+    build_data_encryption_identity,
 )
 from ch_backup.exceptions import ClickhouseBackupError, StorageError
 from tests.unit.test_backup_copy import (
@@ -77,8 +77,8 @@ def test_independent_cloud_owner_window(window, age, state, expected_link):
         for c in reads.call_args_list
         if c.args == ("owner",) and not c.kwargs.get("use_light_meta")
     ]
-    # The files index also considers partially deleted backups inside the window.
-    assert len(full_reads) == int(window > 0 and 0 <= age <= window)
+    assert len([read for read in full_reads if read.kwargs.get("allow_pending")]) == 1
+    assert len(full_reads) == 1 + int(window > 0 and 0 <= age <= window)
 
 
 @pytest.mark.parametrize("window", [0, 1])
@@ -204,7 +204,7 @@ def test_full_cloud_copy_rejects_inconsistent_owner_encryption():
     owner = ctx.layout.backups["owner"]
     child.cloud_storage.data_copied = owner.cloud_storage.data_copied = True
     owner.cloud_storage.source = None
-    owner.cloud_storage.data_encryption = get_cloud_storage_data_encryption_metadata(
+    owner.cloud_storage.data_encryption = build_data_encryption_identity(
         ctx.config["encryption"]
     )
     with pytest.raises(Exception, match="encryption metadata differ"):
@@ -231,9 +231,7 @@ def test_staged_owner_payload_is_forwarded_unchanged(
     owner.cloud_storage.data_copied = True
     owner.cloud_storage.source = None
     if encrypted_source:
-        encryption = get_cloud_storage_data_encryption_metadata(
-            ctx.config["encryption"]
-        )
+        encryption = build_data_encryption_identity(ctx.config["encryption"])
         owner.cloud_storage.data_encryption = encryption
         child.cloud_storage.data_encryption = encryption
         ctx.target_config["cloud_storage"]["data_encryption"]["key"] = None
@@ -342,9 +340,7 @@ def test_cloud_reuse_requires_complete_encryption_descriptor(field):
     """
     ctx = _owner_context()
     part = ctx.layout.backups["owner"].get_parts()[0]
-    representation = get_cloud_storage_data_encryption_metadata(
-        ctx.config["encryption"]
-    )
+    representation = build_data_encryption_identity(ctx.config["encryption"])
     original = _cloud_part_reuse_key(part, None, "f", representation)
     different = {**representation, field: "different"}
     assert _cloud_part_reuse_key(part, None, "f", different) != original
@@ -476,24 +472,6 @@ def test_cloud_fingerprint_tracks_objects_instead_of_archive_encoding(difference
         }
 
 
-def test_named_backup_claim_precedes_cloud_payload_transfer():
-    ctx = _owner_context()
-    claimed: list[str] = []
-    transfer = ctx.target_layout.copy_objects
-
-    def check_claim(entries, **kwargs):
-        assert claimed == ["owner"]
-        return transfer(entries, **kwargs)
-
-    with (
-        patch.object(
-            ctx.target_layout, "claim_cloud_storage", side_effect=claimed.append
-        ),
-        patch.object(ctx.target_layout, "copy_objects", side_effect=check_claim),
-    ):
-        ctx.copy(["owner"])
-
-
 def test_retry_that_links_to_another_owner_keeps_abandoned_upload_for_explicit_cleanup():
     ctx = _owner_context()
     _add_same_source(ctx, "B")
@@ -523,6 +501,10 @@ def test_retry_that_links_to_another_owner_keeps_abandoned_upload_for_explicit_c
 def test_retry_merges_planned_keys_by_destination_before_transfer():
     ctx = _owner_context()
     archive = "ch_backup/owner/disks/s3/db1/t1.tar.gz"
+    _with_files(ctx, "owner", {"metadata/incomplete.sql": 1})
+    ctx.target_layout.object_errors["ch_backup/owner/metadata/incomplete.sql"] = (
+        StorageError("interrupted")
+    )
     target = ctx.target_config["copy"]["cloud_storage"]["target"]
     for path, key in [("original", "first"), ("second", "other"), ("original", "last")]:
         target["path"] = path
@@ -530,8 +512,8 @@ def test_retry_merges_planned_keys_by_destination_before_transfer():
             ("all_1_1_0/data.bin", _object_storage_metadata((f"xyz/{key}", 100))),
         ]
         ctx.target_layout.object_errors[f"data/xyz/{key}"] = StorageError("interrupted")
-        with pytest.raises(StorageError, match="interrupted"):
-            ctx.copy(["owner"])
+        with pytest.raises(ClickhouseBackupError, match="Copy failed"):
+            ctx.copy(["owner"], keep_going=True)
     groups = ctx.target_layout.read_cloud_copy_manifest("owner")
     assert len(groups) == 2
     assert {location["path"]: set(keys) for location, keys in groups} == {

@@ -149,6 +149,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "reencrypt": False,
         "scopes": ["files", "cloud_storage"],
         "only_with_data": True,
+        "deduplication_start_time": None,
         # Zero disables independent owner discovery for both local and cloud parts.
         "deduplication_age_limit": {"days": 0},
         # strict requires server-side copy without fallback: any failed object makes the command
