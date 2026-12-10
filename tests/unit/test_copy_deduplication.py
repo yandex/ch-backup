@@ -319,12 +319,14 @@ def test_failed_restart_invalidates_owner(state: BackupState) -> None:
     source = _backup("a", start_time="2026-10-20 00:00:00 +0000", parts={PART: _part()})
     ctx.layout.backups["a"] = source
     _with_files(ctx, "a", _files(source, ctx.layout))
-    ctx.target_layout.object_errors[next(e for e in ctx.src_objects if "/a/" in e)] = (
-        RuntimeError("owner failed")
-    )
     with pytest.raises(ClickhouseBackupError):
         ctx.copy(keep_going=True)
-    assert ctx.target_layout.backups["a"].state == BackupState.FAILED
+    assert ctx.target_layout.backups["a"].state == state
+    assert (
+        ctx.target_layout.backups["a"].copy_scopes[CopyScope.FILES]
+        == CopyScopeStatus.COMPLETED
+    )
+    assert all(name != "a" for name, _ in ctx.target_layout.uploaded)
     target = ctx.target_layout.backups["new"]
     assert target.state == BackupState.CREATED
     assert target.get_parts()[0].link is None
