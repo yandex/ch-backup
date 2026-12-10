@@ -114,10 +114,7 @@ def local_files_published(backup: BackupMetadata) -> bool:
         and backup.copy_scopes.get(CopyScope.FILES) != CopyScopeStatus.COMPLETED
     ):
         return False
-    return backup.state in (BackupState.CREATED, BackupState.PARTIALLY_DELETED) or (
-        backup.state in (BackupState.CREATING, BackupState.FAILED)
-        and backup.copy_scopes.get(CopyScope.FILES) == CopyScopeStatus.COMPLETED
-    )
+    return backup.state.has_published_parts or backup.files_copied()
 
 
 class CopyDeduplication:

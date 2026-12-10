@@ -3,7 +3,7 @@ Deduplication unit tests.
 """
 
 from datetime import datetime, timedelta, timezone
-from unittest.mock import MagicMock, Mock
+from unittest.mock import MagicMock, Mock, call
 
 import pytest
 from loguru import logger
@@ -25,6 +25,7 @@ from ch_backup.backup.metadata import (
 from ch_backup.clickhouse.models import Database
 from ch_backup.config import DEFAULT_CONFIG
 from ch_backup.encryption import build_data_encryption_identity
+from ch_backup.exceptions import StorageError
 
 DEDUP_BACKUP_NAME = "20181016T210300"
 
@@ -68,6 +69,7 @@ def fixture_window_context():
     context.config = dict(DEFAULT_CONFIG["backup"])
     context.backup_meta.schema_only = False
     context.backup_meta.hostname = "clickhouse01"
+    context.backup_layout.get_delete_pending.return_value = None
     context.backup_layout.reload_backup.side_effect = lambda backup, **_: backup
     return context
 
@@ -230,9 +232,28 @@ def test_collect_dedup_info_completed_backup_links_and_early_exit(
         ("'all_12_12_0'", "'day-4'"),
         ("'all_8_8_0'", "'day-0'"),
     }
-    window_context.backup_layout.reload_backup.assert_called_once_with(
-        newest, use_light_meta=False
+    assert window_context.backup_layout.reload_backup.call_args_list == [
+        call(newest, use_light_meta=False),
+        call(backups[4], use_light_meta=False),
+    ]
+
+
+def test_backup_propagates_unreadable_dedup_manifest(
+    monkeypatch, window_context, window_backups
+):
+    """Stop the backup if a candidate's full metadata cannot be read."""
+    database, backups = window_backups
+    monkeypatch.setattr(
+        "ch_backup.backup.deduplication.utcnow", lambda: backups[0].start_time
     )
+    window_context.backup_layout.reload_backup.side_effect = StorageError(
+        "unreadable full manifest"
+    )
+
+    with pytest.raises(StorageError, match="unreadable full manifest"):
+        collect_dedup_info(window_context, [database], backups)
+
+    window_context.ch_ctl.insert_deduplication_info.assert_not_called()
 
 
 def _make_backup(data_copied: bool, parts: list[PartMetadata]) -> MagicMock:
@@ -342,6 +363,7 @@ def test_linked_part_is_collected_unverified(verify_links):
         "deduplication_verify_links": verify_links,
     }
     context.backup_meta.hostname = backup.hostname
+    context.backup_layout.get_delete_pending.return_value = None
     context.backup_layout.reload_backup.side_effect = lambda b, **_: b
 
     _populate_dedup_info(
