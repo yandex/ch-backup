@@ -69,7 +69,7 @@ _FREEZE_ERROR = ClickhouseError("Cannot freeze table")
 _EXISTS_ERROR = ClickhouseError("Cannot check table existence")
 
 
-# pylint: disable=protected-access,too-many-locals,too-many-statements
+# pylint: disable=protected-access
 @pytest.mark.parametrize(
     "newest_source,largest_first",
     [
@@ -86,13 +86,7 @@ def test_restore_attaches_parts_in_source_order(tmp_path, newest_source, largest
     context.config["restore_context_path"] = str(tmp_path / "restore.json")
     context.backup_layout = layout = Mock()
     context.ch_ctl = ch_ctl = Mock()
-    journal = context.restore_context
-    journal.scope = "source"
-    metadata = tmp_path / "tbl.sql"
-    metadata.touch()
-    ch_ctl.get_table.return_value = Table(
-        "db1", "tbl", "ReplacingMergeTree", [], [], str(metadata), "", None
-    )
+    ch_ctl.get_table.return_value.paths_with_disks = []
     ch_ctl.get_detached_part_path.side_effect = lambda _table, _disk, name: str(
         tmp_path / name
     )
@@ -127,12 +121,7 @@ def test_restore_attaches_parts_in_source_order(tmp_path, newest_source, largest
             )
         )
     elif newest_source == "downloaded":
-        with journal.open():
-            journal.advance(parts[-1], None, PartState.DOWNLOADED)
-        saved = tmp_path / names[-1]
-        saved.mkdir()
-        (saved / "checksums.txt").write_bytes(b"checksums")
-        (saved / "data.bin").write_bytes(b"stale")
+        context.restore_context.change_part_state(PartState.DOWNLOADED, parts[-1])
         collected[names[-1]].set()
 
     def complete(callback, part):
@@ -153,7 +142,7 @@ def test_restore_attaches_parts_in_source_order(tmp_path, newest_source, largest
 
         pool.submit(part.name, task, callback=lambda: complete(callback, part))
 
-    with journal.open(), ThreadExecPool(3) as pool:
+    with ThreadExecPool(3) as pool:
         layout.download_data_part.side_effect = download
         layout.wait.side_effect = pool.wait_all
         TableBackup._restore_data(context, [table], disks, False, False)
@@ -166,11 +155,7 @@ def test_restore_attaches_parts_in_source_order(tmp_path, newest_source, largest
         for name in names:
             assert (tmp_path / name / "data.bin").read_bytes() == payloads[name]
     assert [call.args[1] for call in ch_ctl.attach_part.call_args_list] == names
-    if newest_source == "downloaded":
-        assert (tmp_path / names[-1] / "data.bin").read_bytes() == payloads[names[-1]]
-    with journal.open():
-        saved = journal.progress(table.database, table.name)
-        assert all(saved[p.name, p.checksum].state == PartState.RESTORED for p in parts)
+    assert all(context.restore_context.part_restored(part) for part in parts)
 
 
 @pytest.mark.parametrize(
@@ -535,7 +520,6 @@ class TestRestorePreprocessing:
         table_backup = TableBackup()
         context = Mock(spec=BackupContext)
         context.ch_ctl = Mock()
-        context.restore_context.resuming = set()
         context.config_root = DEFAULT_CONFIG
         uuid_matched_table = Table(
             "db1", "detached_by_uuid", "MergeTree", [], [], "meta-uuid.sql", "", UUID
@@ -2294,8 +2278,12 @@ def test_restore_skips_unreadable_database_schemas(
     tmp_path: Path,
 ) -> None:
     context = _make_backup_context()
-    context.restore_context = Mock(spec=RestoreContext, resuming=set())
-    context.restore_context.progress.return_value = {}
+    context.restore_context = Mock(
+        spec=RestoreContext,
+        pending_attach=Mock(return_value=None),
+        part_restored=Mock(return_value=False),
+        part_downloaded=Mock(return_value=False),
+    )
     other_db = Database("db2", "Atomic", "/metadata/db2.sql", None, None)
     context.backup_meta.add_database(other_db)
     broken = TableMetadata("db1", "existing", "MergeTree", None)

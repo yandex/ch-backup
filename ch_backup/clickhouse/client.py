@@ -97,8 +97,6 @@ class ClickhouseClient:
         new_session: bool = False,
         encoding: str = "utf-8",
         sensitive: bool = False,
-        *,
-        allow_redirects: bool = True,
     ) -> Any:
         """
         Execute query.
@@ -126,12 +124,9 @@ class ClickhouseClient:
                     json=post_data,
                     timeout=(self.connect_timeout, timeout),
                     data=query,
-                    allow_redirects=allow_redirects,
                 )
 
             response.raise_for_status()
-            if not allow_redirects and 300 <= response.status_code < 400:
-                raise ClickhouseErrorNotRetriable("ClickHouse query was redirected")
         except (requests.ConnectionError, requests.ReadTimeout) as e:
             if should_retry:
                 raise

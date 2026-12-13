@@ -19,11 +19,7 @@ from multiprocessing import get_context
 from typing import Any, Callable, Iterable
 
 from ch_backup import logging
-from ch_backup.command_context import (
-    get_current_command,
-    restore_lease,
-    run_with_command_context,
-)
+from ch_backup.command_context import get_current_command, run_with_command_context
 from ch_backup.exceptions import TerminatingSignal, is_broken_executor
 from ch_backup.util import exhaust_iterator
 
@@ -93,7 +89,6 @@ class ExecPool:
             run_with_command_context,
             get_current_command(),
             partial(func, *args, **kwargs),
-            restore_lease.get(),
         )
 
     @staticmethod

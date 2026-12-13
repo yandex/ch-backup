@@ -240,7 +240,12 @@ Feature: Backup & Restore sources
     1
     """
 
-Scenario: Restore a table with one hundred journaled parts
+Scenario: Restore with regular sync of restore context
+    Given ch-backup configuration on clickhouse02
+    """
+      backup:
+        restore_context_sync_threshold_ops: 1
+    """
     Given we have executed queries on clickhouse01
     """
     CREATE DATABASE test_db;

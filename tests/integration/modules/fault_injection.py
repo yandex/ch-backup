@@ -145,7 +145,6 @@ def fail_part_attach(database: str, table_name: str, arguments: list[str]) -> No
     attach = ClickhouseCTL.attach_part
 
     def fail_attach(controller, table, part_name, query_id):
-        """Fail before the selected ATTACH reaches the server."""
         if (table.database, table.name) == (database, table_name):
             raise ClickhouseConnectTimeout("injected ATTACH failure after copying")
         return attach(controller, table, part_name, query_id)

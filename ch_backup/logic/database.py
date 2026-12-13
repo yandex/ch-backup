@@ -19,17 +19,6 @@ from ch_backup.clickhouse.schema import (
 from ch_backup.logic.backup_manager import BackupManager
 
 
-def can_reuse_database(
-    source: Database, live: Database, force_non_replicated: bool
-) -> bool:
-    """Recognize the Atomic database created when restoring a Replicated source locally."""
-    return source.engine == live.engine or (
-        force_non_replicated
-        and source.engine == "Replicated"
-        and live.engine == "Atomic"
-    )
-
-
 class DatabaseBackup(BackupManager):
     """
     Database backup class
@@ -83,16 +72,22 @@ class DatabaseBackup(BackupManager):
 
         databases_to_restore: dict[str, Database] = {}
         for name, db in databases.items():
-            if name in present_databases and not can_reuse_database(
-                db,
-                present_databases[name],
-                context.config.get("force_non_replicated", False),
+            if (
+                name in present_databases
+                and db.engine != present_databases[name].engine
+                and not (
+                    db.is_replicated_db_engine()
+                    and context.config["force_non_replicated"]
+                    and present_databases[name].engine == "Atomic"
+                )
             ):
+                context.restore_context.check_can_recreate(name)
                 logging.debug(f"Database {name} engine mismatch, deleting")
                 context.ch_ctl.drop_database_if_exists(name)
                 del present_databases[name]
 
             if name not in present_databases:
+                context.restore_context.check_can_recreate(name)
                 databases_to_restore[name] = db
                 continue
 
