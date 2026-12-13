@@ -465,6 +465,11 @@ class Config:
                 },
             )
         self.restore = restore
+        self.implicit_tar_read_sizes = (
+            (_DEFAULT_ENCRYPTION_CHUNK, _RESTORE_WIRE_FRAME, 16 * _RESTORE_WIRE_FRAME)
+            if restore
+            else None
+        )
         self._implicit_write_chunk = _DEFAULT_ENCRYPTION_CHUNK if restore else None
         self._read_config(file_name=config_file)
 
@@ -480,6 +485,11 @@ class Config:
         Merge config with the patch.
         """
         self._recursively_update(self._conf, update_dict=patch_dict)
+        match patch_dict:
+            case {"storage": {"chunk_size": _}} | {
+                "restore": {"local_data": {"download_range_size": _}}
+            }:
+                self.implicit_tar_read_sizes = None
         filesystem = patch_dict.get("filesystem", {})
         if isinstance(filesystem, dict):
             if "chunk_size" in filesystem:

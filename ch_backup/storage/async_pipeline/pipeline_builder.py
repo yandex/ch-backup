@@ -350,6 +350,7 @@ class PipelineBuilder:
         storage_config: dict | None = None,
         *,
         expected_size: int | None = None,
+        plain_tar: bool = False,
     ) -> "PipelineBuilder":
         """
         Build downloading from storage stage.
@@ -359,6 +360,13 @@ class PipelineBuilder:
         stage_config = storage_config or self._config[DownloadStorageStage.stype]
         storage = get_storage_engine(stage_config)
         queue_size = stage_config["queue_size"]
+        range_size = self._restore_options.get("download_range_size", 0)
+        if plain_tar and isinstance(self._config, Config):
+            chunk_size = self._config["filesystem"]["chunk_size"]
+            read_sizes = (chunk_size, stage_config["chunk_size"], range_size)
+            if read_sizes == self._config.implicit_tar_read_sizes:
+                stage_config = {**stage_config, "chunk_size": chunk_size}
+                range_size = 16 * chunk_size
 
         self.append(
             thread_input(
@@ -367,7 +375,7 @@ class PipelineBuilder:
                     storage,
                     remote_path,
                     expected_size,
-                    range_size=self._restore_options.get("download_range_size", 0),
+                    range_size=range_size,
                 ),
                 maxsize=queue_size,
             )
@@ -381,7 +389,9 @@ class PipelineBuilder:
             return min(limit, tar_read_buffer_size(config["chunk_size"]))
         return limit
 
-    def build_write_files_stage(self, dir_path: Path) -> "PipelineBuilder":
+    def build_write_files_stage(
+        self, dir_path: Path, *, decrypted_tar: bool = False
+    ) -> "PipelineBuilder":
         """
         Build writing files to local filesystem stage.
         """
@@ -398,15 +408,23 @@ class PipelineBuilder:
             else queue_limit
         )
 
+        direct_chunks = self._restore_options.get("direct_chunks", False)
+        if not (
+            decrypted_tar
+            and direct_chunks
+            and self._config["encryption"]["type"] == "nacl"
+            and self._config["encryption"]["chunk_size"] == chunk_size
+            and 0 < chunk_size <= buffer_size
+        ):
+            self.append(
+                thread_flat_map(
+                    ChunkingStage(chunk_size, buffer_size, direct_chunks=direct_chunks),
+                    maxsize=queue_size,
+                )
+            )
+        if self._restore_options:
+            buffer_size = min(buffer_size, tar_read_buffer_size(chunk_size))
         self.append(
-            thread_flat_map(
-                ChunkingStage(
-                    chunk_size,
-                    buffer_size,
-                    direct_chunks=self._restore_options.get("direct_chunks", False),
-                ),
-                maxsize=queue_size,
-            ),
             thread_map(
                 WriteFilesStage(
                     stage_config,

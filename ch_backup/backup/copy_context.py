@@ -234,7 +234,7 @@ class CopyContext:
             )
         )
 
-    def save_manifest(self, scope: CopyScope, entries: CopyEntries) -> dict | None:
+    def save_manifest(self, scope: CopyScope, entries: CopyEntries) -> dict:
         """Stream the object manifest without credentials into a compressed file."""
         digest = hashlib.sha256()
         with NamedTemporaryFile() as target:
@@ -247,8 +247,7 @@ class CopyContext:
                             _record(entry, backup_encryption=self._backup_encryption)
                             + b"\n"
                         )
-                        if self._backup_encryption is not None:
-                            digest.update(line)
+                        digest.update(line)
                         stream.write(line)
                     if continuation is None:
                         break
@@ -257,8 +256,6 @@ class CopyContext:
                 os.path.join(self._path, MANIFEST_DIR, f"{scope.value}.jsonl.gz"),
             )
 
-        if self._backup_encryption is None:
-            return None
         return {"count": len(entries), "sha256": digest.hexdigest()}
 
     # pylint: disable=too-many-locals
@@ -273,11 +270,14 @@ class CopyContext:
                 os.path.join(self._path, MANIFEST_DIR, f"{scope.value}.jsonl.gz"),
                 str(source),
             )
+            if not source.stat().st_size:
+                raise ValueError("Files manifest is incomplete or damaged")
             with gzip.open(source, "rb") as stream:
                 for line in _journal_lines(stream):
                     src, src_path, dst, dst_path, size, *transform = json.loads(line)
-                    if self._backup_encryption is not None:
+                    if self._files_manifest is not None:
                         digest.update(line + b"\n")
+                    if self._backup_encryption is not None:
                         if (
                             len(transform) != 1
                             or transform[0][0] != self._backup_encryption
@@ -309,7 +309,9 @@ class CopyContext:
                             backup_encryption=local_crypto,
                         )
                     )
-        if self._backup_encryption is not None and self._files_manifest != {
+        if (
+            self._files_manifest is not None or self._backup_encryption is not None
+        ) and self._files_manifest != {
             "count": len(entries),
             "sha256": digest.hexdigest(),
         }:

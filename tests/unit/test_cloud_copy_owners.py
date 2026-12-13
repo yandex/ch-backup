@@ -77,8 +77,8 @@ def test_independent_cloud_owner_window(window, age, state, expected_link):
         for c in reads.call_args_list
         if c.args == ("owner",) and not c.kwargs.get("use_light_meta")
     ]
-    # The files index also considers partially deleted backups inside the window.
-    assert len(full_reads) == int(window > 0 and 0 <= age <= window)
+    assert len([read for read in full_reads if read.kwargs.get("allow_pending")]) == 1
+    assert len(full_reads) == 1 + int(window > 0 and 0 <= age <= window)
 
 
 @pytest.mark.parametrize("window", [0, 1])
@@ -501,6 +501,10 @@ def test_retry_that_links_to_another_owner_keeps_abandoned_upload_for_explicit_c
 def test_retry_merges_planned_keys_by_destination_before_transfer():
     ctx = _owner_context()
     archive = "ch_backup/owner/disks/s3/db1/t1.tar.gz"
+    _with_files(ctx, "owner", {"metadata/incomplete.sql": 1})
+    ctx.target_layout.object_errors["ch_backup/owner/metadata/incomplete.sql"] = (
+        StorageError("interrupted")
+    )
     target = ctx.target_config["copy"]["cloud_storage"]["target"]
     for path, key in [("original", "first"), ("second", "other"), ("original", "last")]:
         target["path"] = path
@@ -508,8 +512,8 @@ def test_retry_merges_planned_keys_by_destination_before_transfer():
             ("all_1_1_0/data.bin", _object_storage_metadata((f"xyz/{key}", 100))),
         ]
         ctx.target_layout.object_errors[f"data/xyz/{key}"] = StorageError("interrupted")
-        with pytest.raises(StorageError, match="interrupted"):
-            ctx.copy(["owner"])
+        with pytest.raises(ClickhouseBackupError, match="Copy failed"):
+            ctx.copy(["owner"], keep_going=True)
     groups = ctx.target_layout.read_cloud_copy_manifest("owner")
     assert len(groups) == 2
     assert {location["path"]: set(keys) for location, keys in groups} == {

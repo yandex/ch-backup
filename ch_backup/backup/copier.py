@@ -299,7 +299,10 @@ class BackupCopier:
         self._copy_context: CopyContext | None = None
         self._keep_going = False
         self._server_side_copy_mode = ServerSideCopyMode.AUTO
-        self._scopes: tuple[CopyScope, ...] = tuple(CopyScope)
+        self._unchecked_targets: set[str] = set()
+        self._local_referrers: dict[str, set[str]] = {}
+        self._requested_scopes = tuple(CopyScope)
+        self._scopes = self._requested_scopes
         self._report = CopyReport()
 
     def copy(
@@ -323,6 +326,8 @@ class BackupCopier:
         self._report = report if report is not None else CopyReport()
         self._report.error = None
         self._report.backups.clear()
+        self._unchecked_targets.clear()
+        self._local_referrers.clear()
         self._materialized_parts.clear()
         self._unusable_target_owners.clear()
         self._target_table_files.clear()
@@ -340,7 +345,7 @@ class BackupCopier:
                 if result.status == "failed":
                     continue
                 try:
-                    if self._copy_backup(backup.name, result):
+                    if self._copy_backup(backup, result):
                         result.status = (
                             "copied"
                             if result.backup_state == BackupState.CREATED.value
@@ -434,6 +439,7 @@ class BackupCopier:
         candidates = []
         readable_names = []
         for name in self._target_layout.get_backup_names():
+            self._unchecked_targets.add(name)
             names.setdefault(sanitize_backup_name(name), set()).add(name)
             if self._target_layout.get_delete_pending(name) is None:
                 readable_names.append(name)
@@ -453,6 +459,7 @@ class BackupCopier:
                             self._target_storage
                         ).prefix_has_files(self._target_layout.get_backup_path(name)):
                             names[normalized].discard(name)
+                            self._unchecked_targets.discard(name)
                         continue
                     if backup.name != name:
                         raise ClickhouseBackupError(
@@ -512,7 +519,8 @@ class BackupCopier:
             raise ConfigurationError(
                 f"Strict server-side copy is incompatible with {mode}"
             )
-        self._scopes = parse_copy_scopes(self._copy_config["scopes"])
+        self._requested_scopes = parse_copy_scopes(self._copy_config["scopes"])
+        self._scopes = self._requested_scopes
         if not isinstance(self._reencrypt, bool):
             raise ConfigurationError("copy.reencrypt must be a boolean")
         if self._reencrypt:
@@ -717,7 +725,7 @@ class BackupCopier:
         return backups
 
     # pylint: disable=too-many-branches,too-many-statements
-    def _copy_backup(self, backup_name: str, result: BackupCopyResult) -> bool:
+    def _copy_backup(self, selected: BackupMetadata, result: BackupCopyResult) -> bool:
         """Copy selected scopes, or return False when the completed copy is skipped.
 
         Check completed scopes from earlier runs before marking the copy complete.
@@ -725,23 +733,31 @@ class BackupCopier:
         self._source_backup_files.clear()
         self._source_owners.clear()
         self._target_backups.clear()
-        target_backup = self._target_layout.get_backup(
-            backup_name, use_light_meta=False
-        )
+        self._scopes = self._requested_scopes
+        backup_name = selected.name
+        target_backup = self._target_layout.get_backup(backup_name)
         if target_backup:
             target_backup.state.require_known(backup_name)
-        backup = self._get_source_backup(backup_name, target_backup)
+        files_owner = (
+            target_backup if target_backup and target_backup.files_copied() else None
+        )
+        backup = (
+            selected
+            if files_owner is not None and CopyScope.FILES in self._scopes
+            else self._get_source_backup(backup_name, target_backup)
+        )
         if backup.name != backup_name:
             raise ClickhouseBackupError(
                 f'Backup metadata name does not match "{backup_name}"'
             )
         _validate_relative_key(backup.name)
-        for disk_name in backup.cloud_storage.disks:
+        cloud_storage = (files_owner or backup).cloud_storage
+        for disk_name in cloud_storage.disks:
             _validate_relative_key(disk_name)
         target_data_encryption = (
             build_data_encryption_identity(self._cloud_storage_data_encryption)
-            if self._cloud_storage_data_encryption and backup.cloud_storage.enabled
-            else backup.cloud_storage.data_encryption
+            if self._cloud_storage_data_encryption and cloud_storage.enabled
+            else cloud_storage.data_encryption
         )
         pending_meta = self._make_target_metadata(backup)
         pending_meta.copy_reencrypted = self._reencrypt
@@ -751,6 +767,14 @@ class BackupCopier:
             backup, target_backup, target_data_encryption, result, published
         ):
             return False
+        if files_owner is not None:
+            self._scopes = tuple(
+                scope for scope in self._requested_scopes if scope != CopyScope.FILES
+            )
+            backup = files_owner
+            pending_meta = self._make_target_metadata(backup)
+        elif CopyScope.FILES in self._scopes:
+            self._check_local_references(backup.name, target_backup)
         if target_backup:
             logging.info(
                 (
@@ -816,7 +840,9 @@ class BackupCopier:
                 result.cloud_parts_to_copy,
                 len(result.errors),
             )
-        result.objects_total = sum(plan[scope].count() for scope in self._scopes)
+        result.objects_total = sum(
+            plan[scope].count() for scope in self._requested_scopes
+        )
         self._source_backup_files.clear()
         if self._reencrypt:
             if result.errors:
@@ -843,6 +869,37 @@ class BackupCopier:
             result,
         )
         return True
+
+    def _check_local_references(
+        self, name: str, previous: BackupMetadata | None
+    ) -> None:
+        """Stop a files retry before it can replace the owner of a retained local part."""
+        neighbors = self._unchecked_targets | self._local_referrers.get(name, set())
+        neighbors.discard(name)
+        for neighbor in neighbors:
+            try:
+                backup = self._target_layout.get_backup(neighbor, allow_pending=True)
+                if backup is None:
+                    if not self._engine(self._target_storage).prefix_has_files(
+                        self._target_layout.get_backup_path(neighbor)
+                    ):
+                        self._unchecked_targets.discard(neighbor)
+                        continue
+                    raise StorageError(
+                        f"Missing full metadata for retained backup {neighbor}"
+                    )
+            except (StorageError, S3RetryingError) as error:
+                if previous is not None or is_broken_executor(error):
+                    raise
+                continue
+            for part in backup.iter_local_parts():
+                if part.link == name:
+                    raise ClickhouseBackupError(
+                        f"Cannot copy files of backup {name}: backup {neighbor} references a local part"
+                    )
+                if part.link:
+                    self._local_referrers.setdefault(part.link, set()).add(neighbor)
+            self._unchecked_targets.discard(neighbor)
 
     def _resume_export_publication(
         self,
@@ -1153,7 +1210,7 @@ class BackupCopier:
         Failures of a scope that is not copied by this run are only logged:
         the scope is not confirmed then, so the copy is not published.
         """
-        if scope in self._scopes or (self._reencrypt and scope == CopyScope.FILES):
+        if scope in self._scopes or scope == CopyScope.FILES:
             errors = len(result.errors)
             planner(result)
             return len(result.errors) == errors
@@ -1190,11 +1247,37 @@ class BackupCopier:
         if CopyScope.FILES not in self._scopes:
             assert self._copy_context is not None
             plan.entries = self._copy_context.load_manifest(CopyScope.FILES)
+            self._check_published_local_links(backup)
             return
         self._plan_backup_files(backup, plan, result)
         self._plan_linked_parts(backup, target_meta, plan, result)
         if backup.cloud_storage.data_copied:
             self._plan_full_cloud_storage_objects(backup, target_meta, plan, result)
+
+    def _check_published_local_links(self, backup: BackupMetadata) -> None:
+        """Check each published local link at the path that restore will read."""
+        tables: StoredFiles = {}
+        for part in backup.iter_local_parts():
+            if not part.link:
+                continue
+            key = (part.link, part.database, part.table)
+            if key not in tables:
+                tables[key] = self._target_layout.get_table_data_files(
+                    *key, strict=True
+                )
+            files = tables[key].get(part.deduplicated_part_name, {})
+            if self._target_layout.check_data_part_files(part, files):
+                continue
+            size = files.get(f"{part.deduplicated_part_name}.tar")
+            if (
+                part.tarball
+                and size is not None
+                and self._target_layout.matches_legacy_tar_size(part, size)
+            ):
+                continue
+            raise ClickhouseBackupError(
+                f"Missing or incomplete data for part {part.deduplicated_part_name} in backup {part.link}"
+            )
 
     def _plan_cloud_storage_scope(
         self,
@@ -1230,13 +1313,18 @@ class BackupCopier:
         self._leave_out_confirmed_objects(backup, plan, result)
         statuses = self._scope_statuses(backup.name, plan, previous)
         if (
-            self._reencrypt
-            and CopyScope.FILES not in self._scopes
+            previous.get(CopyScope.FILES) == CopyScopeStatus.COMPLETED
             and statuses[CopyScope.FILES] != CopyScopeStatus.COMPLETED
         ):
             raise ClickhouseBackupError(
-                "Export files are incomplete; repeat the files scope"
+                f"Files in the completed scope of backup {backup.name} are incomplete"
             )
+        if not self._scopes:
+            result.backup_state = backup.state.value
+            result.scopes = {
+                scope.value: status.value for scope, status in previous.items()
+            }
+            return
         stage = "metadata"
         try:
             self._upload_target_metadata(pending_meta, result, statuses)
@@ -1247,13 +1335,10 @@ class BackupCopier:
                 and CopyScope.CLOUD_STORAGE in self._scopes
             ):
                 self._save_cloud_cleanup_manifest(target_meta, cloud_entries)
-            if (
-                CopyScope.FILES in self._scopes
-                and plan[CopyScope.FILES].planned
-                and backup.cloud_storage.requires_source_bucket
-            ):
+            if CopyScope.FILES in self._scopes and plan[CopyScope.FILES].planned:
                 assert self._copy_context is not None
-                self._copy_context.save_source_owners(self._source_owners)
+                if backup.cloud_storage.requires_source_bucket:
+                    self._copy_context.save_source_owners(self._source_owners)
                 target_meta.files_manifest = self._copy_context.save_manifest(
                     CopyScope.FILES, files
                 )
@@ -1348,6 +1433,7 @@ class BackupCopier:
         result.scopes = dict(scopes)
         if target_meta.state == BackupState.CREATED:
             result.backup_state = None
+        self._unchecked_targets.add(target_meta.name)
         self._target_layout.upload_backup_metadata(target_meta)
         result.backup_state = target_meta.state.value
 
@@ -1372,7 +1458,7 @@ class BackupCopier:
                 if previous.get(scope) == CopyScopeStatus.COMPLETED:
                     logging.warning(
                         "Completed scope {} of backup {} is not confirmed by the copy context "
-                        "and target storage, the scope must be copied again",
+                        "and target storage",
                         scope.value,
                         backup_name,
                     )
@@ -3706,7 +3792,7 @@ class BackupCopier:
         context.forget()
         total = result.objects_total or 0
         result.objects_skipped = total - sum(
-            plan[scope].count() for scope in self._scopes
+            plan[scope].count() for scope in self._requested_scopes
         )
         logging.info(
             "Resuming copying of backup {}: {} of {} objects are confirmed and skipped",
@@ -3736,7 +3822,7 @@ class BackupCopier:
         copied = False
         with FailedObjects() as failures:
             try:
-                self._copy_objects(backup, plan, result, failures)
+                self._copy_objects(backup, plan, result, failures, scope)
                 copied = True
             except Exception as e:
                 if len(result.errors) == errors:
@@ -3757,6 +3843,7 @@ class BackupCopier:
         plan: _ScopePlan,
         result: BackupCopyResult,
         failures: FailedObjects,
+        scope: CopyScope,
     ) -> None:
         """
         Copy objects and upload rewritten metadata tarballs, recording them in the copy context.
@@ -3831,7 +3918,7 @@ class BackupCopier:
         except BaseException:
             context.flush(force=True)
             raise
-        context.flush(force=True, required=self._reencrypt)
+        context.flush(force=True, required=scope == CopyScope.FILES or self._reencrypt)
         if len(result.errors) > errors:
             raise ClickhouseBackupError(
                 f"Failed to copy backup {backup.name}: {len(result.errors)} error(s), "
