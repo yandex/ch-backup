@@ -3632,7 +3632,8 @@ class BackupCopier:
             )
 
         credentials = self._target_storage["credentials"]
-        endpoint_url = conf.get("endpoint_url") or credentials["endpoint_url"]
+        endpoint_override = conf.get("endpoint_url")
+        endpoint_url = endpoint_override or credentials["endpoint_url"]
         aws_config_file = credentials.get("aws_config_file")
         if conf.get("access_key_id"):
             credentials = conf
@@ -3646,6 +3647,9 @@ class BackupCopier:
             secret_access_key=credentials.get("secret_access_key"),
             aws_config_file=aws_config_file,
         )
+        proxy_resolver = self._target_storage.get("proxy_resolver") or {}
+        if not endpoint_override and proxy_resolver.get("uri"):
+            storage["proxy_resolver"] = proxy_resolver.copy()
         return storage, _key(conf.get("path") or "").rstrip("/")
 
     def _get_source_cloud_storage(
