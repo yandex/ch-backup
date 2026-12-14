@@ -638,6 +638,7 @@ class TableBackup(BackupManager):
         schema_locks: ExitStack,
     ) -> PreparedTableRestore:
         """Prepare and check schemas before any database or table can be dropped."""
+        pending = context.restore_context.pending_tables()
         logging.debug("Retrieving tables metadata")
         tables_meta: list[TableMetadata] = list(
             chain(
@@ -727,6 +728,40 @@ class TableBackup(BackupManager):
             )
             storage_restore.lock_tables(tables_to_preprocess, schema_locks)
             storage_restore.check_existing_tables(tables_to_preprocess)
+        if pending:
+            detached = context.ch_ctl.get_detached_tables()
+            detached_names = {(t.database, t.name) for t in detached}
+            detached_uuids = {t.uuid for t in detached if t.uuid}
+            selected = {
+                (t.database, t.name): t
+                for t in tables_to_preprocess
+                if restore_tables_in_replicated_database
+                or not databases[t.database].is_replicated_db_engine()
+                or (t.database, t.name) in detached_names
+                or t.uuid in detached_uuids
+            }
+            by_uuid = {t.uuid: key for key, t in selected.items() if t.uuid}
+            current = context.ch_ctl.get_tables(short_query=True)
+            for table in chain(current, detached):
+                key = (table.database, table.name)
+                if table.uuid and by_uuid.get(table.uuid, key) != key:
+                    context.restore_context.check_can_recreate(*key)
+
+            readonly = {
+                (r["database"], r["table"])
+                for r in context.ch_ctl.get_replicas(readonly=True)
+            }
+            existing = {(t.database, t.name): t.create_statement for t in current}
+            for key in pending.intersection(selected):
+                table = selected[key]
+                if storage_restore is None:
+                    self._rewrite_table_schema(
+                        context, databases[table.database], table, True
+                    )
+                if key in readonly or not compare_schema(
+                    existing.get(key, ""), table.create_statement
+                ):
+                    context.restore_context.check_can_recreate(*key)
         return PreparedTableRestore(
             tables_meta,
             filtered_tables_meta,
@@ -1919,9 +1954,9 @@ class TableBackup(BackupManager):
                 for part in parts:
                     query_id = context.restore_context.pending_attach(part)
                     if query_id is not None:
-                        succeeded = context.ch_ctl.attach_succeeded(query_id)
+                        context.ch_ctl.wait_for_attach(query_id)
                         context.restore_context.change_part_state(
-                            PartState.RESTORED if succeeded else PartState.INVALID, part
+                            PartState.RESTORED, part
                         )
                     if context.restore_context.part_restored(part):
                         if part.disk_name in context.backup_meta.cloud_storage.disks:
@@ -1996,34 +2031,29 @@ class TableBackup(BackupManager):
                         part.name,
                     )
                     query_id = context.restore_context.begin_attach(part)
-                    attach_error = None
                     try:
                         context.ch_ctl.attach_part(table, part.name, query_id)
                     except Exception as e:
-                        not_sent = isinstance(e, ClickhouseConnectTimeout)
-                        if not_sent or not context.ch_ctl.attach_succeeded(query_id):
-                            attach_error = e
-                    if attach_error is not None:
                         logging.warning(
-                            'Attaching "{}.{}" part {} failed: {}',
+                            'Attaching "{}.{}" part {} raised {} (query_id={})',
                             table.database,
                             table.name,
                             part.name,
-                            repr(attach_error),
+                            repr(e),
+                            query_id,
                         )
-                        context.restore_context.add_failed_part(part, attach_error)
-                        # if part failed to attach due to corrupted data during download
-                        context.restore_context.change_part_state(
-                            PartState.INVALID, part
-                        )
-                    else:
-                        context.restore_context.change_part_state(
-                            PartState.RESTORED, part
-                        )
-                        if part.disk_name in context.backup_meta.cloud_storage.disks:
-                            # A marker cleanup failure must not mark an attached part
-                            # INVALID and cause it to be copied again.
-                            disks.remove_part_copy_marker(table, part)
+                        if isinstance(e, ClickhouseConnectTimeout):
+                            context.restore_context.add_failed_part(part, e)
+                            context.restore_context.change_part_state(
+                                PartState.INVALID, part
+                            )
+                            continue
+                        context.ch_ctl.wait_for_attach(query_id)
+                    context.restore_context.change_part_state(PartState.RESTORED, part)
+                    if part.disk_name in context.backup_meta.cloud_storage.disks:
+                        # A marker cleanup failure must not mark an attached part
+                        # INVALID and cause it to be copied again.
+                        disks.remove_part_copy_marker(table, part)
             finally:
                 context.restore_context.dump_state()
 

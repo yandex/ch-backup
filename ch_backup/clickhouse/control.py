@@ -772,8 +772,8 @@ class ClickhouseCTL:
             table_name=table.name,
         )
 
-    def attach_succeeded(self, query_id: str) -> bool:
-        """Wait for the ATTACH result in ClickHouse's asynchronous query log."""
+    def wait_for_attach(self, query_id: str) -> None:
+        """Only QueryFinish confirms success. ClickHouse can log ExceptionBeforeStart after it commits the part."""
         deadline = time.monotonic() + self._timeout
         while True:
             event = self._ch_client.query(
@@ -781,8 +781,8 @@ class ClickhouseCTL:
                 "AND is_initial_query AND type != 'QueryStart' FORMAT TSVRaw",
                 settings={"param_id": query_id},
             )
-            if event in ("QueryFinish", "ExceptionBeforeStart"):
-                return event == "QueryFinish"
+            if event == "QueryFinish":
+                return
             if event or time.monotonic() >= deadline:
                 raise ClickhouseBackupError(
                     f"Unknown ATTACH outcome for query_id={query_id}"

@@ -72,9 +72,8 @@ class DatabaseBackup(BackupManager):
 
         databases_to_restore: dict[str, Database] = {}
         for name, db in databases.items():
-            if (
-                name in present_databases
-                and db.engine != present_databases[name].engine
+            if name not in present_databases or (
+                db.engine != present_databases[name].engine
                 and not (
                     db.is_replicated_db_engine()
                     and context.config["force_non_replicated"]
@@ -82,14 +81,12 @@ class DatabaseBackup(BackupManager):
                 )
             ):
                 context.restore_context.check_can_recreate(name)
+                databases_to_restore[name] = db
+
+        for name in databases_to_restore:
+            if name in present_databases:
                 logging.debug(f"Database {name} engine mismatch, deleting")
                 context.ch_ctl.drop_database_if_exists(name)
-                del present_databases[name]
-
-            if name not in present_databases:
-                context.restore_context.check_can_recreate(name)
-                databases_to_restore[name] = db
-                continue
 
         if metadata_cleaner:
             replicated_databases = [

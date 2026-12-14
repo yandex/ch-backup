@@ -1603,7 +1603,11 @@ class ClickhouseBackup:
             with ExitStack() as disk_stack, ExitStack() as schema_locks:
                 prepared_restore = None
                 disks = None
-                if skip_cloud_storage or sources.data:
+                if (
+                    skip_cloud_storage
+                    or sources.data
+                    or self._context.restore_context.pending_tables()
+                ):
                     prepared_restore = self._table_backup_manager.prepare_restore(
                         self._context,
                         databases,

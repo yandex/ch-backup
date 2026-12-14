@@ -88,14 +88,28 @@ class RestoreContext:
         db, table, name = part.logical_identity
         query_id = str(uuid4())
         parts = self._databases[db][table]
+        previous = parts[name]
         parts[name] = {"state": PartState.ATTACHING, "query_id": query_id}
-        self.dump_state()
+        try:
+            self.dump_state()
+        except BaseException:
+            parts[name] = previous
+            raise
         return query_id
 
     def pending_attach(self, part: PartMetadata) -> str | None:
         """Return the query ID of an ATTACH whose outcome is still unknown."""
         progress = self._part_state(part.logical_identity)
         return progress["query_id"] if isinstance(progress, dict) else None
+
+    def pending_tables(self) -> set[tuple[str, str]]:
+        """Return the tables that have an unconfirmed ATTACH."""
+        return {
+            (db, table)
+            for db, tables in self._databases.items()
+            for table, parts in tables.items()
+            if any(isinstance(entry, dict) for entry in parts.values())
+        }
 
     def check_can_recreate(self, database: str, table: str | None = None) -> None:
         """A completed ATTACH belongs to the table that received it."""
