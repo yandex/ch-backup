@@ -1100,19 +1100,7 @@ Feature: Backup & Clean & Restore
     bucket: cloud-storage-02
     path: data
     """
-    And we execute command on clickhouse02
-    """
-    python3 - <<'PY'
-    import json
-    from pathlib import Path
-    path = Path('/tmp/ch_backup_restore_state.json')
-    state = json.loads(path.read_text())
-    assert state['use_inplace_cloud_restore'] is False, state
-    assert state['owned_cloud_parts'], state
-    if '<context>' == 'missing':
-        path.unlink()
-    PY
-    """
+    And we <context_action> restore context at clickhouse02
     And we execute query on clickhouse02
     """
     SELECT count() > 0 FROM system.remote_data_paths WHERE disk_name = 's3';
@@ -1134,9 +1122,9 @@ Feature: Backup & Clean & Restore
     And the user's data equal to saved one on clickhouse01
 
     Examples:
-      | context | object_state |
-      | saved   | absent       |
-      | missing | unchanged    |
+      | context | context_action | object_state |
+      | saved   | keep           | absent       |
+      | missing | drop           | unchanged    |
 
   @require_version_24.7
   Scenario Outline: Interrupted inplace restore protects source objects with <context> context
@@ -1187,21 +1175,10 @@ Feature: Backup & Clean & Restore
     injected inplace copy interruption; ref_count=0
     """
     And saved S3 objects are unchanged
-    When we execute command on clickhouse02
+    When we <prepare_context> restore context at clickhouse02
+    And we execute command on clickhouse02
     """
-    python3 - <<'PY'
-    import json
-    from pathlib import Path
-    path = Path('/tmp/ch_backup_restore_state.json')
-    state = json.loads(path.read_text())
-    assert state['use_inplace_cloud_restore'] is True, state
-    if '<context>' == 'legacy':
-        del state['use_inplace_cloud_restore']
-        with path.open('r+') as stream:
-            json.dump(state, stream)
-            stream.truncate()
-        path.with_suffix('.before-retry').write_bytes(path.read_bytes())
-    PY
+    cp /tmp/ch_backup_restore_state.json /tmp/ch_backup_restore_state.before-retry
     """
     Given ch-backup configuration on clickhouse02
     """
@@ -1217,18 +1194,15 @@ Feature: Backup & Clean & Restore
     """
     Then saved S3 objects are unchanged
     And command exits with code 1
+    And we get response contains
+    """
+    <error_message>
+    """
     When we execute command on clickhouse02
     """
-    python3 - <<'PY'
-    from pathlib import Path
-    if '<context>' == 'legacy':
-        path = Path('/tmp/ch_backup_restore_state.json')
-        assert path.read_bytes() == path.with_suffix('.before-retry').read_bytes()
-        log = Path('/var/log/ch-backup/ch-backup.log').read_text()
-        assert 'Cannot resume restore: restore context has no valid use_inplace_cloud_restore' in log
-        path.unlink()
-    PY
+    cmp /tmp/ch_backup_restore_state.json /tmp/ch_backup_restore_state.before-retry
     """
+    And we <retry_context> restore context at clickhouse02
     Given ch-backup configuration on clickhouse02
     """
     restore:
@@ -1246,6 +1220,6 @@ Feature: Backup & Clean & Restore
     And data part checksums equal to saved ones on clickhouse02
 
     Examples:
-      | context | retry_inplace |
-      | saved   | true          |
-      | legacy  | false         |
+      | context | prepare_context                | error_message                                                                 | retry_context | retry_inplace |
+      | saved   | keep                           | Cannot change use_inplace_cloud_restore                                       | keep          | true          |
+      | legacy  | remove cloud restore mode from | Cannot resume restore: restore context has no valid use_inplace_cloud_restore | drop          | false         |
