@@ -3646,6 +3646,7 @@ class BackupCopier:
             secret_access_key=credentials.get("secret_access_key"),
             aws_config_file=aws_config_file,
         )
+        _inherit_proxy_resolver(storage, self._target_storage)
         return storage, _key(conf.get("path") or "").rstrip("/")
 
     def _get_source_cloud_storage(
@@ -3712,6 +3713,7 @@ class BackupCopier:
             secret_access_key=credentials[1],
             aws_config_file=aws_config_file,
         )
+        _inherit_proxy_resolver(storage, self._storage)
         return (
             storage,
             _key(path).rstrip("/") if path is not None else None,
@@ -4157,6 +4159,17 @@ class BackupCopier:
         if key not in self._engines:
             self._engines[key] = get_storage_engine(storage)
         return self._engines[key]
+
+
+def _inherit_proxy_resolver(storage: dict, backup_storage: dict) -> None:
+    """Use the backup storage's resolver for copies through its S3 endpoint."""
+    endpoint = normalize_s3_endpoint(storage["credentials"]["endpoint_url"])
+    backup_endpoint = normalize_s3_endpoint(
+        backup_storage["credentials"]["endpoint_url"]
+    )
+    proxy_resolver = backup_storage.get("proxy_resolver") or {}
+    if endpoint == backup_endpoint and proxy_resolver.get("uri"):
+        storage["proxy_resolver"] = proxy_resolver.copy()
 
 
 def _storage_cache_key(storage: dict) -> tuple:
