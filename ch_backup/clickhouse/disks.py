@@ -35,12 +35,13 @@ from ch_backup.backup.metadata import (
 )
 from ch_backup.backup.metadata.cloud_storage_metadata import CloudStorageBackup
 from ch_backup.backup.metadata.table_metadata import TableMetadata
+from ch_backup.backup.restore_context import RestoreContext
 from ch_backup.clickhouse.config import ClickhouseConfig
 from ch_backup.clickhouse.control import ClickhouseCTL
 from ch_backup.clickhouse.models import Disk, FrozenPart, Table
 from ch_backup.config import Config
 from ch_backup.encryption import validate_cloud_storage_data_encryption_config
-from ch_backup.exceptions import StorageError
+from ch_backup.exceptions import StorageError, is_broken_executor
 from ch_backup.storage.async_pipeline.base_pipeline.exec_pool import ThreadExecPool
 from ch_backup.storage.engine.s3 import S3RetryingError
 from ch_backup.storage.object_copy import (
@@ -593,6 +594,7 @@ class ClickHouseTemporaryDisks(ClickHouseDiskManager):
         max_proccesses_count: int,
         keep_going: bool,
         part_callback: Callable,
+        restore_context: RestoreContext,
         on_error: Callable[[PartMetadata, BaseException], None] | None = None,
     ) -> None:
         """
@@ -610,26 +612,34 @@ class ClickHouseTemporaryDisks(ClickHouseDiskManager):
         with ThreadExecPool(max_proccesses_count) as executor:
             for part in parts_to_copy:
                 try:
+                    # Prepare and record ownership in the caller thread. Workers
+                    # only copy data; context mutations must not race with callbacks.
+                    copy_command = self._prepare_copy_command(
+                        backup_meta, part[0], part[1], restore_context
+                    )
                     executor.submit(
                         f"Restore of part {part[1].name}",
-                        self._run_copy_command,
-                        backup_meta,
-                        part[0],
-                        part[1],
+                        copy_command,
                         callback=partial(part_callback, part[1]),
                         on_error=partial(on_error, part[1]) if on_error else None,
                     )
                 except Exception as error:
                     if on_error:
                         on_error(part[1], error)
+                    if keep_going and not is_broken_executor(error):
+                        continue
                     raise
             executor.wait_all(keep_going)
 
-    def _run_copy_command(
-        self, backup_meta: BackupMetadata, table: Table, part: PartMetadata
-    ) -> None:
+    def _prepare_copy_command(
+        self,
+        backup_meta: BackupMetadata,
+        table: Table,
+        part: PartMetadata,
+        restore_context: RestoreContext,
+    ) -> Callable[[], None]:
         """
-        Copy data from temporary cloud storage disk to actual.
+        Clean an incomplete destination and prepare its copy command.
         """
         stored_part = part.resolve_stored_reference(backup_meta.name)
 
@@ -654,56 +664,42 @@ class ClickHouseTemporaryDisks(ClickHouseDiskManager):
                     stored_part.name,
                     "",
                 )
-                self._prepare_part_copy(target_disk, target_part_path, routine_tag)
-                self._copy_dir(
+                full_path = str(Path(target_disk.path) / target_part_path)
+                self._prepare_part_copy(
+                    target_disk,
+                    target_part_path,
+                    routine_tag,
+                    remove_objects=restore_context.owns_cloud_part(part, full_path),
+                )
+                restore_context.start_cloud_part_copy(part, full_path)
+                return partial(
+                    self._copy_dir,
                     source_disk.name,
                     source_path,
                     target_disk.name,
                     target_path,
                     routine_tag,
                 )
-                return
 
         raise RuntimeError(
             f'Disk "{target_disk.name}" path not found for table `{table.database}`.`{table.name}`'
         )
 
-    def _prepare_part_copy(self, disk: Disk, path: str, routine_tag: str) -> None:
+    def _prepare_part_copy(
+        self, disk: Disk, path: str, routine_tag: str, *, remove_objects: bool
+    ) -> None:
         full_path = Path(disk.path) / path
-        mode_file = full_path.with_name(f".{full_path.name}.ch-backup-copy-mode")
-        previous_mode = None
-        if mode_file.exists():
-            previous_mode = mode_file.read_text(encoding="utf-8")
 
         if full_path.exists():
             # The directory may come from an earlier inplace restore, even if
             # this invocation copies objects. Only a recorded object copy owns
             # its S3 objects; unknown/legacy directories get metadata-only cleanup.
             logging.info("Removing incomplete part {} from disk {}", path, disk.name)
-            if previous_mode == "copy":
+            if remove_objects:
                 _ch_disks_remove(self._ch_ctl, disk.name, path, routine_tag)
             else:
                 shutil.rmtree(full_path)
-
-        mode_file.parent.mkdir(parents=True, exist_ok=True)
-        # ATTACH can fail after copying succeeds. Keep ownership until ATTACH
-        # succeeds so a retry can remove copied objects, not just their metadata.
-        mode_file.write_text(
-            "inplace" if self._use_local_copy else "copy", encoding="utf-8"
-        )
-
-    def remove_part_copy_marker(self, table: Table, part: PartMetadata) -> None:
-        """Forget ownership after ATTACH so later detached parts cannot inherit it."""
-        part_name = (
-            part.name
-            if self._ch_ctl.ch_version_ge("23.7")
-            else part.deduplicated_part_name
-        )
-        full_path = Path(
-            self._ch_ctl.get_detached_part_path(table, part.disk_name, part_name)
-        )
-        mode_file = full_path.with_name(f".{full_path.name}.ch-backup-copy-mode")
-        mode_file.unlink(missing_ok=True)
+        full_path.parent.mkdir(parents=True, exist_ok=True)
 
     # pylint: disable=too-many-positional-arguments
     def _copy_dir(

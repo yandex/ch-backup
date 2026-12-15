@@ -6,6 +6,7 @@ import pytest
 
 from ch_backup.backup.metadata import PartMetadata
 from ch_backup.backup.restore_context import PartState, RestoreContext
+from ch_backup.exceptions import ClickhouseBackupError
 
 
 @pytest.fixture(name="renamed_part_state")
@@ -63,19 +64,74 @@ def test_other_table_preserves_errors_until_successful_retry(tmp_path):
     assert context.has_failed_parts()
 
 
-def test_legacy_state_without_diagnostics(tmp_path):
+def test_state_without_diagnostics(tmp_path):
     path = tmp_path / "legacy.json"
     path.write_text(
-        json.dumps({"databases": {"db": {"tbl": {"all_1_1_0": "downloaded"}}}})
+        json.dumps(
+            {
+                "databases": {"db": {"tbl": {"all_1_1_0": "downloaded"}}},
+                "use_inplace_cloud_restore": False,
+            }
+        )
     )
     context = RestoreContext(
         {"restore_context_path": str(path), "restore_context_sync_threshold_ops": 1}
     )
+    context.set_cloud_restore_mode(False)
     part = PartMetadata("db", "tbl", "all_1_1_0", "", 1, [], True)
     assert context.part_downloaded(part)
     context.change_part_state(PartState.RESTORED, part)
     assert json.loads(path.read_text())["failed"] == {}
     assert not context.has_failed_parts()
+
+
+@pytest.mark.parametrize("inplace", [False, True])
+def test_restore_mode_cannot_change_between_attempts(renamed_part_state, inplace):
+    path, config, part = renamed_part_state
+    context = RestoreContext(config)
+    context.set_cloud_restore_mode(inplace)
+    context.change_part_state(PartState.INVALID, part)
+    saved = path.read_bytes()
+
+    loaded = RestoreContext(config)
+    loaded.set_cloud_restore_mode(inplace)
+    with pytest.raises(
+        ClickhouseBackupError, match="Cannot change use_inplace_cloud_restore"
+    ):
+        loaded.set_cloud_restore_mode(not inplace)
+    assert path.read_bytes() == saved
+    assert json.loads(saved)["use_inplace_cloud_restore"] is inplace
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [{}, {"use_inplace_cloud_restore": None}, {"use_inplace_cloud_restore": "false"}],
+)
+def test_restore_rejects_existing_context_without_valid_mode(renamed_part_state, mode):
+    path, config, part = renamed_part_state
+    path.write_text(
+        json.dumps(
+            {
+                "databases": {part.database: {part.table: {part.name: "restored"}}},
+                **mode,
+            }
+        ),
+        encoding="utf-8",
+    )
+    saved = path.read_bytes()
+    with pytest.raises(
+        ClickhouseBackupError,
+        match="restore context has no valid use_inplace_cloud_restore",
+    ):
+        RestoreContext(config).set_cloud_restore_mode(False)
+    assert path.read_bytes() == saved
+
+    # Explicitly discarding an old context starts a new restore without its progress.
+    path.unlink()
+    fresh = RestoreContext(config)
+    fresh.set_cloud_restore_mode(False)
+    assert not fresh.part_restored(part)
+    assert json.loads(path.read_text())["use_inplace_cloud_restore"] is False
 
 
 @pytest.mark.parametrize(

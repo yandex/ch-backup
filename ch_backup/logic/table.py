@@ -1907,10 +1907,6 @@ class TableBackup(BackupManager):
                     )
                 for part in parts:
                     if context.restore_context.part_restored(part):
-                        if part.disk_name in context.backup_meta.cloud_storage.disks:
-                            # Retry marker cleanup if the previous invocation stopped
-                            # after persisting RESTORED but before removing the marker.
-                            disks.remove_part_copy_marker(table, part)
                         logging.debug(
                             f"{table.database}.{table.name} part {part.name} already restored, skipping it"
                         )
@@ -1961,6 +1957,7 @@ class TableBackup(BackupManager):
                     keep_going,
                     part_callback=downloaded,
                     on_error=download_failed,
+                    restore_context=context.restore_context,
                 )
 
                 local_parts.wait()
@@ -1997,10 +1994,6 @@ class TableBackup(BackupManager):
                         context.restore_context.change_part_state(
                             PartState.RESTORED, part
                         )
-                        if part.disk_name in context.backup_meta.cloud_storage.disks:
-                            # A marker cleanup failure must not mark an attached part
-                            # INVALID and cause it to be copied again.
-                            disks.remove_part_copy_marker(table, part)
             finally:
                 context.restore_context.dump_state()
 

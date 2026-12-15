@@ -441,14 +441,18 @@ class ClickhouseBackup:
                     )
                 if any(vars(sources).values()):
                     validate_export_encryption(self._config, export)
-            if (
-                sources.data
-                and not skip_cloud_storage
-                and self._context.backup_meta.cloud_storage.data_encryption is not None
-            ):
-                validate_cloud_storage_data_encryption_config(
-                    self._config,
-                    self._context.backup_meta.cloud_storage.data_encryption,
+            if sources.data:
+                if (
+                    not skip_cloud_storage
+                    and self._context.backup_meta.cloud_storage.data_encryption
+                    is not None
+                ):
+                    validate_cloud_storage_data_encryption_config(
+                        self._config,
+                        self._context.backup_meta.cloud_storage.data_encryption,
+                    )
+                self._context.restore_context.set_cloud_restore_mode(
+                    self._context.config_root["restore"]["use_inplace_cloud_restore"]
                 )
             data_skipped_tables, incomplete_tables = (
                 self._context.backup_meta.get_skipped_data_tables()

@@ -9,6 +9,7 @@ from os.path import exists
 from typing import Any, Callable
 
 from ch_backup.backup.metadata import PartMetadata
+from ch_backup.exceptions import ClickhouseBackupError
 
 
 class PartState(str, Enum):
@@ -34,6 +35,8 @@ class RestoreContext:
         self._state_loaded = False
         # Persisted diagnostics must not affect the current invocation's exit code.
         self._has_failed_parts = False
+        self._use_inplace_cloud_restore: bool | None = None
+        self._owned_cloud_parts: dict[tuple[str, str, str], str] = {}
 
         self._databases_dict: dict[str, dict[str, dict[str, PartState]]] = defaultdict(
             lambda: defaultdict(lambda: defaultdict(lambda: PartState.NOT_DOWNLOADED))
@@ -83,6 +86,7 @@ class RestoreContext:
         database_name, table_name, part_name = part.logical_identity
         self._databases[database_name][table_name][part_name] = state
         if state == PartState.RESTORED:
+            self._owned_cloud_parts.pop(part.logical_identity, None)
             tables = self._failed.get(database_name, {})
             errors = tables.get(table_name)
             if errors is not None:
@@ -127,6 +131,42 @@ class RestoreContext:
         """
         return self._part_state(part.logical_identity) == PartState.RESTORED
 
+    def set_cloud_restore_mode(self, use_inplace_cloud_restore: bool) -> None:
+        """Persist the mode for a new restore and validate it on every retry."""
+        self._load_state()
+        if self._use_inplace_cloud_restore is not None:
+            if self._use_inplace_cloud_restore != use_inplace_cloud_restore:
+                raise ClickhouseBackupError(
+                    "Cannot change use_inplace_cloud_restore between restore attempts "
+                    f"(saved: {self._use_inplace_cloud_restore}, "
+                    f"requested: {use_inplace_cloud_restore})"
+                )
+            return
+        if exists(self._state_file):
+            raise ClickhouseBackupError(
+                "Cannot resume restore: restore context has no valid "
+                "use_inplace_cloud_restore. Remove the old restore context "
+                f"{self._state_file!r} and restart the restore from scratch."
+            )
+        self._use_inplace_cloud_restore = use_inplace_cloud_restore
+        self.dump_state()
+
+    def owns_cloud_part(self, part: PartMetadata, path: str) -> bool:
+        """Only a recorded object copy at this destination owns its S3 objects."""
+        self._load_state()
+        return (
+            self._use_inplace_cloud_restore is False
+            and self._owned_cloud_parts.get(part.logical_identity) == path
+        )
+
+    @_dump_state_if_need
+    def start_cloud_part_copy(self, part: PartMetadata, path: str) -> None:
+        """Record ownership after cleanup, before copying any objects."""
+        if self._use_inplace_cloud_restore is False:
+            self._owned_cloud_parts[part.logical_identity] = path
+            # Use regular checkpoints. A hard stop before ownership is saved
+            # can leave orphaned S3 copies after metadata-only cleanup on retry.
+
     def dump_state(self) -> None:
         """
         Dumps restore state of file to disk.
@@ -136,6 +176,11 @@ class RestoreContext:
         json_dict = {
             "databases": self._databases,
             "failed": self._failed,
+            "use_inplace_cloud_restore": self._use_inplace_cloud_restore,
+            "owned_cloud_parts": [
+                [*identity, path]
+                for identity, path in sorted(self._owned_cloud_parts.items())
+            ],
         }
         with open(self._state_file, "w", encoding="utf-8") as f:
             json.dump(
@@ -151,6 +196,14 @@ class RestoreContext:
             return
         with open(self._state_file, "r", encoding="utf-8") as f:
             state: dict[str, Any] = json.load(f)
+            mode = state.get("use_inplace_cloud_restore")
+            if isinstance(mode, bool):
+                self._use_inplace_cloud_restore = mode
+                if mode is False:
+                    for db, table, part_name, path in state.get(
+                        "owned_cloud_parts", []
+                    ):
+                        self._owned_cloud_parts[db, table, part_name] = path
             for db, tables in state.get("databases", {}).items():
                 for table, parts in tables.items():
                     for part_name, part_state in parts.items():

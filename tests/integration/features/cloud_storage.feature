@@ -1040,7 +1040,7 @@ Feature: Backup & Clean & Restore
       | skip | --keep-going | Some parts failed to restore |
 
   @require_version_24.7
-  Scenario: Restore retry removes copied S3 objects after ATTACH fails
+  Scenario Outline: Restore retry cleans up after ATTACH fails with <context> context
     Given a working clickhouse on clickhouse02
     And ch-backup configuration on clickhouse02
     """
@@ -1100,12 +1100,36 @@ Feature: Backup & Clean & Restore
     bucket: cloud-storage-02
     path: data
     """
-    And we restore clickhouse backup #0 to clickhouse02
+    And we execute command on clickhouse02
     """
-    cloud_storage_source_bucket: cloud-storage-01
-    cloud_storage_source_path: data
+    python3 - <<'PY'
+    import json
+    from pathlib import Path
+    assert not list(Path('/var/lib/clickhouse/disks').rglob('*.ch-backup-copy-mode'))
+    path = Path('/tmp/ch_backup_restore_state.json')
+    state = json.loads(path.read_text())
+    assert state['use_inplace_cloud_restore'] is False, state
+    assert state['owned_cloud_parts'], state
+    if '<context>' == 'missing':
+        path.unlink()
+    PY
     """
-    Then saved S3 object keys are absent
+    And we execute query on clickhouse02
+    """
+    SELECT count() > 0 FROM system.remote_data_paths WHERE disk_name = 's3';
+    """
+    Then we get response
+    """
+    1
+    """
+    When we try to execute command on clickhouse02
+    """
+    ch-backup -c /etc/yandex/ch-backup/ch-backup.conf restore restore_attach_retry \
+        --cloud-storage-source-bucket cloud-storage-01 \
+        --cloud-storage-source-path data
+    """
+    Then command exits with code 0
+    And saved S3 object keys are <object_state>
     And the user's data equal to saved one on clickhouse02
     And data part checksums equal to saved ones on clickhouse02
     And the user's data equal to saved one on clickhouse01
@@ -1118,8 +1142,13 @@ Feature: Backup & Clean & Restore
     0
     """
 
+    Examples:
+      | context | object_state |
+      | saved   | absent       |
+      | missing | unchanged    |
+
   @require_version_24.7
-  Scenario: Switching an interrupted inplace restore to copying preserves source objects
+  Scenario Outline: Interrupted inplace restore protects source objects with <context> context
     Given a working clickhouse on clickhouse02
     And we use the same object storage bucket for clickhouse02 as on clickhouse01
     And ch-backup configuration on clickhouse02
@@ -1167,12 +1196,29 @@ Feature: Backup & Clean & Restore
     injected inplace copy interruption; ref_count=0
     """
     And saved S3 objects are unchanged
+    When we execute command on clickhouse02
+    """
+    python3 - <<'PY'
+    import json
+    from pathlib import Path
+    assert not list(Path('/var/lib/clickhouse/disks').rglob('*.ch-backup-copy-mode'))
+    path = Path('/tmp/ch_backup_restore_state.json')
+    state = json.loads(path.read_text())
+    assert state['use_inplace_cloud_restore'] is True, state
+    if '<context>' == 'legacy':
+        del state['use_inplace_cloud_restore']
+        with path.open('r+') as stream:
+            json.dump(state, stream)
+            stream.truncate()
+        path.with_suffix('.before-retry').write_bytes(path.read_bytes())
+    PY
+    """
     Given ch-backup configuration on clickhouse02
     """
     restore:
         use_inplace_cloud_restore: false
     """
-    # Preserve the incomplete directory and restore context across the switch.
+    # A recorded mode forbids switching. A context without a mode forbids resuming.
     When we try to execute command on clickhouse02
     """
     ch-backup -c /etc/yandex/ch-backup/ch-backup.conf restore restore_switch \
@@ -1180,6 +1226,36 @@ Feature: Backup & Clean & Restore
         --cloud-storage-source-path data
     """
     Then saved S3 objects are unchanged
-    And command exits with code 0
+    And command exits with code 1
+    When we execute command on clickhouse02
+    """
+    python3 - <<'PY'
+    from pathlib import Path
+    if '<context>' == 'legacy':
+        path = Path('/tmp/ch_backup_restore_state.json')
+        assert path.read_bytes() == path.with_suffix('.before-retry').read_bytes()
+        log = Path('/var/log/ch-backup/ch-backup.log').read_text()
+        assert 'Cannot resume restore: restore context has no valid use_inplace_cloud_restore' in log
+        path.unlink()
+    PY
+    """
+    Given ch-backup configuration on clickhouse02
+    """
+    restore:
+        use_inplace_cloud_restore: <retry_inplace>
+    """
+    When we try to execute command on clickhouse02
+    """
+    ch-backup -c /etc/yandex/ch-backup/ch-backup.conf restore restore_switch \
+        --cloud-storage-source-bucket cloud-storage-01 \
+        --cloud-storage-source-path data
+    """
+    Then command exits with code 0
+    And saved S3 objects are unchanged
     And the user's data equal to saved one on clickhouse02
     And data part checksums equal to saved ones on clickhouse02
+
+    Examples:
+      | context | retry_inplace |
+      | saved   | true          |
+      | legacy  | false         |
