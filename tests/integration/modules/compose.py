@@ -40,8 +40,9 @@ def startup_containers(context: ContextT) -> None:
             context.conf,
             project_name=project_name,
             command=f"up -d --timeout {COMPOSE_UP_DOWN_TIMEOUT}",
+            capture_stderr=True,
         )
-    except subprocess.CalledProcessError:
+    except subprocess.CalledProcessError as error:
         # Behave may remove containers after a failed setup hook.
         try:
             _call_compose(
@@ -51,6 +52,12 @@ def startup_containers(context: ContextT) -> None:
             )
         except Exception:
             logging.exception("Failed to collect container startup logs")
+        # Behave reports the exception after Compose's output has scrolled past.
+        stderr_lines = (error.stderr or "").strip().splitlines()
+        if stderr_lines:
+            raise RuntimeError(
+                f"Docker Compose startup failed: {stderr_lines[-1]}"
+            ) from error
         raise
 
 

@@ -127,12 +127,14 @@ def create():
                 "healthcheck": {
                     "test": [
                         "CMD-SHELL",
-                        "echo mntr | nc 127.0.0.1 2181 "
+                        "printf mntr | nc -w 2 127.0.0.1 2181 "
                         "| grep -q '^zk_server_state[[:space:]]'",
                     ],
-                    "interval": "500ms",
-                    "timeout": "1s",
-                    "retries": 60,
+                    # Allow for leader election and probe scheduling on busy runners.
+                    "start_period": "10s",
+                    "interval": "1s",
+                    "timeout": "5s",
+                    "retries": 30,
                 },
             },
         },
