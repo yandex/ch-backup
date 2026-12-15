@@ -131,7 +131,7 @@ def create():
                         "| grep -q '^zk_server_state[[:space:]]'",
                     ],
                     "interval": "500ms",
-                    "timeout": "5s",
+                    "timeout": "1s",
                     "retries": 60,
                 },
             },

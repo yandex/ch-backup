@@ -12,6 +12,8 @@ import time
 
 import yaml
 
+from tests.integration.diagnostics import print_untrusted
+
 from . import docker, utils
 from .typing import ContextT
 
@@ -35,54 +37,61 @@ def startup_containers(context: ContextT) -> None:
     """
     Start up docker containers.
     """
-    project_name = _project_name(context.conf)
     for attempt in range(COMPOSE_UP_RETRIES + 1):
+        if _try_start_containers(context, attempt):
+            return
+        logging.warning(
+            "Container I/O pipe setup timed out, retrying Compose up (%d/%d)",
+            attempt + 1,
+            COMPOSE_UP_RETRIES,
+        )
+        # Other services may already be running with partially initialized data.
+        shutdown_containers(context)
+        time.sleep(COMPOSE_RETRY_DELAY)
+
+
+def _try_start_containers(context: ContextT, attempt: int) -> bool:
+    """Return False only when a clean retry is possible."""
+    project_name = _project_name(context.conf)
+    try:
+        _call_compose(
+            context.conf,
+            project_name=project_name,
+            command=f"up -d --timeout {COMPOSE_UP_DOWN_TIMEOUT}",
+            capture_stderr=True,
+        )
+    except subprocess.CalledProcessError as error:
+        # Behave may remove containers after a failed setup hook.
+        _log_failed_health_checks(context)
+        if attempt < COMPOSE_UP_RETRIES and any(
+            "failed to start io pipe copy" in line
+            and "context deadline exceeded" in line
+            for line in (error.stderr or "").splitlines()
+        ):
+            return False
+
         try:
             _call_compose(
                 context.conf,
                 project_name=project_name,
-                command=f"up -d --timeout {COMPOSE_UP_DOWN_TIMEOUT}",
-                capture_stderr=True,
+                command="logs --no-color --timestamps",
             )
-            return
-        except subprocess.CalledProcessError as error:
-            _log_startup_failure(context)
-            stderr = error.stderr or ""
-            if (
-                attempt == COMPOSE_UP_RETRIES
-                or "failed to start io pipe copy" not in stderr
-                or "context deadline exceeded" not in stderr
-            ):
-                raise
-            logging.warning(
-                "Container IO pipe setup timed out; retrying Compose up (%d/%d)",
-                attempt + 1,
-                COMPOSE_UP_RETRIES,
-            )
-            # Other services may already be running with partially initialized data.
-            shutdown_containers(context)
-            time.sleep(COMPOSE_RETRY_DELAY)
+        except Exception:
+            logging.exception("Failed to collect container startup logs")
+        raise
+    return True
 
 
-def _log_startup_failure(context: ContextT) -> None:
-    # Behave may remove containers after a failed setup hook.
+def _log_failed_health_checks(context: ContextT) -> None:
     try:
         for container in docker.get_containers(context):
             health = container.attrs["State"].get("Health")
             if health and health["Status"] == "unhealthy":
-                logging.error(
-                    "Failed health checks for %s: %s", container.name, health["Log"]
+                print_untrusted(
+                    f"Failed health checks for {container.name}: {health['Log']}"
                 )
     except Exception:
         logging.exception("Failed to collect container health checks")
-    try:
-        _call_compose(
-            context.conf,
-            project_name=_project_name(context.conf),
-            command="logs --no-color --timestamps",
-        )
-    except Exception:
-        logging.exception("Failed to collect container startup logs")
 
 
 @utils.env_stage("stop", fail=True)
