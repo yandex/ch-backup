@@ -16,8 +16,9 @@ from . import docker, utils
 from .typing import ContextT
 
 COMPOSE_UP_DOWN_TIMEOUT = 30
+COMPOSE_UP_RETRIES = 2
 COMPOSE_DOWN_RETRIES = 3
-COMPOSE_DOWN_RETRY_DELAY = 2
+COMPOSE_RETRY_DELAY = 2
 MISSING_EXIT_EVENT = "tried to kill container, but did not receive an exit event"
 
 
@@ -35,23 +36,53 @@ def startup_containers(context: ContextT) -> None:
     Start up docker containers.
     """
     project_name = _project_name(context.conf)
-    try:
-        _call_compose(
-            context.conf,
-            project_name=project_name,
-            command=f"up -d --timeout {COMPOSE_UP_DOWN_TIMEOUT}",
-        )
-    except subprocess.CalledProcessError:
-        # Behave may remove containers after a failed setup hook.
+    for attempt in range(COMPOSE_UP_RETRIES + 1):
         try:
             _call_compose(
                 context.conf,
                 project_name=project_name,
-                command="logs --no-color --timestamps",
+                command=f"up -d --timeout {COMPOSE_UP_DOWN_TIMEOUT}",
+                capture_stderr=True,
             )
-        except Exception:
-            logging.exception("Failed to collect container startup logs")
-        raise
+            return
+        except subprocess.CalledProcessError as error:
+            _log_startup_failure(context)
+            stderr = error.stderr or ""
+            if (
+                attempt == COMPOSE_UP_RETRIES
+                or "failed to start io pipe copy" not in stderr
+                or "context deadline exceeded" not in stderr
+            ):
+                raise
+            logging.warning(
+                "Container IO pipe setup timed out; retrying Compose up (%d/%d)",
+                attempt + 1,
+                COMPOSE_UP_RETRIES,
+            )
+            # Other services may already be running with partially initialized data.
+            shutdown_containers(context)
+            time.sleep(COMPOSE_RETRY_DELAY)
+
+
+def _log_startup_failure(context: ContextT) -> None:
+    # Behave may remove containers after a failed setup hook.
+    try:
+        for container in docker.get_containers(context):
+            health = container.attrs["State"].get("Health")
+            if health and health["Status"] == "unhealthy":
+                logging.error(
+                    "Failed health checks for %s: %s", container.name, health["Log"]
+                )
+    except Exception:
+        logging.exception("Failed to collect container health checks")
+    try:
+        _call_compose(
+            context.conf,
+            project_name=_project_name(context.conf),
+            command="logs --no-color --timestamps",
+        )
+    except Exception:
+        logging.exception("Failed to collect container startup logs")
 
 
 @utils.env_stage("stop", fail=True)
@@ -85,7 +116,7 @@ def shutdown_containers(context: ContextT) -> None:
                 attempt + 1,
                 COMPOSE_DOWN_RETRIES,
             )
-            time.sleep(COMPOSE_DOWN_RETRY_DELAY)
+            time.sleep(COMPOSE_RETRY_DELAY)
         else:
             break
     remaining = docker.get_containers(context)
