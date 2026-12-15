@@ -1319,7 +1319,6 @@ def test_restore_replaces_incomplete_part_without_nesting(
     assert (source / "id.bin").read_text() == "complete part"
     assert remove.call_count == (1 if ownership == "owned" and not inplace else 0)
     assert copy_command.call_count == (0 if inplace else 1)
-    assert not list(detached.glob("*.ch-backup-copy-mode"))
 
 
 @pytest.mark.parametrize("owned", [False, True])

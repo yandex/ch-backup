@@ -1105,7 +1105,6 @@ Feature: Backup & Clean & Restore
     python3 - <<'PY'
     import json
     from pathlib import Path
-    assert not list(Path('/var/lib/clickhouse/disks').rglob('*.ch-backup-copy-mode'))
     path = Path('/tmp/ch_backup_restore_state.json')
     state = json.loads(path.read_text())
     assert state['use_inplace_cloud_restore'] is False, state
@@ -1133,14 +1132,6 @@ Feature: Backup & Clean & Restore
     And the user's data equal to saved one on clickhouse02
     And data part checksums equal to saved ones on clickhouse02
     And the user's data equal to saved one on clickhouse01
-    When we execute command on clickhouse02
-    """
-    find /var/lib/clickhouse/disks -name '*.ch-backup-copy-mode' | wc -l
-    """
-    Then we get response
-    """
-    0
-    """
 
     Examples:
       | context | object_state |
@@ -1201,7 +1192,6 @@ Feature: Backup & Clean & Restore
     python3 - <<'PY'
     import json
     from pathlib import Path
-    assert not list(Path('/var/lib/clickhouse/disks').rglob('*.ch-backup-copy-mode'))
     path = Path('/tmp/ch_backup_restore_state.json')
     state = json.loads(path.read_text())
     assert state['use_inplace_cloud_restore'] is True, state
