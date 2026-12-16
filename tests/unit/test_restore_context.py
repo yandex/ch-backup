@@ -107,7 +107,7 @@ def test_restore_mode_cannot_change_between_attempts(renamed_part_state, inplace
     "mode",
     [{}, {"use_inplace_cloud_restore": None}, {"use_inplace_cloud_restore": "false"}],
 )
-def test_restore_rejects_existing_context_without_valid_mode(renamed_part_state, mode):
+def test_restore_adopts_missing_mode_without_losing_progress(renamed_part_state, mode):
     path, config, part = renamed_part_state
     path.write_text(
         json.dumps(
@@ -118,19 +118,10 @@ def test_restore_rejects_existing_context_without_valid_mode(renamed_part_state,
         ),
         encoding="utf-8",
     )
-    saved = path.read_bytes()
-    with pytest.raises(
-        ClickhouseBackupError,
-        match="restore context has no valid use_inplace_cloud_restore",
-    ):
-        RestoreContext(config).set_cloud_restore_mode(False)
-    assert path.read_bytes() == saved
-
-    # Explicitly discarding an old context starts a new restore without its progress.
-    path.unlink()
-    fresh = RestoreContext(config)
-    fresh.set_cloud_restore_mode(False)
-    assert not fresh.part_restored(part)
+    context = RestoreContext(config)
+    context.set_cloud_restore_mode(False)
+    assert context.part_restored(part)
+    assert RestoreContext(config).part_restored(part)
     assert json.loads(path.read_text())["use_inplace_cloud_restore"] is False
 
 

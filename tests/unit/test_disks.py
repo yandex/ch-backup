@@ -1243,7 +1243,7 @@ def fixture_part_copy(tmp_path):
         ("23.3", True, "unowned"),
         ("24.7", False, "owned"),
         ("24.7", True, "unowned"),
-        ("24.7", False, "unowned"),
+        ("24.7", False, "legacy"),
         ("24.7", False, "missing"),
         ("24.7", False, "different_path"),
     ],
@@ -1268,15 +1268,21 @@ def test_restore_replaces_incomplete_part_without_nesting(
     context = RestoreContext(config)
     if ownership != "missing":
         context.set_cloud_restore_mode(inplace)
-        if ownership in ("owned", "different_path"):
+        if ownership in ("owned", "different_path", "legacy"):
             context.start_cloud_part_copy(
-                part, str(target if ownership == "owned" else detached / "other")
+                part,
+                str(detached / "other" if ownership == "different_path" else target),
+            )
+        if ownership == "legacy":
+            state = json.loads(
+                Path(config["restore_context_path"]).read_text(encoding="utf-8")
+            )
+            del state["use_inplace_cloud_restore"]
+            Path(config["restore_context_path"]).write_text(
+                json.dumps(state), encoding="utf-8"
             )
     context = RestoreContext(config)
     context.set_cloud_restore_mode(inplace)
-
-    def remove_objects(_ctl, disk, path, _tag):
-        shutil.rmtree(Path(manager._ch_availible_disks[disk].path) / path)
 
     # pylint: disable=too-many-positional-arguments
     def copy_objects(_ctl, _from_disk, _from_path, to_disk, to_path, _tag):
@@ -1297,7 +1303,10 @@ def test_restore_replaces_incomplete_part_without_nesting(
 
     with (
         unittest.mock.patch(
-            "ch_backup.clickhouse.disks._ch_disks_remove", side_effect=remove_objects
+            "ch_backup.clickhouse.disks._ch_disks_remove",
+            side_effect=lambda _ctl, disk, path, _tag: shutil.rmtree(
+                Path(manager._ch_availible_disks[disk].path) / path
+            ),
         ) as remove,
         unittest.mock.patch(
             "ch_backup.clickhouse.disks._ch_disks_copy", side_effect=copy_objects

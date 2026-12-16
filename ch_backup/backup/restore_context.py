@@ -132,7 +132,7 @@ class RestoreContext:
         return self._part_state(part.logical_identity) == PartState.RESTORED
 
     def set_cloud_restore_mode(self, use_inplace_cloud_restore: bool) -> None:
-        """Persist the mode for a new restore and validate it on every retry."""
+        """Persist the mode when unknown and validate it on subsequent retries."""
         self._load_state()
         if self._use_inplace_cloud_restore is not None:
             if self._use_inplace_cloud_restore != use_inplace_cloud_restore:
@@ -142,12 +142,6 @@ class RestoreContext:
                     f"requested: {use_inplace_cloud_restore})"
                 )
             return
-        if exists(self._state_file):
-            raise ClickhouseBackupError(
-                "Cannot resume restore: restore context has no valid "
-                "use_inplace_cloud_restore. Remove the old restore context "
-                f"{self._state_file!r} and restart the restore from scratch."
-            )
         self._use_inplace_cloud_restore = use_inplace_cloud_restore
         self.dump_state()
 

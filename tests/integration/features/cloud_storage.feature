@@ -1100,7 +1100,10 @@ Feature: Backup & Clean & Restore
     bucket: cloud-storage-02
     path: data
     """
-    And we <context_action> restore context at clickhouse02
+    And we execute command on clickhouse02
+    """
+    <context_command>
+    """
     And we execute query on clickhouse02
     """
     SELECT count() > 0 FROM system.remote_data_paths WHERE disk_name = 's3';
@@ -1122,12 +1125,12 @@ Feature: Backup & Clean & Restore
     And the user's data equal to saved one on clickhouse01
 
     Examples:
-      | context | context_action | object_state |
-      | saved   | keep           | absent       |
-      | missing | drop           | unchanged    |
+      | context | context_command                           | object_state |
+      | saved   | test -f /tmp/ch_backup_restore_state.json | absent       |
+      | missing | rm /tmp/ch_backup_restore_state.json      | unchanged    |
 
   @require_version_24.7
-  Scenario Outline: Interrupted inplace restore protects source objects with <context> context
+  Scenario: Interrupted inplace restore protects source objects without a saved mode
     Given a working clickhouse on clickhouse02
     And we use the same object storage bucket for clickhouse02 as on clickhouse01
     And ch-backup configuration on clickhouse02
@@ -1175,38 +1178,14 @@ Feature: Backup & Clean & Restore
     injected inplace copy interruption; ref_count=0
     """
     And saved S3 objects are unchanged
-    When we <prepare_context> restore context at clickhouse02
-    And we execute command on clickhouse02
+    When we execute command on clickhouse02
     """
-    cp /tmp/ch_backup_restore_state.json /tmp/ch_backup_restore_state.before-retry
+    sed -i -E 's/, *"use_inplace_cloud_restore": *(true|false)//' /tmp/ch_backup_restore_state.json
     """
     Given ch-backup configuration on clickhouse02
     """
     restore:
         use_inplace_cloud_restore: false
-    """
-    # A recorded mode forbids switching. A context without a mode forbids resuming.
-    When we try to execute command on clickhouse02
-    """
-    ch-backup -c /etc/yandex/ch-backup/ch-backup.conf restore restore_switch \
-        --cloud-storage-source-bucket cloud-storage-01 \
-        --cloud-storage-source-path data
-    """
-    Then saved S3 objects are unchanged
-    And command exits with code 1
-    And we get response contains
-    """
-    <error_message>
-    """
-    When we execute command on clickhouse02
-    """
-    cmp /tmp/ch_backup_restore_state.json /tmp/ch_backup_restore_state.before-retry
-    """
-    And we <retry_context> restore context at clickhouse02
-    Given ch-backup configuration on clickhouse02
-    """
-    restore:
-        use_inplace_cloud_restore: <retry_inplace>
     """
     When we try to execute command on clickhouse02
     """
@@ -1218,8 +1197,3 @@ Feature: Backup & Clean & Restore
     And saved S3 objects are unchanged
     And the user's data equal to saved one on clickhouse02
     And data part checksums equal to saved ones on clickhouse02
-
-    Examples:
-      | context | prepare_context                | error_message                                                                 | retry_context | retry_inplace |
-      | saved   | keep                           | Cannot change use_inplace_cloud_restore                                       | keep          | true          |
-      | legacy  | remove cloud restore mode from | Cannot resume restore: restore context has no valid use_inplace_cloud_restore | drop          | false         |

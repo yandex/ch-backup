@@ -21,7 +21,7 @@ from tests.integration.modules.clickhouse import (
     ClickhouseClient,
     restart_clickhouse_and_wait,
 )
-from tests.integration.modules.docker import get_container, put_file
+from tests.integration.modules.docker import get_container
 from tests.integration.modules.steps import get_step_data
 
 
@@ -371,25 +371,6 @@ def step_get_ch_backup_version(context, node):
         equal_to(context.version),
         f"Ch-backup version is {BackupManager(context, node).version()}, expected {context.version}",
     )
-
-
-@when("we keep restore context at {node:w}")
-def step_keep_restore_context(context, node):
-    result = get_container(context, node).exec_run(
-        ["test", "-f", "/tmp/ch_backup_restore_state.json"], user="root"
-    )
-    assert result.exit_code == 0, result.output
-
-
-@when("we remove cloud restore mode from restore context at {node:w}")
-def step_remove_cloud_restore_mode(context, node):
-    container = get_container(context, node)
-    path = "/tmp/ch_backup_restore_state.json"
-    result = container.exec_run(["cat", path], user="root")
-    assert result.exit_code == 0, result.output
-    state = json.loads(result.output)
-    del state["use_inplace_cloud_restore"]
-    put_file(container, json.dumps(state).encode(), path)
 
 
 @then('part "{part}" of {database:w}.{table:w} has restore state "{state}" on {node:w}')
