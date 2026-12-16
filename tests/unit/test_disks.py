@@ -26,7 +26,7 @@ import xmltodict
 
 from ch_backup.backup.layout import BackupLayout
 from ch_backup.backup.metadata import BackupMetadata, PartMetadata
-from ch_backup.backup.restore_context import RestoreContext
+from ch_backup.backup.restore_context import PartState, RestoreContext
 from ch_backup.backup.sources import BackupSources
 from ch_backup.backup_context import BackupContext
 from ch_backup.ch_backup import ClickhouseBackup
@@ -1273,7 +1273,7 @@ def test_restore_replaces_incomplete_part_without_nesting(
     if ownership != "missing":
         context.set_cloud_restore_mode(inplace)
         if ownership in ("owned", "legacy"):
-            context.prepare_cloud_part_copy(part)
+            context.change_part_state(PartState.COPYING, part)
             context.dump_state()
         if ownership == "legacy":
             state = json.loads(
@@ -1345,7 +1345,7 @@ def test_restore_does_not_copy_or_mark_downloaded_when_cleanup_fails(
     context = RestoreContext(config)
     context.set_cloud_restore_mode(False)
     if owned:
-        context.prepare_cloud_part_copy(part)
+        context.change_part_state(PartState.COPYING, part)
         context.dump_state()
     callback = unittest.mock.Mock()
     with (
@@ -1385,7 +1385,7 @@ def test_restore_checkpoints_all_clean_destinations_before_copying(
     parts = [first, _make_linked_part(name="all_3_3_0")]
     config = {
         "restore_context_path": str(tmp_path / "restore.json"),
-        "restore_context_sync_threshold_ops": 100,
+        "restore_context_sync_threshold_ops": 1,
     }
     context = RestoreContext(config)
     context.set_cloud_restore_mode(False)
@@ -1423,6 +1423,7 @@ def test_restore_checkpoints_all_clean_destinations_before_copying(
                 restore_context=context,
             )
     assert copy_command.call_count == (0 if checkpoint_fails else len(parts))
+    checkpoint.assert_called_once()
 
 
 @pytest.mark.parametrize("modern_cli", [False, True])

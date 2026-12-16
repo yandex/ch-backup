@@ -35,13 +35,13 @@ from ch_backup.backup.metadata import (
 )
 from ch_backup.backup.metadata.cloud_storage_metadata import CloudStorageBackup
 from ch_backup.backup.metadata.table_metadata import TableMetadata
-from ch_backup.backup.restore_context import RestoreContext
+from ch_backup.backup.restore_context import PartState, RestoreContext
 from ch_backup.clickhouse.config import ClickhouseConfig
 from ch_backup.clickhouse.control import ClickhouseCTL
 from ch_backup.clickhouse.models import Disk, FrozenPart, Table
 from ch_backup.config import Config
 from ch_backup.encryption import validate_cloud_storage_data_encryption_config
-from ch_backup.exceptions import StorageError, is_broken_executor
+from ch_backup.exceptions import StorageError
 from ch_backup.storage.async_pipeline.base_pipeline.exec_pool import ThreadExecPool
 from ch_backup.storage.engine.s3 import S3RetryingError
 from ch_backup.storage.object_copy import (
@@ -614,7 +614,7 @@ class ClickHouseTemporaryDisks(ClickHouseDiskManager):
             except Exception as error:
                 if on_error:
                     on_error(part, error)
-                if keep_going and not is_broken_executor(error):
+                if keep_going:
                     continue
                 raise
 
@@ -641,8 +641,6 @@ class ClickHouseTemporaryDisks(ClickHouseDiskManager):
                 except Exception as error:
                     if on_error:
                         on_error(part, error)
-                    if keep_going and not is_broken_executor(error):
-                        continue
                     raise
             executor.wait_all(keep_going)
 
@@ -685,7 +683,11 @@ class ClickHouseTemporaryDisks(ClickHouseDiskManager):
                     routine_tag,
                     remove_objects=restore_context.owns_cloud_part(part),
                 )
-                restore_context.prepare_cloud_part_copy(part)
+                database_name, table_name, part_name = part.logical_identity
+                # pylint: disable=protected-access
+                restore_context._databases[database_name][table_name][
+                    part_name
+                ] = PartState.COPYING
                 return partial(
                     self._copy_dir,
                     source_disk.name,

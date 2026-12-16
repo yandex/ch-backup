@@ -152,18 +152,11 @@ class RestoreContext:
 
     def owns_cloud_part(self, part: PartMetadata) -> bool:
         """A prepared object copy owns the objects created in its clean destination."""
-        # Like restore progress, this assumes the same target table and disks
-        # throughout retries of the operation.
         state = self._part_state(part.logical_identity)
         return self._use_inplace_cloud_restore is False and state in (
             PartState.COPYING,
             PartState.DOWNLOADED,
         )
-
-    def prepare_cloud_part_copy(self, part: PartMetadata) -> None:
-        """Reserve a cleaned destination; checkpoint the whole batch before copying."""
-        database_name, table_name, part_name = part.logical_identity
-        self._databases[database_name][table_name][part_name] = PartState.COPYING
 
     def dump_state(self) -> None:
         """
@@ -190,9 +183,7 @@ class RestoreContext:
             return
         with open(self._state_file, "r", encoding="utf-8") as f:
             state: dict[str, Any] = json.load(f)
-            mode = state.get("use_inplace_cloud_restore")
-            if isinstance(mode, bool):
-                self._use_inplace_cloud_restore = mode
+            self._use_inplace_cloud_restore = state.get("use_inplace_cloud_restore")
             for db, tables in state.get("databases", {}).items():
                 for table, parts in tables.items():
                     for part_name, part_state in parts.items():

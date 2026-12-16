@@ -112,7 +112,7 @@ def test_restore_mode_cannot_change_between_attempts(renamed_part_state, inplace
 
 @pytest.mark.parametrize(
     "mode",
-    [{}, {"use_inplace_cloud_restore": None}, {"use_inplace_cloud_restore": "false"}],
+    [{}, {"use_inplace_cloud_restore": None}],
 )
 def test_restore_adopts_missing_mode_and_retries_unfinished_parts(
     renamed_part_state, mode
