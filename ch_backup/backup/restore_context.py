@@ -19,7 +19,6 @@ class PartState(str, Enum):
 
     NOT_DOWNLOADED = "not_downloaded"
     COPYING = "copying"
-    COPIED = "copied"
     INVALID = "invalid"
     DOWNLOADED = "downloaded"
     RESTORED = "restored"
@@ -87,11 +86,8 @@ class RestoreContext:
         failures. Diagnostics are stored separately; COPYING retries the copy.
         """
         database_name, table_name, part_name = part.logical_identity
-        if self.owns_cloud_part(part):
-            if state == PartState.DOWNLOADED:
-                state = PartState.COPIED
-            elif state == PartState.INVALID:
-                state = PartState.COPYING
+        if state == PartState.INVALID and self.owns_cloud_part(part):
+            state = PartState.COPYING
         self._databases[database_name][table_name][part_name] = state
         if state == PartState.RESTORED:
             tables = self._failed.get(database_name, {})
@@ -130,10 +126,7 @@ class RestoreContext:
         """
         Checks if data part was downloaded.
         """
-        return self._part_state(part.logical_identity) in (
-            PartState.DOWNLOADED,
-            PartState.COPIED,
-        )
+        return self._part_state(part.logical_identity) == PartState.DOWNLOADED
 
     def part_restored(self, part: PartMetadata) -> bool:
         """
@@ -152,6 +145,13 @@ class RestoreContext:
                     f"requested: {use_inplace_cloud_restore})"
                 )
             return
+        # A recorded copy mode makes DOWNLOADED a proof of ownership. Old
+        # unfinished parts must first go through metadata-only cleanup and copy.
+        for tables in self._databases.values():
+            for parts in tables.values():
+                for name, state in parts.items():
+                    if state in (PartState.COPYING, PartState.DOWNLOADED):
+                        parts[name] = PartState.NOT_DOWNLOADED
         self._use_inplace_cloud_restore = use_inplace_cloud_restore
         self.dump_state()
 
@@ -162,7 +162,7 @@ class RestoreContext:
         state = self._part_state(part.logical_identity)
         return self._use_inplace_cloud_restore is False and state in (
             PartState.COPYING,
-            PartState.COPIED,
+            PartState.DOWNLOADED,
         )
 
     def prepare_cloud_part_copy(self, part: PartMetadata) -> None:
@@ -201,13 +201,6 @@ class RestoreContext:
             for db, tables in state.get("databases", {}).items():
                 for table, parts in tables.items():
                     for part_name, part_state in parts.items():
-                        if not isinstance(mode, bool):
-                            # Preserve progress without claiming ownership of
-                            # objects that may come from an inplace restore.
-                            if part_state == PartState.COPYING:
-                                part_state = PartState.NOT_DOWNLOADED
-                            elif part_state == PartState.COPIED:
-                                part_state = PartState.DOWNLOADED
                         self._databases_dict[db][table][part_name] = part_state
             for db, tables in state.get("failed", {}).items():
                 for table, errors in tables.items():
