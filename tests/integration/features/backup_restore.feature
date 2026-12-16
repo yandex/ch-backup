@@ -906,6 +906,11 @@ Feature: Backup & Restore
     """
     Then command exits with code 0
     And part "0_1_1_0" of test_db.atomic_retry has restore state "invalid" on clickhouse02
+    Given ch-backup configuration on clickhouse02
+    """
+    restore:
+        use_inplace_cloud_restore: true
+    """
     When we interrupt a local restore after removing part "0_1_1_0" on clickhouse02
     """
     -c /etc/yandex/ch-backup/ch-backup.conf restore atomic_retry
