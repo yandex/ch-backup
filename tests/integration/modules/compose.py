@@ -12,12 +12,15 @@ import time
 
 import yaml
 
+from tests.integration.diagnostics import print_untrusted
+
 from . import docker, utils
 from .typing import ContextT
 
 COMPOSE_UP_DOWN_TIMEOUT = 30
+COMPOSE_UP_RETRIES = 2
 COMPOSE_DOWN_RETRIES = 3
-COMPOSE_DOWN_RETRY_DELAY = 2
+COMPOSE_RETRY_DELAY = 2
 MISSING_EXIT_EVENT = "tried to kill container, but did not receive an exit event"
 
 
@@ -34,15 +37,39 @@ def startup_containers(context: ContextT) -> None:
     """
     Start up docker containers.
     """
+    for attempt in range(COMPOSE_UP_RETRIES + 1):
+        if _try_start_containers(context, attempt):
+            return
+        logging.warning(
+            "Container I/O pipe setup timed out, retrying Compose up (%d/%d)",
+            attempt + 1,
+            COMPOSE_UP_RETRIES,
+        )
+        # Other services may already be running with partially initialized data.
+        shutdown_containers(context)
+        time.sleep(COMPOSE_RETRY_DELAY)
+
+
+def _try_start_containers(context: ContextT, attempt: int) -> bool:
+    """Return False only when a clean retry is possible."""
     project_name = _project_name(context.conf)
     try:
         _call_compose(
             context.conf,
             project_name=project_name,
             command=f"up -d --timeout {COMPOSE_UP_DOWN_TIMEOUT}",
+            capture_stderr=True,
         )
-    except subprocess.CalledProcessError:
+    except subprocess.CalledProcessError as error:
         # Behave may remove containers after a failed setup hook.
+        _log_failed_health_checks(context)
+        if attempt < COMPOSE_UP_RETRIES and any(
+            "failed to start io pipe copy" in line
+            and "context deadline exceeded" in line
+            for line in (error.stderr or "").splitlines()
+        ):
+            return False
+
         try:
             _call_compose(
                 context.conf,
@@ -52,6 +79,19 @@ def startup_containers(context: ContextT) -> None:
         except Exception:
             logging.exception("Failed to collect container startup logs")
         raise
+    return True
+
+
+def _log_failed_health_checks(context: ContextT) -> None:
+    try:
+        for container in docker.get_containers(context):
+            health = container.attrs["State"].get("Health")
+            if health and health["Status"] == "unhealthy":
+                print_untrusted(
+                    f"Failed health checks for {container.name}: {health['Log']}"
+                )
+    except Exception:
+        logging.exception("Failed to collect container health checks")
 
 
 @utils.env_stage("stop", fail=True)
@@ -85,7 +125,7 @@ def shutdown_containers(context: ContextT) -> None:
                 attempt + 1,
                 COMPOSE_DOWN_RETRIES,
             )
-            time.sleep(COMPOSE_DOWN_RETRY_DELAY)
+            time.sleep(COMPOSE_RETRY_DELAY)
         else:
             break
     remaining = docker.get_containers(context)
