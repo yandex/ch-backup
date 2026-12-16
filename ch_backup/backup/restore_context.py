@@ -4,7 +4,6 @@ Backup restoring context.
 
 import json
 from collections import defaultdict
-from dataclasses import dataclass
 from enum import Enum
 from os.path import exists
 from typing import Any, Callable
@@ -20,17 +19,10 @@ class PartState(str, Enum):
 
     NOT_DOWNLOADED = "not_downloaded"
     COPYING = "copying"
+    COPIED = "copied"
     INVALID = "invalid"
     DOWNLOADED = "downloaded"
     RESTORED = "restored"
-
-
-@dataclass
-class PartRestoreState:
-    """Part progress and the cleaned destination reserved for its cloud copy."""
-
-    state: PartState = PartState.NOT_DOWNLOADED
-    cloud_path: str | None = None
 
 
 class RestoreContext:
@@ -46,8 +38,8 @@ class RestoreContext:
         # Persisted diagnostics must not affect the current invocation's exit code.
         self._has_failed_parts = False
         self._use_inplace_cloud_restore: bool | None = None
-        self._databases_dict: dict[str, dict[str, dict[str, PartRestoreState]]] = (
-            defaultdict(lambda: defaultdict(lambda: defaultdict(PartRestoreState)))
+        self._databases_dict: dict[str, dict[str, dict[str, PartState]]] = defaultdict(
+            lambda: defaultdict(lambda: defaultdict(lambda: PartState.NOT_DOWNLOADED))
         )
         self._failed: dict[str, Any] = defaultdict(
             lambda: defaultdict(
@@ -75,14 +67,14 @@ class RestoreContext:
         return wrapper
 
     @property
-    def _databases(self) -> dict[str, dict[str, dict[str, PartRestoreState]]]:
+    def _databases(self) -> dict[str, dict[str, dict[str, PartState]]]:
         """
         Databases property with lazy load.
         """
         self._load_state()
         return self._databases_dict
 
-    def _part_state(self, logical_identity: tuple[str, str, str]) -> PartRestoreState:
+    def _part_state(self, logical_identity: tuple[str, str, str]) -> PartState:
         database_name, table_name, part_name = logical_identity
         return self._databases[database_name][table_name][part_name]
 
@@ -90,12 +82,18 @@ class RestoreContext:
     def change_part_state(self, state: PartState, part: PartMetadata) -> None:
         """
         Changes the state of the restoring part.
+
+        Keep ownership of prepared cloud copies through download and ATTACH
+        failures. Diagnostics are stored separately; COPYING retries the copy.
         """
         database_name, table_name, part_name = part.logical_identity
-        progress = self._part_state(part.logical_identity)
-        progress.state = state
+        if self.owns_cloud_part(part):
+            if state == PartState.DOWNLOADED:
+                state = PartState.COPIED
+            elif state == PartState.INVALID:
+                state = PartState.COPYING
+        self._databases[database_name][table_name][part_name] = state
         if state == PartState.RESTORED:
-            progress.cloud_path = None
             tables = self._failed.get(database_name, {})
             errors = tables.get(table_name)
             if errors is not None:
@@ -132,13 +130,16 @@ class RestoreContext:
         """
         Checks if data part was downloaded.
         """
-        return self._part_state(part.logical_identity).state == PartState.DOWNLOADED
+        return self._part_state(part.logical_identity) in (
+            PartState.DOWNLOADED,
+            PartState.COPIED,
+        )
 
     def part_restored(self, part: PartMetadata) -> bool:
         """
         Checks if data part was restored.
         """
-        return self._part_state(part.logical_identity).state == PartState.RESTORED
+        return self._part_state(part.logical_identity) == PartState.RESTORED
 
     def set_cloud_restore_mode(self, use_inplace_cloud_restore: bool) -> None:
         """Persist the mode when unknown and validate it on subsequent retries."""
@@ -154,16 +155,20 @@ class RestoreContext:
         self._use_inplace_cloud_restore = use_inplace_cloud_restore
         self.dump_state()
 
-    def owns_cloud_part(self, part: PartMetadata, path: str) -> bool:
-        """Only a recorded object copy at this destination owns its S3 objects."""
-        progress = self._part_state(part.logical_identity)
-        return self._use_inplace_cloud_restore is False and progress.cloud_path == path
+    def owns_cloud_part(self, part: PartMetadata) -> bool:
+        """A prepared object copy owns the objects created in its clean destination."""
+        # Like restore progress, this assumes the same target table and disks
+        # throughout retries of the operation.
+        state = self._part_state(part.logical_identity)
+        return self._use_inplace_cloud_restore is False and state in (
+            PartState.COPYING,
+            PartState.COPIED,
+        )
 
-    def prepare_cloud_part_copy(self, part: PartMetadata, path: str) -> None:
+    def prepare_cloud_part_copy(self, part: PartMetadata) -> None:
         """Reserve a cleaned destination; checkpoint the whole batch before copying."""
-        progress = self._part_state(part.logical_identity)
-        progress.state = PartState.COPYING
-        progress.cloud_path = path if self._use_inplace_cloud_restore is False else None
+        database_name, table_name, part_name = part.logical_identity
+        self._databases[database_name][table_name][part_name] = PartState.COPYING
 
     def dump_state(self) -> None:
         """
@@ -172,20 +177,7 @@ class RestoreContext:
         # Using _databases property with empty dict might cause loading of the state file
         # So use it here before file is opened
         json_dict = {
-            "databases": {
-                db: {
-                    table: {
-                        name: (
-                            {"state": progress.state, "cloud_path": progress.cloud_path}
-                            if progress.cloud_path is not None
-                            else progress.state
-                        )
-                        for name, progress in parts.items()
-                    }
-                    for table, parts in tables.items()
-                }
-                for db, tables in self._databases.items()
-            },
+            "databases": self._databases,
             "failed": self._failed,
             "use_inplace_cloud_restore": self._use_inplace_cloud_restore,
         }
@@ -209,16 +201,14 @@ class RestoreContext:
             for db, tables in state.get("databases", {}).items():
                 for table, parts in tables.items():
                     for part_name, part_state in parts.items():
-                        if isinstance(part_state, str):
-                            progress = PartRestoreState(PartState(part_state))
-                        else:
-                            # An old context without a mode cannot prove that
-                            # these metadata reference objects created by us.
-                            progress = PartRestoreState(
-                                PartState(part_state["state"]),
-                                part_state.get("cloud_path") if mode is False else None,
-                            )
-                        self._databases_dict[db][table][part_name] = progress
+                        if not isinstance(mode, bool):
+                            # Preserve progress without claiming ownership of
+                            # objects that may come from an inplace restore.
+                            if part_state == PartState.COPYING:
+                                part_state = PartState.NOT_DOWNLOADED
+                            elif part_state == PartState.COPIED:
+                                part_state = PartState.DOWNLOADED
+                        self._databases_dict[db][table][part_name] = part_state
             for db, tables in state.get("failed", {}).items():
                 for table, errors in tables.items():
                     self._failed[db][table].update(errors)

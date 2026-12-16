@@ -109,10 +109,20 @@ def test_restore_mode_cannot_change_between_attempts(renamed_part_state, inplace
 )
 def test_restore_adopts_missing_mode_without_losing_progress(renamed_part_state, mode):
     path, config, part = renamed_part_state
+    partial = PartMetadata(part.database, part.table, "all_2_2_0", "", 1, [], True)
+    complete = PartMetadata(part.database, part.table, "all_3_3_0", "", 1, [], True)
     path.write_text(
         json.dumps(
             {
-                "databases": {part.database: {part.table: {part.name: "restored"}}},
+                "databases": {
+                    part.database: {
+                        part.table: {
+                            part.name: "restored",
+                            partial.name: "copying",
+                            complete.name: "copied",
+                        }
+                    }
+                },
                 **mode,
             }
         ),
@@ -122,6 +132,13 @@ def test_restore_adopts_missing_mode_without_losing_progress(renamed_part_state,
     context.set_cloud_restore_mode(False)
     assert context.part_restored(part)
     assert RestoreContext(config).part_restored(part)
+    assert context.part_downloaded(complete)
+    assert not context.part_downloaded(partial)
+    loaded = RestoreContext(config)
+    assert not loaded.owns_cloud_part(partial)
+    assert not loaded.owns_cloud_part(complete)
+    loaded.change_part_state(PartState.INVALID, complete)
+    assert not loaded.owns_cloud_part(complete)
     assert json.loads(path.read_text())["use_inplace_cloud_restore"] is False
 
 

@@ -1008,7 +1008,7 @@ Feature: Backup & Clean & Restore
     import json
     with open('/tmp/ch_backup_restore_state.json') as stream:
         state = json.load(stream)
-    assert state['databases']['test_db']['restore_retry']['all_1_1_0']['state'] == 'invalid', state
+    assert state['databases']['test_db']['restore_retry']['all_1_1_0'] == 'copying', state
     error = state['failed']['test_db']['restore_retry']['failed_parts']['all_1_1_0']
     assert 'clickhouse-disks call failed' in error, error
     assert 'NO_FILE_IN_DATA_PART' not in error, error

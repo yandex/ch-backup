@@ -677,14 +677,13 @@ class ClickHouseTemporaryDisks(ClickHouseDiskManager):
                     stored_part.name,
                     "",
                 )
-                full_path = str(Path(target_disk.path) / target_part_path)
                 self._prepare_part_copy(
                     target_disk,
                     target_part_path,
                     routine_tag,
-                    remove_objects=restore_context.owns_cloud_part(part, full_path),
+                    remove_objects=restore_context.owns_cloud_part(part),
                 )
-                restore_context.prepare_cloud_part_copy(part, full_path)
+                restore_context.prepare_cloud_part_copy(part)
                 return partial(
                     self._copy_dir,
                     source_disk.name,

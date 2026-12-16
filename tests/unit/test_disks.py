@@ -1250,7 +1250,6 @@ def fixture_part_copy(tmp_path):
         ("24.7", True, "unowned"),
         ("24.7", False, "legacy"),
         ("24.7", False, "missing"),
-        ("24.7", False, "different_path"),
     ],
 )
 def test_restore_replaces_incomplete_part_without_nesting(
@@ -1273,11 +1272,8 @@ def test_restore_replaces_incomplete_part_without_nesting(
     context = RestoreContext(config)
     if ownership != "missing":
         context.set_cloud_restore_mode(inplace)
-        if ownership in ("owned", "different_path", "legacy"):
-            context.prepare_cloud_part_copy(
-                part,
-                str(detached / "other" if ownership == "different_path" else target),
-            )
+        if ownership in ("owned", "legacy"):
+            context.prepare_cloud_part_copy(part)
             context.dump_state()
         if ownership == "legacy":
             state = json.loads(
@@ -1349,7 +1345,7 @@ def test_restore_does_not_copy_or_mark_downloaded_when_cleanup_fails(
     context = RestoreContext(config)
     context.set_cloud_restore_mode(False)
     if owned:
-        context.prepare_cloud_part_copy(part, str(detached / part.name))
+        context.prepare_cloud_part_copy(part)
         context.dump_state()
     callback = unittest.mock.Mock()
     with (
@@ -1378,9 +1374,7 @@ def test_restore_does_not_copy_or_mark_downloaded_when_cleanup_fails(
 
     copy_command.assert_not_called()
     callback.assert_not_called()
-    assert (
-        RestoreContext(config).owns_cloud_part(part, str(detached / part.name)) is owned
-    )
+    assert RestoreContext(config).owns_cloud_part(part) is owned
 
 
 def test_restore_checkpoints_all_clean_destinations_before_copying(part_copy, tmp_path):
@@ -1396,14 +1390,12 @@ def test_restore_checkpoints_all_clean_destinations_before_copying(part_copy, tm
         (detached / part.name).mkdir()
         # Looking up a new part creates NOT_DOWNLOADED, which proves nothing.
         assert not context.part_restored(part)
-        assert not context.owns_cloud_part(part, str(detached / part.name))
+        assert not context.owns_cloud_part(part)
 
     def copy_objects(*_args):
         assert all(not (detached / part.name).exists() for part in parts)
         saved = RestoreContext(config)
-        assert all(
-            saved.owns_cloud_part(part, str(detached / part.name)) for part in parts
-        )
+        assert all(saved.owns_cloud_part(part) for part in parts)
 
     with unittest.mock.patch(
         "ch_backup.clickhouse.disks._ch_disks_copy", side_effect=copy_objects
