@@ -39,6 +39,7 @@ def test_other_table_preserves_errors_until_successful_retry(tmp_path):
     failed = PartMetadata("db", "failed", "all_1_1_0", "", 1, [], True)
     other = PartMetadata("db", "other", "all_1_1_0", "", 1, [], True)
     context = RestoreContext(config)
+    context.set_cloud_restore_mode(False)
     context.add_failed_part(failed, OSError("original failure"))
     context.change_part_state(PartState.INVALID, failed)
     previous_errors = json.loads(path.read_text())["failed"]
@@ -53,6 +54,11 @@ def test_other_table_preserves_errors_until_successful_retry(tmp_path):
     context = RestoreContext(config)
     context.add_failed_chown(other.database, other.table, "/detached")
     context.change_part_state(PartState.DOWNLOADED, failed)
+    context.change_part_state(PartState.INVALID, failed)
+    assert (
+        json.loads(path.read_text())["databases"]["db"]["failed"][failed.name]
+        == "invalid"
+    )
     assert (
         json.loads(path.read_text())["failed"]["db"]["failed"]
         == previous_errors["db"]["failed"]

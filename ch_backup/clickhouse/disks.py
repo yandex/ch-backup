@@ -604,41 +604,43 @@ class ClickHouseTemporaryDisks(ClickHouseDiskManager):
         Spawns no more than max_processes_count of clickhouse-disks subproceses to copy part from tmp disk.
         """
 
+        prepared_parts = []
+        for table, part in parts_to_copy:
+            try:
+                copy_command = self._prepare_copy_command(
+                    backup_meta, table, part, restore_context
+                )
+                prepared_parts.append((part, copy_command))
+            except Exception as error:
+                if on_error:
+                    on_error(part, error)
+                if keep_going and not is_broken_executor(error):
+                    continue
+                raise
+
+        if not prepared_parts:
+            return
+        # All destinations are clean. Save COPYING for the entire batch
+        # before any worker can create objects, including partial copies.
+        restore_context.dump_state()
+
         if max_proccesses_count > 1 and not self._ch_ctl.ch_version_ge("23.3"):
             logging.warning(
                 "It is unsafe to use cloud_storage_restore_workers > 1 with clickhouse version < 23.3"
                 f"(cloud_storage_restore_workers: {max_proccesses_count}, ch_version: {self._ch_ctl.get_version()}"
             )
         with ThreadExecPool(max_proccesses_count) as executor:
-            prepared_parts = []
-            for part in parts_to_copy:
-                try:
-                    copy_command = self._prepare_copy_command(
-                        backup_meta, part[0], part[1], restore_context
-                    )
-                    prepared_parts.append((part[1], copy_command))
-                except Exception as error:
-                    if on_error:
-                        on_error(part[1], error)
-                    if keep_going and not is_broken_executor(error):
-                        continue
-                    raise
-
-            if prepared_parts:
-                # All destinations are clean. Save COPYING for the entire batch
-                # before any worker can create objects, including partial copies.
-                restore_context.dump_state()
-            for prepared_part, copy_command in prepared_parts:
+            for part, copy_command in prepared_parts:
                 try:
                     executor.submit(
-                        f"Restore of part {prepared_part.name}",
+                        f"Restore of part {part.name}",
                         copy_command,
-                        callback=partial(part_callback, prepared_part),
-                        on_error=partial(on_error, prepared_part) if on_error else None,
+                        callback=partial(part_callback, part),
+                        on_error=partial(on_error, part) if on_error else None,
                     )
                 except Exception as error:
                     if on_error:
-                        on_error(prepared_part, error)
+                        on_error(part, error)
                     if keep_going and not is_broken_executor(error):
                         continue
                     raise

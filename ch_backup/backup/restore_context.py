@@ -81,13 +81,8 @@ class RestoreContext:
     def change_part_state(self, state: PartState, part: PartMetadata) -> None:
         """
         Changes the state of the restoring part.
-
-        Keep ownership of prepared cloud copies through download and ATTACH
-        failures. Diagnostics are stored separately; COPYING retries the copy.
         """
         database_name, table_name, part_name = part.logical_identity
-        if state == PartState.INVALID and self.owns_cloud_part(part):
-            state = PartState.COPYING
         self._databases[database_name][table_name][part_name] = state
         if state == PartState.RESTORED:
             tables = self._failed.get(database_name, {})

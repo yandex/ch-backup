@@ -17,7 +17,7 @@ import threading
 import time
 import unittest
 import unittest.mock
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from pathlib import Path
 from typing import IO, Iterator, Sequence
 
@@ -1377,7 +1377,10 @@ def test_restore_does_not_copy_or_mark_downloaded_when_cleanup_fails(
     assert RestoreContext(config).owns_cloud_part(part) is owned
 
 
-def test_restore_checkpoints_all_clean_destinations_before_copying(part_copy, tmp_path):
+@pytest.mark.parametrize("checkpoint_fails", [False, True])
+def test_restore_checkpoints_all_clean_destinations_before_copying(
+    part_copy, tmp_path, checkpoint_fails
+):
     manager, table, first, _, detached = part_copy
     parts = [first, _make_linked_part(name="all_3_3_0")]
     config = {
@@ -1397,19 +1400,29 @@ def test_restore_checkpoints_all_clean_destinations_before_copying(part_copy, tm
         saved = RestoreContext(config)
         assert all(saved.owns_cloud_part(part) for part in parts)
 
-    with unittest.mock.patch(
-        "ch_backup.clickhouse.disks._ch_disks_copy", side_effect=copy_objects
-    ) as copy_command:
-        # pylint: disable=protected-access
-        manager.copy_parts(
-            manager._backup_meta,
-            [(table, part) for part in parts],
-            2,
-            False,
-            unittest.mock.Mock(),
-            restore_context=context,
-        )
-    assert copy_command.call_count == len(parts)
+    with (
+        unittest.mock.patch(
+            "ch_backup.clickhouse.disks._ch_disks_copy", side_effect=copy_objects
+        ) as copy_command,
+        unittest.mock.patch.object(
+            context, "dump_state", wraps=context.dump_state
+        ) as checkpoint,
+    ):
+        expectation: AbstractContextManager = nullcontext()
+        if checkpoint_fails:
+            checkpoint.side_effect = OSError("checkpoint failed")
+            expectation = pytest.raises(OSError, match="checkpoint failed")
+        with expectation:
+            # pylint: disable=protected-access
+            manager.copy_parts(
+                manager._backup_meta,
+                [(table, part) for part in parts],
+                2,
+                False,
+                unittest.mock.Mock(),
+                restore_context=context,
+            )
+    assert copy_command.call_count == (0 if checkpoint_fails else len(parts))
 
 
 @pytest.mark.parametrize("modern_cli", [False, True])
