@@ -17,7 +17,7 @@ import threading
 import time
 import unittest
 import unittest.mock
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from pathlib import Path
 from typing import IO, Iterator, Sequence
 
@@ -25,8 +25,8 @@ import pytest
 import xmltodict
 
 from ch_backup.backup.layout import BackupLayout
-from ch_backup.backup.metadata import BackupMetadata, PartMetadata, TableMetadata
-from ch_backup.backup.restore_context import RestoreContext
+from ch_backup.backup.metadata import BackupMetadata, PartMetadata
+from ch_backup.backup.restore_context import PartState, RestoreContext
 from ch_backup.backup.sources import BackupSources
 from ch_backup.backup_context import BackupContext
 from ch_backup.ch_backup import ClickhouseBackup
@@ -46,7 +46,6 @@ from ch_backup.clickhouse.disks import (
 from ch_backup.clickhouse.models import Disk, FrozenPart, Table
 from ch_backup.config import DEFAULT_CONFIG, Config
 from ch_backup.encryption import build_data_encryption_identity
-from ch_backup.logic.table import TableBackup
 from tests.unit.utils import assert_equal, parametrize
 
 
@@ -1177,10 +1176,24 @@ def test_restore_copies_a_deduplicated_part_from_its_own_backup(part, tmp_path):
         None,
     )
 
+    context = RestoreContext(
+        {
+            "restore_context_path": str(tmp_path / "restore.json"),
+            "restore_context_sync_threshold_ops": 100,
+        }
+    )
+    context.set_cloud_restore_mode(False)
     with unittest.mock.patch(
         "ch_backup.clickhouse.disks._ch_disks_copy"
     ) as copy_command:
-        disk_manager._run_copy_command(disk_manager._backup_meta, table, part)
+        disk_manager.copy_parts(
+            disk_manager._backup_meta,
+            [(table, part)],
+            1,
+            False,
+            unittest.mock.Mock(),
+            restore_context=context,
+        )
 
     _, from_disk, from_path, _, _, _ = copy_command.call_args.args
     assert_equal(from_disk, source_disk_name)
@@ -1228,11 +1241,19 @@ def fixture_part_copy(tmp_path):
     return manager, table, part, source, detached
 
 
-@pytest.mark.parametrize("version", ["23.3", "23.9", "24.7"])
-@pytest.mark.parametrize("inplace", [False, True])
-@pytest.mark.parametrize("previous_mode", ["copy", "inplace", None, "incomplete"])
+@pytest.mark.parametrize(
+    "version,inplace,ownership",
+    [
+        ("23.3", False, "owned"),
+        ("23.3", True, "unowned"),
+        ("24.7", False, "owned"),
+        ("24.7", True, "unowned"),
+        ("24.7", False, "legacy"),
+        ("24.7", False, "missing"),
+    ],
+)
 def test_restore_replaces_incomplete_part_without_nesting(
-    part_copy, version, inplace, previous_mode
+    part_copy, tmp_path, version, inplace, ownership
 ):
     manager, table, part, source, detached = part_copy
     # pylint: disable=protected-access
@@ -1244,12 +1265,26 @@ def test_restore_replaces_incomplete_part_without_nesting(
     # Include a nested directory left by a retry before MDB-51258 was fixed.
     (target / part.deduplicated_part_name).mkdir(parents=True)
     (target / "stale.bin").write_text("incomplete part")
-    mode_file = target.with_name(f".{target.name}.ch-backup-copy-mode")
-    if previous_mode is not None:
-        mode_file.write_text(previous_mode)
-
-    def remove_objects(_ctl, disk, path, _tag):
-        shutil.rmtree(Path(manager._ch_availible_disks[disk].path) / path)
+    config: dict = {
+        "restore_context_path": str(tmp_path / "restore.json"),
+        "restore_context_sync_threshold_ops": 1,
+    }
+    context = RestoreContext(config)
+    if ownership != "missing":
+        context.set_cloud_restore_mode(inplace)
+        if ownership in ("owned", "legacy"):
+            context.change_part_state(PartState.COPYING, part)
+            context.dump_state()
+        if ownership == "legacy":
+            state = json.loads(
+                Path(config["restore_context_path"]).read_text(encoding="utf-8")
+            )
+            del state["use_inplace_cloud_restore"]
+            Path(config["restore_context_path"]).write_text(
+                json.dumps(state), encoding="utf-8"
+            )
+    context = RestoreContext(config)
+    context.set_cloud_restore_mode(inplace)
 
     # pylint: disable=too-many-positional-arguments
     def copy_objects(_ctl, _from_disk, _from_path, to_disk, to_path, _tag):
@@ -1270,58 +1305,56 @@ def test_restore_replaces_incomplete_part_without_nesting(
 
     with (
         unittest.mock.patch(
-            "ch_backup.clickhouse.disks._ch_disks_remove", side_effect=remove_objects
+            "ch_backup.clickhouse.disks._ch_disks_remove",
+            side_effect=lambda _ctl, disk, path, _tag: shutil.rmtree(
+                Path(manager._ch_availible_disks[disk].path) / path
+            ),
         ) as remove,
         unittest.mock.patch(
             "ch_backup.clickhouse.disks._ch_disks_copy", side_effect=copy_objects
         ) as copy_command,
         unittest.mock.patch("ch_backup.clickhouse.disks._exec", side_effect=os_copy),
     ):
-        manager._run_copy_command(manager._backup_meta, table, part)
+        manager.copy_parts(
+            manager._backup_meta,
+            [(table, part)],
+            1,
+            False,
+            unittest.mock.Mock(),
+            restore_context=context,
+        )
 
     assert (target / "id.bin").read_text() == "complete part"
     assert sorted(path.name for path in target.iterdir()) == ["id.bin"]
     assert (detached / "all_2_2_0").is_dir()
     assert (source / "id.bin").read_text() == "complete part"
-    assert remove.call_count == (1 if previous_mode == "copy" else 0)
+    assert remove.call_count == (1 if ownership == "owned" and not inplace else 0)
     assert copy_command.call_count == (0 if inplace else 1)
-    assert mode_file.read_text() == ("inplace" if inplace else "copy")
-    manager.remove_part_copy_marker(table, part)
-    assert not mode_file.exists()
 
 
-@pytest.mark.parametrize("inplace", [False, True])
-def test_restore_records_copy_mode_before_writing_a_part_and_keeps_it_on_failure(
-    part_copy, inplace
+@pytest.mark.parametrize("owned", [False, True])
+def test_restore_does_not_copy_or_mark_downloaded_when_cleanup_fails(
+    part_copy, tmp_path, owned
 ):
     manager, table, part, _, detached = part_copy
-    target = detached / part.name
-    mode_file = detached / f".{part.name}.ch-backup-copy-mode"
-    # pylint: disable=protected-access
-    manager._use_local_copy = inplace
-
-    def interrupted_copy(*_args):
-        assert mode_file.read_text() == ("inplace" if inplace else "copy")
-        target.mkdir()
-        (target / "id.bin").write_text("partial metadata")
-        raise ClickHouseDisksException("interrupted copy")
-
-    with unittest.mock.patch.object(manager, "_copy_dir", side_effect=interrupted_copy):
-        with pytest.raises(ClickHouseDisksException, match="interrupted copy"):
-            manager._run_copy_command(manager._backup_meta, table, part)
-
-    assert mode_file.read_text() == ("inplace" if inplace else "copy")
-
-
-def test_restore_does_not_copy_or_mark_downloaded_when_cleanup_fails(part_copy):
-    manager, table, part, _, detached = part_copy
     (detached / part.name).mkdir()
-    mode_file = detached / f".{part.name}.ch-backup-copy-mode"
-    mode_file.write_text("copy")
+    config = {
+        "restore_context_path": str(tmp_path / "restore.json"),
+        "restore_context_sync_threshold_ops": 1,
+    }
+    context = RestoreContext(config)
+    context.set_cloud_restore_mode(False)
+    if owned:
+        context.change_part_state(PartState.COPYING, part)
+        context.dump_state()
     callback = unittest.mock.Mock()
     with (
         unittest.mock.patch(
             "ch_backup.clickhouse.disks._ch_disks_remove",
+            side_effect=ClickHouseDisksException("cleanup failed"),
+        ),
+        unittest.mock.patch(
+            "ch_backup.clickhouse.disks.shutil.rmtree",
             side_effect=ClickHouseDisksException("cleanup failed"),
         ),
         unittest.mock.patch(
@@ -1331,95 +1364,66 @@ def test_restore_does_not_copy_or_mark_downloaded_when_cleanup_fails(part_copy):
         # pylint: disable=protected-access
         with pytest.raises(ClickHouseDisksException, match="cleanup failed"):
             manager.copy_parts(
-                manager._backup_meta, [(table, part)], 1, False, callback
+                manager._backup_meta,
+                [(table, part)],
+                1,
+                False,
+                callback,
+                restore_context=context,
             )
 
     copy_command.assert_not_called()
     callback.assert_not_called()
-    assert mode_file.read_text() == "copy"
+    assert RestoreContext(config).owns_cloud_part(part) is owned
 
 
-@pytest.mark.parametrize("inplace", [False, True])
-@pytest.mark.parametrize("cleanup_fails", [False, True])
-# pylint: disable=protected-access,too-many-locals,too-many-statements
-def test_restore_keeps_copy_ownership_until_attach_succeeds(
-    part_copy, tmp_path, inplace, cleanup_fails
+@pytest.mark.parametrize("checkpoint_fails", [False, True])
+def test_restore_checkpoints_all_clean_destinations_before_copying(
+    part_copy, tmp_path, checkpoint_fails
 ):
-    manager, table, part, source, detached = part_copy
-    manager._use_local_copy = inplace
-    manager._backup_meta.cloud_storage.disks = [part.disk_name]
-    manager._ch_ctl.get_table.return_value = table
-    target = detached / part.name
-    mode_file = detached / f".{part.name}.ch-backup-copy-mode"
-    config = _make_backup_storage_config()
-    config["backup"]["restore_context_path"] = str(tmp_path / "restore-state.json")
-    config["multiprocessing"]["cloud_storage_restore_workers"] = 1
-    context = BackupContext(config)  # type: ignore[arg-type]
-    context.ch_ctl = manager._ch_ctl
-    context.backup_meta = manager._backup_meta
-    context.backup_layout = unittest.mock.Mock()
-    table_meta = TableMetadata(part.database, part.table, "MergeTree", None)
-    table_meta.add_part(part)
+    manager, table, first, _, detached = part_copy
+    parts = [first, _make_linked_part(name="all_3_3_0")]
+    config = {
+        "restore_context_path": str(tmp_path / "restore.json"),
+        "restore_context_sync_threshold_ops": 1,
+    }
+    context = RestoreContext(config)
+    context.set_cloud_restore_mode(False)
+    for part in parts:
+        (detached / part.name).mkdir()
+        # Looking up a new part creates NOT_DOWNLOADED, which proves nothing.
+        assert not context.part_restored(part)
+        assert not context.owns_cloud_part(part)
 
     def copy_objects(*_args):
-        shutil.copytree(source, target)
+        assert all(not (detached / part.name).exists() for part in parts)
+        saved = RestoreContext(config)
+        assert all(saved.owns_cloud_part(part) for part in parts)
 
-    def remove_objects(*_args):
-        shutil.rmtree(target)
-
-    def attach(_table, _name):
-        if manager._ch_ctl.attach_part.call_count == 1:
-            raise RuntimeError("injected ATTACH failure")
-        target.rename(tmp_path / "active-part")
-
-    manager._ch_ctl.attach_part.side_effect = attach
     with (
         unittest.mock.patch(
             "ch_backup.clickhouse.disks._ch_disks_copy", side_effect=copy_objects
-        ),
-        unittest.mock.patch(
-            "ch_backup.clickhouse.disks._ch_disks_remove", side_effect=remove_objects
-        ) as remove,
+        ) as copy_command,
+        unittest.mock.patch.object(
+            context, "dump_state", wraps=context.dump_state
+        ) as checkpoint,
     ):
-        TableBackup._restore_data(context, [table_meta], manager, False, False)
-        assert context.restore_context.has_failed_parts()
-        assert not context.restore_context.part_downloaded(part)
-        assert (target / "id.bin").read_text() == "complete part"
-        assert mode_file.read_text() == ("inplace" if inplace else "copy")
-
-        # A separate CLI invocation loads INVALID from disk and copies again.
-        context.restore_context = RestoreContext(config["backup"])
-        if cleanup_fails:
-            with unittest.mock.patch.object(
-                manager,
-                "remove_part_copy_marker",
-                side_effect=OSError("cleanup failed"),
-            ):
-                with pytest.raises(OSError, match="cleanup failed"):
-                    TableBackup._restore_data(
-                        context, [table_meta], manager, False, False
-                    )
-            assert context.restore_context.part_restored(part)
-            assert not context.restore_context.has_failed_parts()
-            assert mode_file.exists()
-            context.restore_context = RestoreContext(config["backup"])
-        local = Disk("unused", str(tmp_path / "unused"), "local")
-        table.paths_with_disks.append((local.path, local))
-        staged = Path(".ch-backup-restore") / part.name
-        local_detached = Path(local.path) / "detached"
-        for directory in (local_detached, detached):
-            (directory / staged).mkdir(parents=True)
-        TableBackup._restore_data(context, [table_meta], manager, False, False)
-
-    assert not (local_detached / staged.parent).exists()
-    assert (detached / staged).is_dir()
-    assert remove.call_count == (0 if inplace else 1)
-    assert manager._ch_ctl.attach_part.call_count == 2
-    assert context.restore_context.part_restored(part)
-    assert not context.restore_context.has_failed_parts()
-    assert (tmp_path / "active-part/id.bin").read_text() == "complete part"
-    assert (source / "id.bin").read_text() == "complete part"
-    assert not mode_file.exists()
+        expectation: AbstractContextManager = nullcontext()
+        if checkpoint_fails:
+            checkpoint.side_effect = OSError("checkpoint failed")
+            expectation = pytest.raises(OSError, match="checkpoint failed")
+        with expectation:
+            # pylint: disable=protected-access
+            manager.copy_parts(
+                manager._backup_meta,
+                [(table, part) for part in parts],
+                2,
+                False,
+                unittest.mock.Mock(),
+                restore_context=context,
+            )
+    assert copy_command.call_count == (0 if checkpoint_fails else len(parts))
+    checkpoint.assert_called_once()
 
 
 @pytest.mark.parametrize("modern_cli", [False, True])

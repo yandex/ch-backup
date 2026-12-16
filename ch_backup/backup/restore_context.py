@@ -9,6 +9,7 @@ from os.path import exists
 from typing import Any, Callable
 
 from ch_backup.backup.metadata import PartMetadata
+from ch_backup.exceptions import ClickhouseBackupError
 
 
 class PartState(str, Enum):
@@ -17,6 +18,7 @@ class PartState(str, Enum):
     """
 
     NOT_DOWNLOADED = "not_downloaded"
+    COPYING = "copying"
     INVALID = "invalid"
     DOWNLOADED = "downloaded"
     RESTORED = "restored"
@@ -34,7 +36,7 @@ class RestoreContext:
         self._state_loaded = False
         # Persisted diagnostics must not affect the current invocation's exit code.
         self._has_failed_parts = False
-
+        self._use_inplace_cloud_restore: bool | None = None
         self._databases_dict: dict[str, dict[str, dict[str, PartState]]] = defaultdict(
             lambda: defaultdict(lambda: defaultdict(lambda: PartState.NOT_DOWNLOADED))
         )
@@ -127,6 +129,35 @@ class RestoreContext:
         """
         return self._part_state(part.logical_identity) == PartState.RESTORED
 
+    def set_cloud_restore_mode(self, use_inplace_cloud_restore: bool) -> None:
+        """Persist the mode when unknown and validate it on subsequent retries."""
+        self._load_state()
+        if self._use_inplace_cloud_restore is not None:
+            if self._use_inplace_cloud_restore != use_inplace_cloud_restore:
+                raise ClickhouseBackupError(
+                    "Cannot change use_inplace_cloud_restore between restore attempts "
+                    f"(saved: {self._use_inplace_cloud_restore}, "
+                    f"requested: {use_inplace_cloud_restore})"
+                )
+            return
+        # A recorded copy mode makes DOWNLOADED a proof of ownership. Old
+        # unfinished parts must first go through metadata-only cleanup and copy.
+        for tables in self._databases.values():
+            for parts in tables.values():
+                for name, state in parts.items():
+                    if state in (PartState.COPYING, PartState.DOWNLOADED):
+                        parts[name] = PartState.NOT_DOWNLOADED
+        self._use_inplace_cloud_restore = use_inplace_cloud_restore
+        self.dump_state()
+
+    def owns_cloud_part(self, part: PartMetadata) -> bool:
+        """A prepared object copy owns the objects created in its clean destination."""
+        state = self._part_state(part.logical_identity)
+        return self._use_inplace_cloud_restore is False and state in (
+            PartState.COPYING,
+            PartState.DOWNLOADED,
+        )
+
     def dump_state(self) -> None:
         """
         Dumps restore state of file to disk.
@@ -136,6 +167,7 @@ class RestoreContext:
         json_dict = {
             "databases": self._databases,
             "failed": self._failed,
+            "use_inplace_cloud_restore": self._use_inplace_cloud_restore,
         }
         with open(self._state_file, "w", encoding="utf-8") as f:
             json.dump(
@@ -151,6 +183,7 @@ class RestoreContext:
             return
         with open(self._state_file, "r", encoding="utf-8") as f:
             state: dict[str, Any] = json.load(f)
+            self._use_inplace_cloud_restore = state.get("use_inplace_cloud_restore")
             for db, tables in state.get("databases", {}).items():
                 for table, parts in tables.items():
                     for part_name, part_state in parts.items():

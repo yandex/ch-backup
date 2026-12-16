@@ -6,6 +6,7 @@ import pytest
 
 from ch_backup.backup.metadata import PartMetadata
 from ch_backup.backup.restore_context import PartState, RestoreContext
+from ch_backup.exceptions import ClickhouseBackupError
 
 
 @pytest.fixture(name="renamed_part_state")
@@ -38,6 +39,7 @@ def test_other_table_preserves_errors_until_successful_retry(tmp_path):
     failed = PartMetadata("db", "failed", "all_1_1_0", "", 1, [], True)
     other = PartMetadata("db", "other", "all_1_1_0", "", 1, [], True)
     context = RestoreContext(config)
+    context.set_cloud_restore_mode(False)
     context.add_failed_part(failed, OSError("original failure"))
     context.change_part_state(PartState.INVALID, failed)
     previous_errors = json.loads(path.read_text())["failed"]
@@ -52,6 +54,11 @@ def test_other_table_preserves_errors_until_successful_retry(tmp_path):
     context = RestoreContext(config)
     context.add_failed_chown(other.database, other.table, "/detached")
     context.change_part_state(PartState.DOWNLOADED, failed)
+    context.change_part_state(PartState.INVALID, failed)
+    assert (
+        json.loads(path.read_text())["databases"]["db"]["failed"][failed.name]
+        == "invalid"
+    )
     assert (
         json.loads(path.read_text())["failed"]["db"]["failed"]
         == previous_errors["db"]["failed"]
@@ -63,19 +70,85 @@ def test_other_table_preserves_errors_until_successful_retry(tmp_path):
     assert context.has_failed_parts()
 
 
-def test_legacy_state_without_diagnostics(tmp_path):
+def test_state_without_diagnostics(tmp_path):
     path = tmp_path / "legacy.json"
     path.write_text(
-        json.dumps({"databases": {"db": {"tbl": {"all_1_1_0": "downloaded"}}}})
+        json.dumps(
+            {
+                "databases": {"db": {"tbl": {"all_1_1_0": "downloaded"}}},
+                "use_inplace_cloud_restore": False,
+            }
+        )
     )
     context = RestoreContext(
         {"restore_context_path": str(path), "restore_context_sync_threshold_ops": 1}
     )
+    context.set_cloud_restore_mode(False)
     part = PartMetadata("db", "tbl", "all_1_1_0", "", 1, [], True)
     assert context.part_downloaded(part)
+    assert context.owns_cloud_part(part)
     context.change_part_state(PartState.RESTORED, part)
     assert json.loads(path.read_text())["failed"] == {}
     assert not context.has_failed_parts()
+
+
+@pytest.mark.parametrize("inplace", [False, True])
+def test_restore_mode_cannot_change_between_attempts(renamed_part_state, inplace):
+    path, config, part = renamed_part_state
+    context = RestoreContext(config)
+    context.set_cloud_restore_mode(inplace)
+    context.change_part_state(PartState.INVALID, part)
+    saved = path.read_bytes()
+
+    loaded = RestoreContext(config)
+    loaded.set_cloud_restore_mode(inplace)
+    with pytest.raises(
+        ClickhouseBackupError, match="Cannot change use_inplace_cloud_restore"
+    ):
+        loaded.set_cloud_restore_mode(not inplace)
+    assert path.read_bytes() == saved
+    assert json.loads(saved)["use_inplace_cloud_restore"] is inplace
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [{}, {"use_inplace_cloud_restore": None}],
+)
+def test_restore_adopts_missing_mode_and_retries_unfinished_parts(
+    renamed_part_state, mode
+):
+    path, config, part = renamed_part_state
+    partial = PartMetadata(part.database, part.table, "all_2_2_0", "", 1, [], True)
+    complete = PartMetadata(part.database, part.table, "all_3_3_0", "", 1, [], True)
+    path.write_text(
+        json.dumps(
+            {
+                "databases": {
+                    part.database: {
+                        part.table: {
+                            part.name: "restored",
+                            partial.name: "copying",
+                            complete.name: "downloaded",
+                        }
+                    }
+                },
+                **mode,
+            }
+        ),
+        encoding="utf-8",
+    )
+    context = RestoreContext(config)
+    context.set_cloud_restore_mode(False)
+    assert context.part_restored(part)
+    assert RestoreContext(config).part_restored(part)
+    assert not context.part_downloaded(complete)
+    assert not context.part_downloaded(partial)
+    loaded = RestoreContext(config)
+    assert not loaded.owns_cloud_part(partial)
+    assert not loaded.owns_cloud_part(complete)
+    loaded.change_part_state(PartState.INVALID, complete)
+    assert not loaded.owns_cloud_part(complete)
+    assert json.loads(path.read_text())["use_inplace_cloud_restore"] is False
 
 
 @pytest.mark.parametrize(

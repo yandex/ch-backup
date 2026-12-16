@@ -121,11 +121,14 @@ def step_save_detached_part_object_keys(context, node):
     )
 
 
-@then("saved S3 object keys are absent")
-def step_saved_s3_object_keys_absent(context):
+@then("saved S3 object keys are {state:w}")
+def step_saved_s3_object_keys(context, state):
     bucket, keys = context.saved_s3_object_keys
     remaining = keys.intersection(s3.S3Client(context, bucket).list_objects(""))
-    assert not remaining, f"Orphaned copied objects in {bucket}: {sorted(remaining)}"
+    assert state in ("absent", "unchanged"), state
+    assert remaining == (
+        keys if state == "unchanged" else set()
+    ), f"Unexpected copied objects in {bucket}: {sorted(remaining)}, expected {state}"
 
 
 @when("we delete all objects in s3 bucket {bucket}")
