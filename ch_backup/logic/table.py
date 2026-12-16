@@ -22,7 +22,11 @@ from ch_backup.backup.metadata import DetachedPartMetadata, PartMetadata, TableM
 from ch_backup.backup.metadata.table_metadata import DataSkippedReason, split_part_name
 from ch_backup.backup.restore_context import PartState
 from ch_backup.backup_context import BackupContext
-from ch_backup.clickhouse.client import ClickhouseError, ClickhouseMissingDependency
+from ch_backup.clickhouse.client import (
+    ClickhouseConnectTimeout,
+    ClickhouseError,
+    ClickhouseMissingDependency,
+)
 from ch_backup.clickhouse.disks import ClickHouseBackupDisks, ClickHouseTemporaryDisks
 from ch_backup.clickhouse.metadata_cleaner import MetadataCleaner
 from ch_backup.clickhouse.models import Database, Disk, FrozenPart, Table
@@ -788,6 +792,7 @@ class TableBackup(BackupManager):
                     metadata_cleaner,
                     storage_restore=storage_restore,
                 )
+                context.restore_context.reset_progress(tables_to_restore)
                 self._log_restore_preprocess_summary(
                     duplicate_uuid_skipped=prepared.duplicate_uuid_skipped,
                     missing_create_statement_skipped=prepared.missing_create_statement_skipped,
@@ -1906,6 +1911,11 @@ class TableBackup(BackupManager):
                         )
                     )
                 for part in parts:
+                    if query_id := context.restore_context.pending_attach(part):
+                        succeeded = context.ch_ctl.attach_succeeded(query_id)
+                        context.restore_context.change_part_state(
+                            PartState.RESTORED if succeeded else PartState.INVALID, part
+                        )
                     if context.restore_context.part_restored(part):
                         if part.disk_name in context.backup_meta.cloud_storage.disks:
                             # Retry marker cleanup if the previous invocation stopped
@@ -1978,18 +1988,24 @@ class TableBackup(BackupManager):
                         table.name,
                         part.name,
                     )
+                    query_id = context.restore_context.begin_attach(part)
+                    attach_error = None
                     try:
-                        context.ch_ctl.attach_part(table, part.name)
+                        context.ch_ctl.attach_part(table, part.name, query_id)
                     except Exception as e:
+                        not_sent = isinstance(e, ClickhouseConnectTimeout)
+                        if not_sent or not context.ch_ctl.attach_succeeded(query_id):
+                            attach_error = e
+                    if attach_error is not None:
                         logging.warning(
-                            'Attaching "{}.{}" part {} failed: {}',
+                            'Attaching "{}.{}" part {} failed (query_id={}): {}',
                             table.database,
                             table.name,
                             part.name,
-                            repr(e),
+                            query_id,
+                            repr(attach_error),
                         )
-                        context.restore_context.add_failed_part(part, e)
-                        # if part failed to attach due to corrupted data during download
+                        context.restore_context.add_failed_part(part, attach_error)
                         context.restore_context.change_part_state(
                             PartState.INVALID, part
                         )
@@ -1998,8 +2014,6 @@ class TableBackup(BackupManager):
                             PartState.RESTORED, part
                         )
                         if part.disk_name in context.backup_meta.cloud_storage.disks:
-                            # A marker cleanup failure must not mark an attached part
-                            # INVALID and cause it to be copied again.
                             disks.remove_part_copy_marker(table, part)
             finally:
                 context.restore_context.dump_state()
