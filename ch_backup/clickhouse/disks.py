@@ -610,22 +610,35 @@ class ClickHouseTemporaryDisks(ClickHouseDiskManager):
                 f"(cloud_storage_restore_workers: {max_proccesses_count}, ch_version: {self._ch_ctl.get_version()}"
             )
         with ThreadExecPool(max_proccesses_count) as executor:
+            prepared_parts = []
             for part in parts_to_copy:
                 try:
-                    # Prepare and record ownership in the caller thread. Workers
-                    # only copy data; context mutations must not race with callbacks.
                     copy_command = self._prepare_copy_command(
                         backup_meta, part[0], part[1], restore_context
                     )
-                    executor.submit(
-                        f"Restore of part {part[1].name}",
-                        copy_command,
-                        callback=partial(part_callback, part[1]),
-                        on_error=partial(on_error, part[1]) if on_error else None,
-                    )
+                    prepared_parts.append((part[1], copy_command))
                 except Exception as error:
                     if on_error:
                         on_error(part[1], error)
+                    if keep_going and not is_broken_executor(error):
+                        continue
+                    raise
+
+            if prepared_parts:
+                # All destinations are clean. Save COPYING for the entire batch
+                # before any worker can create objects, including partial copies.
+                restore_context.dump_state()
+            for prepared_part, copy_command in prepared_parts:
+                try:
+                    executor.submit(
+                        f"Restore of part {prepared_part.name}",
+                        copy_command,
+                        callback=partial(part_callback, prepared_part),
+                        on_error=partial(on_error, prepared_part) if on_error else None,
+                    )
+                except Exception as error:
+                    if on_error:
+                        on_error(prepared_part, error)
                     if keep_going and not is_broken_executor(error):
                         continue
                     raise
@@ -671,7 +684,7 @@ class ClickHouseTemporaryDisks(ClickHouseDiskManager):
                     routine_tag,
                     remove_objects=restore_context.owns_cloud_part(part, full_path),
                 )
-                restore_context.start_cloud_part_copy(part, full_path)
+                restore_context.prepare_cloud_part_copy(part, full_path)
                 return partial(
                     self._copy_dir,
                     source_disk.name,
