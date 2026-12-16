@@ -78,6 +78,12 @@ def _try_start_containers(context: ContextT, attempt: int) -> bool:
             )
         except Exception:
             logging.exception("Failed to collect container startup logs")
+        # Behave reports the exception after Compose's output has scrolled past.
+        stderr_lines = (error.stderr or "").strip().splitlines()
+        if stderr_lines:
+            raise RuntimeError(
+                f"Docker Compose startup failed: {stderr_lines[-1]}"
+            ) from error
         raise
     return True
 
