@@ -2281,7 +2281,6 @@ def test_restore_skips_unreadable_database_schemas(
     context.restore_context = Mock(
         spec=RestoreContext,
         pending_attach=Mock(return_value=None),
-        pending_tables=Mock(return_value=set()),
         part_restored=Mock(return_value=False),
         part_downloaded=Mock(return_value=False),
     )

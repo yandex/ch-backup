@@ -9,10 +9,11 @@ from dataclasses import asdict, dataclass
 from enum import Enum
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 from uuid import UUID, uuid4
 
 from ch_backup.backup.metadata import PartMetadata
+from ch_backup.clickhouse.models import Database, Table
 
 
 class PartState(str, Enum):
@@ -71,7 +72,7 @@ class RestoreContext:
             # pylint: disable=protected-access
             # Load before mutations, including errors recorded before any part
             # state is read. Otherwise loading can overwrite the new diagnostics.
-            self._load_state()
+            self.load_state()
             result = function(self, *args, **kwargs)
             self._state_updates_cnt += 1
             if self._state_updates_cnt >= self._state_file_dump_threshold:
@@ -86,7 +87,7 @@ class RestoreContext:
         """
         Databases property with lazy load.
         """
-        self._load_state()
+        self.load_state()
         return self._databases_dict
 
     def _part_state(self, logical_identity: tuple[str, str, str]) -> PartEntry:
@@ -106,8 +107,7 @@ class RestoreContext:
         try:
             self._write_json(path, [self._batch_entry(*key) for key in self._batch])
             if self._batch_id is None:
-                self._save_state(batch_id)
-                self._batch_id = batch_id
+                self.dump_state(batch_id=batch_id)
         except BaseException:
             self._batch.pop()
             parts[name] = previous
@@ -127,25 +127,19 @@ class RestoreContext:
         progress = self._part_state(part.logical_identity)
         return progress.query_id if isinstance(progress, AttachQuery) else None
 
-    def pending_tables(self) -> set[tuple[str, str]]:
-        """Return the tables that have an unconfirmed ATTACH."""
-        return {
-            (db, table)
-            for db, tables in self._databases.items()
-            for table, parts in tables.items()
-            if any(isinstance(entry, AttachQuery) for entry in parts.values())
-        }
-
-    def check_can_recreate(self, database: str, table: str | None = None) -> None:
-        """A completed ATTACH belongs to the table that received it."""
-        tables = self._databases.get(database, {})
-        for name in (table,) if table is not None else tables:
-            for part, progress in tables.get(name, {}).items():
-                if isinstance(progress, AttachQuery):
-                    raise RuntimeError(
-                        f"Cannot recreate {database}.{name} with a pending ATTACH "
-                        f"for part {part}, query_id={progress.query_id}"
-                    )
+    def reset_progress(self, objects: Iterable[Database | Table]) -> None:
+        """Discard saved part states before recreating databases or tables."""
+        changed = False
+        for obj in objects:
+            removed = (
+                self._databases.get(obj.database, {}).pop(obj.name, None)
+                if isinstance(obj, Table)
+                else self._databases.pop(obj.name, None)
+            )
+            if removed:
+                changed = True
+        if changed:
+            self.dump_state()
 
     @_dump_state_if_need
     def change_part_state(self, state: PartState, part: PartMetadata) -> None:
@@ -155,15 +149,9 @@ class RestoreContext:
         self._set_part_state(*part.logical_identity, state)
 
     def _set_part_state(
-        self,
-        database_name: str,
-        table_name: str,
-        part_name: str,
-        state: PartEntry | dict[str, str],
+        self, database_name: str, table_name: str, part_name: str, state: PartEntry
     ) -> None:
         """Apply a live or recovered part state without triggering a sync."""
-        if isinstance(state, dict):
-            state = AttachQuery(state["query_id"])
         self._databases_dict[database_name][table_name][part_name] = state
         if state == PartState.RESTORED:
             tables = self._failed.get(database_name, {})
@@ -210,25 +198,24 @@ class RestoreContext:
         """
         return self._part_state(part.logical_identity) == PartState.RESTORED
 
-    def dump_state(self) -> None:
-        """Commit the full state before removing the current ATTACH batch."""
-        self._save_state(None)
-        if self._batch_id is not None:
-            path = self._batch_path(self._batch_id)
-            self._batch_id = None
+    def dump_state(self, *, batch_id: str | None = None) -> None:
+        """Save the full context before retiring the previous ATTACH batch."""
+        json_dict: dict[str, Any] = {
+            "databases": self._databases,
+            "failed": self._failed,
+        }
+        if batch_id is not None:
+            json_dict["attach_batch"] = batch_id
+        self._write_json(self._state_file, json_dict)
+        previous = self._batch_id
+        self._batch_id = batch_id
+        if previous is not None:
             self._batch.clear()
-            path.unlink(missing_ok=True)
+            self._batch_path(previous).unlink(missing_ok=True)
 
     def _batch_path(self, batch_id: str) -> Path:
         """Use the first query ID to pair the batch with its restore context."""
         return Path(f"{self._state_file}.{UUID(batch_id)}")
-
-    def _save_state(self, batch_id: str | None) -> None:
-        """Save the restore context and its optional ATTACH batch ID."""
-        state: dict[str, Any] = {"databases": self._databases, "failed": self._failed}
-        if batch_id is not None:
-            state["attach_batch"] = batch_id
-        self._write_json(self._state_file, state)
 
     @staticmethod
     def _write_json(path: Path, data: Any) -> None:
@@ -244,7 +231,19 @@ class RestoreContext:
             finally:
                 Path(tmp.name).unlink(missing_ok=True)
 
-    def _load_state(self) -> None:
+    @staticmethod
+    def _parse_part_entry(entry: str | dict[str, str]) -> PartEntry:
+        """Decode a part state or a pending ATTACH from JSON."""
+        if isinstance(entry, str) and entry != PartState.ATTACHING:
+            return PartState(entry)
+        if isinstance(entry, dict) and entry.get("state") == PartState.ATTACHING:
+            query_id = entry.get("query_id")
+            if isinstance(query_id, str) and query_id:
+                return AttachQuery(query_id)
+        raise ValueError("Invalid part entry in restore context")
+
+    def load_state(self) -> None:
+        """Load the context and its ATTACH journal once, before any DROP."""
         if self._state_loaded:
             return
         if not self._state_file.exists():
@@ -255,17 +254,22 @@ class RestoreContext:
             for db, tables in state.get("databases", {}).items():
                 for table, parts in tables.items():
                     for part_name, part_state in parts.items():
-                        self._set_part_state(db, table, part_name, part_state)
+                        self._databases_dict[db][table][part_name] = (
+                            self._parse_part_entry(part_state)
+                        )
             for db, tables in state.get("failed", {}).items():
                 for table, errors in tables.items():
                     self._failed[db][table].update(errors)
         self._batch_id = state.get("attach_batch")
         if self._batch_id is not None:
             with self._batch_path(self._batch_id).open(encoding="utf-8") as batch:
-                for db, table, name, entry, error in json.load(batch):
+                entries = json.load(batch)
+                if not isinstance(entries, list) or not entries:
+                    raise ValueError("Invalid ATTACH batch in restore context")
+                for db, table, name, entry, error in entries:
                     self._batch.append((db, table, name))
                     if error is not None:
                         self._failed[db][table]["failed_parts"][name] = error
-                    self._set_part_state(db, table, name, entry)
+                    self._set_part_state(db, table, name, self._parse_part_entry(entry))
             self._state_updates_cnt = len(self._batch)
         self._state_loaded = True

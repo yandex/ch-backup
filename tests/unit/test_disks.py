@@ -1402,6 +1402,7 @@ def test_restore_keeps_copy_ownership_until_attach_succeeds(
                 TableBackup._restore_data(context, [table_meta], manager, False, False)
             context.restore_context = RestoreContext(config["backup"])
             query_id = manager._ch_ctl.attach_part.call_args.args[2]
+            manager._ch_ctl.attach_succeeded.return_value = True
             with unittest.mock.patch.object(
                 manager,
                 "remove_part_copy_marker",
@@ -1413,7 +1414,7 @@ def test_restore_keeps_copy_ownership_until_attach_succeeds(
                     )
             assert context.restore_context.part_restored(part)
             assert not context.restore_context.has_failed_parts()
-            manager._ch_ctl.wait_for_attach.assert_called_once_with(query_id)
+            manager._ch_ctl.attach_succeeded.assert_called_once_with(query_id)
             assert mode_file.exists()
             context.restore_context = RestoreContext(config["backup"])
         local = Disk("unused", str(tmp_path / "unused"), "local")

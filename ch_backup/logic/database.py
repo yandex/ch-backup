@@ -67,26 +67,30 @@ class DatabaseBackup(BackupManager):
         Restore database objects.
         """
         # pylint: disable=too-many-branches
+        context.restore_context.load_state()
         logging.debug("Retrieving list of databases")
         present_databases = {db.name: db for db in context.ch_ctl.get_databases()}
 
         databases_to_restore: dict[str, Database] = {}
         for name, db in databases.items():
-            if name not in present_databases or (
-                db.engine != present_databases[name].engine
+            if (
+                name in present_databases
+                and db.engine != present_databases[name].engine
                 and not (
                     db.is_replicated_db_engine()
                     and context.config["force_non_replicated"]
                     and present_databases[name].engine == "Atomic"
                 )
             ):
-                context.restore_context.check_can_recreate(name)
-                databases_to_restore[name] = db
-
-        for name in databases_to_restore:
-            if name in present_databases:
                 logging.debug(f"Database {name} engine mismatch, deleting")
                 context.ch_ctl.drop_database_if_exists(name)
+                del present_databases[name]
+
+            if name not in present_databases:
+                databases_to_restore[name] = db
+                continue
+
+        context.restore_context.reset_progress(databases_to_restore.values())
 
         if metadata_cleaner:
             replicated_databases = [

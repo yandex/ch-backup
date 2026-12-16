@@ -760,33 +760,27 @@ class ClickhouseCTL:
         """
         self._execute_ddl(
             PART_ATTACH_SQL.format(part_name=sql_string_literal(part_name)),
-            settings={
-                "query_id": query_id,
-                "wait_end_of_query": 1,
-                "log_queries": 1,
-                "log_queries_probability": 1,
-                "log_queries_min_type": "QUERY_FINISH",
-                "log_queries_min_query_duration_ms": 0,
-            },
+            settings={"query_id": query_id, "wait_end_of_query": 1},
             db_name=table.database,
             table_name=table.name,
         )
 
-    def wait_for_attach(self, query_id: str) -> None:
-        """Only QueryFinish confirms success. ClickHouse can log ExceptionBeforeStart after it commits the part."""
+    def attach_succeeded(self, query_id: str) -> bool:
+        """Wait for QueryFinish in the asynchronous query log."""
         deadline = time.monotonic() + self._timeout
         while True:
-            event = self._ch_client.query(
-                "SELECT type FROM system.query_log WHERE query_id = {id:String} "
-                "AND is_initial_query AND type != 'QueryStart' FORMAT TSVRaw",
-                settings={"param_id": query_id},
-            )
-            if event == "QueryFinish":
-                return
-            if event or time.monotonic() >= deadline:
-                raise ClickhouseBackupError(
-                    f"Unknown ATTACH outcome for query_id={query_id}"
+            try:
+                event = self._ch_client.query(
+                    "SELECT type FROM system.query_log WHERE query_id = {id:String} "
+                    "AND is_initial_query AND type != 'QueryStart' FORMAT TSVRaw",
+                    settings={"param_id": query_id},
+                    should_retry=False,
                 )
+            except Exception as error:
+                logging.warning("Cannot check ATTACH query_id={}: {}", query_id, error)
+                return False
+            if event or time.monotonic() >= deadline:
+                return event == "QueryFinish"
             time.sleep(1)
 
     def attach_table(self, table: TableMetadata | Table) -> None:
