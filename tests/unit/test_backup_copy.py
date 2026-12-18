@@ -1568,6 +1568,7 @@ def test_full_key_source_path_override_from_bucket_root(
     "key,known_prefix,error",
     [
         ("data/xyz/aaa", False, "original source prefix is unknown"),
+        ("other/path2/aaa", False, "original source prefix is unknown"),
         ("other/xyz/aaa", True, "outside original source prefix"),
         ("database/xyz/aaa", True, "outside original source prefix"),
         ("data", True, "outside original source prefix"),
@@ -1955,8 +1956,16 @@ def sealed_rewritten_archives(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.usefixtures("sealed_rewritten_archives")
-def test_cloud_storage_full_object_keys() -> None:
+@pytest.mark.parametrize("worker", [False, True])
+def test_cloud_storage_full_object_keys(worker: bool) -> None:
     ctx = _cloud_storage_context()
+    other_key = "other/xyz/ccc"
+    if worker:
+        ctx.ch_config.config = {}
+        ctx.target_config["copy"]["cloud_storage"]["source"].update(
+            bucket="source", path="data/"
+        )
+        other_key = "data/other/xyz/ccc"
     tarball = "ch_backup/b1/disks/s3/db1/t1.tar.gz"
     ctx.layout.cloud_storage_files[tarball] = [
         (
@@ -1965,7 +1974,7 @@ def test_cloud_storage_full_object_keys() -> None:
         ),
         (
             "store/abc/uuid/all_1_1_0/count.txt",
-            _object_storage_metadata(("other/xyz/ccc", 1), version=5),
+            _object_storage_metadata((other_key, 1), version=5),
         ),
         (
             "store/abc/uuid/all_1_1_0/checksums.txt",
@@ -1981,7 +1990,7 @@ def test_cloud_storage_full_object_keys() -> None:
         if e.dst_storage["credentials"]["bucket"] == "disk-copy"
     } == {
         ("data/xyz/aaa", "copies/b1/xyz/aaa"),
-        ("other/xyz/ccc", "copies/b1/other/xyz/ccc"),
+        (other_key, "copies/b1/other/xyz/ccc"),
         ("data/xyz/bbb", "copies/b1/xyz/bbb"),
     }
     # Tarball is uploaded with rewritten full object keys instead of copying as is.
