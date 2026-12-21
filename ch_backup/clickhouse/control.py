@@ -754,15 +754,34 @@ class ClickhouseCTL:
                 context.add_failed_chown(table.database, table.name, detached_path)
 
     @retry(ClickhouseConnectTimeout)
-    def attach_part(self, table: Table, part_name: str) -> None:
+    def attach_part(self, table: Table, part_name: str, query_id: str) -> None:
         """
         Attach data part to the specified table.
         """
         self._execute_ddl(
             PART_ATTACH_SQL.format(part_name=sql_string_literal(part_name)),
+            settings={"query_id": query_id, "wait_end_of_query": 1},
             db_name=table.database,
             table_name=table.name,
         )
+
+    def attach_succeeded(self, query_id: str) -> bool:
+        """Wait for QueryFinish in the asynchronous query log."""
+        deadline = time.monotonic() + self._timeout
+        while True:
+            try:
+                event = self._ch_client.query(
+                    "SELECT type FROM system.query_log WHERE query_id = {id:String} "
+                    "AND is_initial_query AND type != 'QueryStart' FORMAT TSVRaw",
+                    settings={"param_id": query_id},
+                    should_retry=False,
+                )
+            except Exception as error:
+                logging.warning("Cannot check ATTACH query_id={}: {}", query_id, error)
+                return False
+            if event or time.monotonic() >= deadline:
+                return event == "QueryFinish"
+            time.sleep(1)
 
     def attach_table(self, table: TableMetadata | Table) -> None:
         """Attach a detached table."""

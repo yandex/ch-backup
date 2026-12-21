@@ -30,6 +30,7 @@ from ch_backup.backup.restore_context import RestoreContext
 from ch_backup.backup.sources import BackupSources
 from ch_backup.backup_context import BackupContext
 from ch_backup.ch_backup import ClickhouseBackup
+from ch_backup.clickhouse.client import ClickhouseConnectTimeout
 from ch_backup.clickhouse.config import ClickhouseConfig
 from ch_backup.clickhouse.disks import (
     CH_DISK_CONFIG_PATH,
@@ -1367,10 +1368,17 @@ def test_restore_keeps_copy_ownership_until_attach_succeeds(
     def remove_objects(*_args):
         shutil.rmtree(target)
 
-    def attach(_table, _name):
+    def attach(_table, _name, query_id):
+        state = json.loads(Path(config["backup"]["restore_context_path"]).read_bytes())
+        assert state["databases"][part.database][part.table][part.name] == {
+            "state": "attaching",
+            "query_id": query_id,
+        }
         if manager._ch_ctl.attach_part.call_count == 1:
-            raise RuntimeError("injected ATTACH failure")
+            raise ClickhouseConnectTimeout("injected ATTACH failure")
         target.rename(tmp_path / "active-part")
+        if cleanup_fails:
+            raise SystemExit("interrupted after ATTACH")
 
     manager._ch_ctl.attach_part.side_effect = attach
     with (
@@ -1390,6 +1398,11 @@ def test_restore_keeps_copy_ownership_until_attach_succeeds(
         # A separate CLI invocation loads INVALID from disk and copies again.
         context.restore_context = RestoreContext(config["backup"])
         if cleanup_fails:
+            with pytest.raises(SystemExit, match="interrupted after ATTACH"):
+                TableBackup._restore_data(context, [table_meta], manager, False, False)
+            context.restore_context = RestoreContext(config["backup"])
+            query_id = manager._ch_ctl.attach_part.call_args.args[2]
+            manager._ch_ctl.attach_succeeded.return_value = True
             with unittest.mock.patch.object(
                 manager,
                 "remove_part_copy_marker",
@@ -1401,6 +1414,7 @@ def test_restore_keeps_copy_ownership_until_attach_succeeds(
                     )
             assert context.restore_context.part_restored(part)
             assert not context.restore_context.has_failed_parts()
+            manager._ch_ctl.attach_succeeded.assert_called_once_with(query_id)
             assert mode_file.exists()
             context.restore_context = RestoreContext(config["backup"])
         local = Disk("unused", str(tmp_path / "unused"), "local")
