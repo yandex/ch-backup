@@ -4269,6 +4269,12 @@ def _cloud_storage_object_paths(
     _validate_relative_key(obj.key)
     if full_object_key:
         src_path = obj.key
+        if (
+            src_prefix is None
+            and src_path_override
+            and obj.key.startswith(src_path_override + "/")
+        ):
+            src_prefix = src_path_override
         if src_prefix and obj.key.startswith(src_prefix + "/"):
             relative_key = obj.key[len(src_prefix) + 1 :]
         else:
@@ -4276,8 +4282,8 @@ def _cloud_storage_object_paths(
         if src_path_override is not None:
             if src_prefix is None:
                 raise ConfigurationError(
-                    f'Cannot apply source path override to full object key "{obj.key}": '
-                    "original source prefix is unknown; provide the original ClickHouse disk configuration"
+                    f'Cannot apply source path override "{src_path_override}" to full object key "{obj.key}": '
+                    "original source prefix is unknown; specify the exact disk prefix or provide the disk configuration"
                 )
             if src_prefix and not obj.key.startswith(src_prefix + "/"):
                 raise ConfigurationError(

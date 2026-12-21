@@ -602,18 +602,18 @@ Behavior and limitations:
   an unencrypted cloud-data restore.
   To use a separate worker, provide source endpoint, bucket, path and credentials explicitly;
   neither a local ClickHouse configuration nor a connection to the source server is required.
-  Without the original disk configuration, leave the source path unset for V5 metadata to
-  copy its full object keys as stored; set the source prefix for older relative-key metadata.
+  Without disk configuration or a recorded source, set the exact disk prefix for relative or
+  mixed keys. Omit the path for full keys alone or when the disk uses the bucket root.
   Source endpoint, bucket and path overrides are applied independently: omitted fields retain the
   values from stored source metadata or disk configuration. An explicitly empty source path selects
-  the bucket root.
+  the bucket root for relative keys and for full keys with a known original prefix.
   A source endpoint from backup metadata must match the configured backup-storage or ClickHouse-disk
   endpoint (ignoring trailing slashes). To copy from another endpoint, set
   `copy.cloud_storage.source.endpoint_url` explicitly in the target configuration.
   Otherwise, copy fails before making requests to the stored endpoint.
   For version-5 metadata containing full object keys, a source path override replaces the original
-  prefix from stored source metadata or disk configuration. Copy fails before writing if that prefix
-  is unknown or a key is outside it. Without a path override, full keys are read as stored.
+  prefix from stored source metadata or disk configuration. If the original prefix is unknown,
+  an explicit path must be nonempty and every full key must start with `<path>/`.
   Restore reads encrypted external objects in the backup bucket with backup-storage credentials.
   Other external reads use the destination disk credentials. To restrict backup-credential reads,
   set `restore.cloud_storage.allowed_backup_prefix` to a nonempty prefix such as `cloud-data/shard1`.
