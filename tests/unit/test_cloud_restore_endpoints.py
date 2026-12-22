@@ -16,12 +16,14 @@ from ch_backup.config import DEFAULT_CONFIG
 from tests.unit.test_ch_backup import _backup_metadata
 
 
-def _restore_disk_config(stored_endpoint: str | None) -> dict:
+def _restore_disk_config(
+    stored_endpoint: str | None, path: str = "copies/backup1"
+) -> dict:
     meta = _backup_metadata(
         cloud_storage_source={
             "endpoint_url": stored_endpoint,
             "bucket": "copied-disk",
-            "path": "copies/backup1",
+            "path": path,
         }
     )
     context = MagicMock()
@@ -68,6 +70,14 @@ def test_restore_rejects_unconfigured_metadata_endpoint(endpoint: str) -> None:
         _restore_disk_config(endpoint)
 
 
+@pytest.mark.parametrize(
+    "path", ["/other", "copies/${storage_configuration.disks.s3.secret_access_key}"]
+)
+def test_restore_rejects_paths_that_change_the_utility_config(path):
+    with pytest.raises(ClickHouseDisksException, match="Invalid S3"):
+        _restore_disk_config("https://configured.example", path)
+
+
 def test_restore_trusts_equivalent_metadata_endpoint() -> None:
     disk = _restore_disk_config("https://CONFIGURED.EXAMPLE:443")
     assert (
@@ -100,8 +110,5 @@ def test_inplace_restore_rejects_external_copy_even_when_endpoints_match() -> No
         "s3": {"endpoint": "https://configured.example/copied-disk/copies/backup1/"}
     }
     disks._backup_layout = MagicMock()
-    with (
-        patch.object(disks, "_register_disk"),
-        pytest.raises(ClickHouseDisksException, match="inplace"),
-    ):
-        disks._create_temporary_disk(meta, "s3")
+    with pytest.raises(ClickHouseDisksException, match="inplace"):
+        disks._create_temporary_disk(meta, "s3", disk_config=disks._disks["s3"])

@@ -30,6 +30,7 @@ from ch_backup.storage import StorageLoader
 from ch_backup.storage.engine import delete_key_batches, get_storage_engine
 from ch_backup.storage.object_copy import (
     CopyEntry,
+    cloud_credentials,
     get_s3_disk_location,
     make_storage_config,
     normalize_s3_endpoint,
@@ -37,6 +38,7 @@ from ch_backup.storage.object_copy import (
     prefixes_overlap,
     s3_origin,
     same_storage,
+    static_credentials,
 )
 
 DEFAULT_DECRYPTED_SUFFIX = "_decrypted"
@@ -57,23 +59,24 @@ def _endpoint_id(endpoint: str | None) -> tuple:
     return s3_origin(url), url.path, url.params, url.query, url.fragment
 
 
-def _external_source_storage(
-    config: Config | dict, disk: dict, endpoint: str, bucket: str, path: str
+def _source_storage(
+    config: Config | dict, disk: dict, auth: dict, location: tuple[str, str, str] | None
 ) -> dict:
+    """Check external locations before applying the source credentials."""
     storage = config["storage"]
     credentials = storage["credentials"]
+    endpoint, bucket, path = location or (
+        credentials["endpoint_url"],
+        credentials["bucket"],
+        None,
+    )
     if bucket != credentials["bucket"] or _endpoint_id(endpoint) != _endpoint_id(
         credentials["endpoint_url"]
     ):
-        return make_storage_config(
-            storage,
-            endpoint,
-            bucket,
-            disk.get("access_key_id"),
-            disk.get("secret_access_key"),
-        )
+        keys = auth or static_credentials(disk)
+        return make_storage_config(storage, endpoint, bucket, **keys)
     allowed = config["restore"]["cloud_storage"].get("allowed_backup_prefix")
-    if allowed is not None:
+    if path is not None and allowed is not None:
         if not isinstance(allowed, str) or not allowed.strip("/"):
             raise ConfigurationError(
                 "allowed_backup_prefix must be a nonempty S3 key prefix"
@@ -83,7 +86,13 @@ def _external_source_storage(
             raise ConfigurationError(
                 f'Encrypted source "{path}" is outside allowed_backup_prefix "{prefix}"'
             )
-    return storage
+    if not auth:
+        return storage
+    source = make_storage_config(
+        storage, credentials["endpoint_url"], credentials["bucket"], **auth
+    )
+    source["proxy_resolver"] = storage["proxy_resolver"]
+    return source
 
 
 # pylint: disable=too-many-locals
@@ -95,6 +104,10 @@ def resolve_restore_decryption_locations(
 ) -> dict[tuple[str, str], DecryptionLocation]:
     """Resolve all owners before staging cleanup can affect another owner's source."""
     locations = {}
+    cloud = config["restore"]["cloud_storage"]
+    encrypted = disks and requested_backup.cloud_storage.data_encryption is not None
+    source_auth = cloud_credentials(cloud.get("source", {})) if encrypted else {}
+    staging_auth = cloud_credentials(cloud["decryption_staging"]) if encrypted else {}
     for owner, disk_name, source_disk, destination_disk in disks:
         logging.info(
             "Preparing cloud restore: backup={}, owner={}, disk={}",
@@ -112,7 +125,7 @@ def resolve_restore_decryption_locations(
             continue
         validate_cloud_storage_data_encryption_config(config, encryption)
         if owner.cloud_storage.data_copied:
-            source_storage = config["storage"]
+            source = None
             source_path = layout.get_cloud_storage_data_path(owner.name, disk_name)
         else:
             source = get_s3_disk_location(source_disk)
@@ -120,15 +133,14 @@ def resolve_restore_decryption_locations(
                 raise ConfigurationError(
                     f'Cannot determine encrypted source of disk "{disk_name}"'
                 )
-            endpoint, bucket, source_path = source
-            source_storage = _external_source_storage(
-                config, source_disk, endpoint, bucket, source_path
-            )
+            source_path = source[2]
+        source_storage = _source_storage(config, source_disk, source_auth, source)
         staging_storage, staging_path = resolve_decryption_staging(
             config,
             source_storage,
             source_path,
             destination_disk,
+            staging_auth,
         )
         locations[owner.name, disk_name] = DecryptionLocation(
             source_storage,
@@ -185,7 +197,7 @@ class CloudStorageDecryption:
     def __init__(self, config: Config | dict, backup_layout: BackupLayout) -> None:
         self._layout = backup_layout
         self._storage_loader = StorageLoader(config)
-        self._staging_prefixes: dict[tuple, tuple[dict, set[str]]] = {}
+        self._staging_prefixes: dict[tuple, dict[str, dict]] = {}
 
     # pylint: disable=too-many-positional-arguments,too-many-locals
     def decrypt(
@@ -215,12 +227,12 @@ class CloudStorageDecryption:
         remote_paths = self._layout.list_restore_metadata_archives(
             backup, disk_name, desired_tables
         )
-        staging = self._staging_prefixes.setdefault(
-            physical_storage_id(staging_storage), (staging_storage, set())
+        prefixes = self._staging_prefixes.setdefault(
+            physical_storage_id(staging_storage), {}
         )
-        if staging_path not in staging[1]:
+        if staging_path not in prefixes:
             self._cleanup_prefix(staging_storage, staging_path)
-            staging[1].add(staging_path)
+            prefixes[staging_path] = staging_storage
 
         entries: dict[str, CopyEntry] = {}
         for remote_path in remote_paths:
@@ -277,8 +289,8 @@ class CloudStorageDecryption:
 
     def cleanup(self) -> None:
         """Remove all plaintext objects under the registered staging prefixes."""
-        for storage, prefixes in self._staging_prefixes.values():
-            for prefix in sorted(prefixes):
+        for prefixes in self._staging_prefixes.values():
+            for prefix, storage in sorted(prefixes.items()):
                 self._cleanup_prefix(storage, prefix)
         self._staging_prefixes.clear()
 
@@ -404,6 +416,7 @@ def resolve_decryption_staging(
     source_storage: dict,
     source_path: str,
     destination_disk: dict,
+    credentials: dict | None = None,
 ) -> tuple[dict, str]:
     """Resolve the staging root before allocating paths for a multi-owner restore."""
     staging_config = config["restore"]["cloud_storage"]["decryption_staging"]
@@ -427,37 +440,20 @@ def resolve_decryption_staging(
         or not bucket
     ):
         raise ConfigurationError("Invalid decryption staging endpoint or bucket")
-    configured_access_key = staging_config.get("access_key_id")
-    configured_secret_key = staging_config.get("secret_access_key")
-    if bool(configured_access_key) != bool(configured_secret_key):
-        raise ConfigurationError(
-            "Decryption staging access_key_id and secret_access_key must be set together"
-        )
+    if credentials is None:
+        credentials = cloud_credentials(staging_config)
     if (
         staging_config.get("endpoint_url") is not None
         or staging_config.get("bucket") is not None
-    ) and not configured_access_key:
+    ) and not credentials:
         raise ConfigurationError(
             "Decryption staging credentials are required when endpoint or bucket is overridden"
         )
-    if configured_access_key:
-        access_key_id = configured_access_key
-        secret_access_key = configured_secret_key
-    else:
-        access_key_id = destination_disk.get("access_key_id")
-        secret_access_key = destination_disk.get("secret_access_key")
-    if bool(access_key_id) != bool(secret_access_key):
-        raise ConfigurationError(
-            "Resolved decryption staging access_key_id and secret_access_key "
-            "must be set together"
-        )
-
     storage = make_storage_config(
         config["storage"],
         endpoint_url,
         bucket,
-        access_key_id,
-        secret_access_key,
+        **(credentials or static_credentials(destination_disk)),
     )
     source_path = _normalize_prefix(source_path)
     configured_path = staging_config.get("path")
