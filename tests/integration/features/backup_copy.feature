@@ -1783,3 +1783,112 @@ Feature: Copy backups to another storage
       | false    | --scope files | cloud-storage-02 |
       | true     |               | cloud-storage-02 |
       | false    |               | ch-backup-copy   |
+
+  @require_version_24.1
+  Scenario: Reuse encrypted parts from a failed copy and a partially deleted owner
+    Given ch-backup configuration on clickhouse01
+    """
+    backup:
+        deduplicate_parts: false
+    """
+    And ch-backup configuration on clickhouse02
+    """
+    storage:
+        credentials:
+            bucket: ch-backup-copy
+    cloud_storage:
+        data_encryption:
+            key: cccccccccccccccccccccccccccccccc
+            chunk_size: 64
+    backup:
+        retain_count: 0
+        retain_time:
+            days: 0
+    """
+    And we have executed queries on clickhouse01
+    """
+    CREATE DATABASE test_db;
+    CREATE TABLE test_db.cloud_test (n UInt32)
+    ENGINE = MergeTree ORDER BY n
+    SETTINGS storage_policy = 's3', min_bytes_for_wide_part = 0, min_rows_for_wide_part = 0;
+    SYSTEM STOP MERGES test_db.cloud_test;
+    INSERT INTO test_db.cloud_test SELECT number FROM numbers(10);
+    INSERT INTO test_db.cloud_test SELECT number + 10 FROM numbers(10);
+    """
+    And we have created clickhouse01 clickhouse backup
+    """
+    name: first
+    """
+    And we have created clickhouse01 clickhouse backup
+    """
+    name: second
+    """
+    And we have created clickhouse01 clickhouse backup
+    """
+    name: third
+    """
+    When we execute command on clickhouse01
+    """
+    cat > /tmp/copy-parts <<'SH'
+    ch-backup -c /etc/yandex/ch-backup/ch-backup.conf copy "$@" \
+        --target-config-parameter storage.credentials.bucket '"ch-backup-copy"' \
+        --target-config-parameter copy.deduplication_age_limit.days 90 \
+        --target-config-parameter copy.cloud_storage.encrypt_data true \
+        --target-config-parameter cloud_storage.data_encryption.key '"cccccccccccccccccccccccccccccccc"' \
+        --target-config-parameter cloud_storage.data_encryption.chunk_size 64 \
+        --target-cloud-storage-bucket cloud-storage-02 --target-cloud-storage-path copies
+    SH
+    sh /tmp/copy-parts first --scope files
+    """
+    And we save and delete the S3 objects of a data part file on clickhouse01
+    """
+    database: test_db
+    table: cloud_test
+    part: all_1_1_0
+    file: n.bin
+    bucket: cloud-storage-01
+    path: data
+    """
+    And we try to execute command on clickhouse01
+    """
+    sh /tmp/copy-parts first --scope cloud_storage --keep-going
+    """
+    Then command exits with code 1
+    When we restore saved S3 objects
+    And we execute command on clickhouse01
+    """
+    sh /tmp/copy-parts second
+    """
+    And we execute command on clickhouse02
+    """
+    ch-backup -c /etc/yandex/ch-backup/ch-backup.conf delete first --delete-cloud-storage-data
+    """
+    Then we got the following backups on clickhouse02
+      | num | name   | state             | data_count | link_count |
+      | 0   | second | created           | 1          | 1          |
+      | 1   | first  | partially_deleted | 1          | 0          |
+    When we execute command on clickhouse01
+    """
+    sh /tmp/copy-parts third
+    """
+    Then s3 bucket cloud-storage-02 contains no objects with prefix "copies/third/"
+    When we execute command on clickhouse02
+    """
+    ch-backup -c /etc/yandex/ch-backup/ch-backup.conf delete second --delete-cloud-storage-data
+    """
+    And we delete all objects in s3 bucket cloud-storage-01
+    And we restore clickhouse backup "third" to clickhouse02
+    And we execute query on clickhouse02
+    """
+    SELECT count(), sum(n) FROM test_db.cloud_test
+    """
+    Then we get response
+    """
+    20	190
+    """
+    When we execute command on clickhouse02
+    """
+    ch-backup -c /etc/yandex/ch-backup/ch-backup.conf purge --delete-cloud-storage-data
+    """
+    Then s3 bucket ch-backup-copy contains 0 objects
+    And s3 bucket cloud-storage-02 contains no objects with prefix "copies/"

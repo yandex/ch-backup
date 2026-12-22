@@ -95,6 +95,8 @@ def _part_key(part: PartMetadata) -> tuple:
 def _local_parts(backup: BackupMetadata) -> PartsByTable:
     """Parse the entire candidate before indexing it or accessing its data objects."""
     parts: PartsByTable = defaultdict(list)
+    if not local_files_published(backup):
+        return parts
     for part in backup.get_parts():
         # Legacy per-file metadata has no individual sizes. Matching file names
         # cannot verify an existing owner, so materialize those parts from source.
@@ -149,7 +151,14 @@ class CopyDeduplication:
         return (
             backup.start_time is not None
             and self.cutoff <= backup.start_time <= self.command_start
-            and local_files_published(backup)
+            and (
+                local_files_published(backup)
+                or (
+                    self._index_cloud_parts is not None
+                    and backup.cloud_part_journal is not None
+                    and backup.can_own_cloud_parts()
+                )
+            )
             and not backup.schema_only
         )
 

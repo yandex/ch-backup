@@ -1,6 +1,7 @@
 """Cloud copies must preserve the representation used by their children."""
 
 import copy
+import gzip
 from concurrent.futures import BrokenExecutor
 from datetime import datetime, timedelta, timezone
 
@@ -11,6 +12,7 @@ from unittest.mock import patch
 import pytest
 
 from ch_backup.backup.copier import BackupCopier, _cloud_part_reuse_key
+from ch_backup.backup.copy_context import JournalWriter
 from ch_backup.backup.layout import BackupLayout
 from ch_backup.backup.metadata import BackupState, CopyScope, CopyScopeStatus
 from ch_backup.encryption import (
@@ -310,6 +312,7 @@ def test_interrupted_copy_cleanup_uses_planned_keys_before_archives_exist():
     writes did not complete.
     """
     ctx = _owner_context()
+    ctx.target_config["copy"]["deduplication_age_limit"] = {"days": 0}
     ctx.target_layout.object_errors["data/xyz/bbb"] = StorageError("interrupted")
     with pytest.raises(StorageError, match="interrupted"):
         ctx.copy(["owner"])
@@ -571,3 +574,165 @@ def test_retry_after_cleanup_location_publication_failure(lost_ack):
     location, keys = manifests[0]
     assert location["path"] == "copies/owner"
     assert set(keys) == {"copies/owner/xyz/aaa", "copies/owner/xyz/bbb"}
+
+
+def _two_part_owner():
+    ctx = _owner_context()
+    owner = ctx.layout.backups["owner"]
+    owner.get_table("db1", "t1").raw_metadata["parts"]["all_2_2_0"] = {
+        **_part(),
+        "disk_name": "s3",
+        "tarball": False,
+    }
+    ctx.layout.cloud_storage_files["ch_backup/owner/disks/s3/db1/t1.tar.gz"].extend(
+        [
+            (
+                "store/abc/uuid/all_2_2_0/data.bin",
+                _object_storage_metadata(("xyz/aaa", 1000)),
+            ),
+            (
+                "store/abc/uuid/all_2_2_0/checksums.txt",
+                _object_storage_metadata(("xyz/ccc", 10)),
+            ),
+        ]
+    )
+    _add_same_source(ctx, "child")
+    return ctx
+
+
+def _interrupted_owner():
+    ctx = _two_part_owner()
+    ctx.target_layout.object_errors["data/xyz/ccc"] = StorageError("interrupted")
+    with pytest.raises(StorageError, match="interrupted"):
+        ctx.copy(["owner"])
+    ctx.target_layout.object_errors.clear()
+    ctx.target_layout.copied.clear()
+    return ctx
+
+
+@pytest.mark.parametrize("resume", [False, True])
+def test_unfinished_owner_only_publishes_complete_parts(resume):
+    ctx = _interrupted_owner()
+    owner = ctx.target_layout.backups["owner"]
+    assert owner.state == BackupState.FAILED
+    ctx.target_layout.backups["owner"] = type(owner).load(owner.dump())
+    ctx.copy(["child"])
+    child = ctx.target_layout.backups["child"]
+    assert child.find_part("db1", "t1", "all_1_1_0").link == "owner"
+    assert child.find_part("db1", "t1", "all_2_2_0").link is None
+    assert "data/xyz/bbb" not in ctx.copied_paths()
+    assert "data/xyz/ccc" in ctx.copied_paths()
+    assert owner.cloud_storage.source is None
+    physical = owner.as_cloud_owner()
+    assert physical.cloud_storage.source["path"] == "copies/owner"
+    assert physical.cloud_storage.data_encryption == child.cloud_storage.data_encryption
+
+    ctx.target_layout.copied.clear()
+    ctx.target_config["copy"]["resume"] = resume
+    ctx.copy(["owner"])
+    assert "data/xyz/aaa" not in ctx.copied_paths()
+    assert ctx.target_layout.backups["owner"].cloud_part_journal is None
+    assert ctx.target_layout.backups["owner"].state == BackupState.CREATED
+    assert (
+        ctx.target_layout.backups["owner"].find_part("db1", "t1", "all_1_1_0").link
+        is None
+    )
+    assert "data/xyz/bbb" not in ctx.copied_paths()
+
+
+def test_retry_cannot_change_published_encryption():
+    ctx = _interrupted_owner()
+    ctx.copy(["child"])
+    ctx.target_config["cloud_storage"]["data_encryption"]["key"] = "b" * 32
+    ctx.target_layout.copied.clear()
+    with pytest.raises(ClickhouseBackupError, match="published cloud"):
+        ctx.copy(["owner"])
+    assert not ctx.target_layout.copied
+
+
+def test_crash_before_scope_completion_leaves_only_flushed_parts():
+    ctx = _two_part_owner()
+    # Bypass the exception handler and its final journal flush.
+    ctx.target_layout.object_errors["data/xyz/ccc"] = SystemExit()
+    with patch(
+        "ch_backup.backup.cloud_part_publication.JournalWriter",
+        side_effect=lambda engine, path: JournalWriter(engine, path, flush_size=1),
+    ):
+        with pytest.raises(SystemExit):
+            ctx.copy(["owner"])
+    owner = ctx.target_layout.backups["owner"]
+    assert owner.state == BackupState.CREATING
+    assert not owner.files_copied()
+    ctx.target_layout.object_errors.clear()
+    ctx.copy(["child"])
+    assert [part.link for part in ctx.target_layout.backups["child"].get_parts()] == [
+        "owner",
+        None,
+    ]
+
+
+def test_missing_commit_cannot_release_an_existing_reference():
+    ctx = _interrupted_owner()
+    ctx.copy(["child"])
+    batch = next(path for path in ctx.dst_objects if "/copy_context/parts/" in path)
+    del ctx.dst_objects[batch]
+    ctx.target_layout.copied.clear()
+    with pytest.raises(ClickhouseBackupError, match="Missing published cloud part"):
+        ctx.copy(["owner"])
+    assert not ctx.target_layout.copied
+
+
+def test_unreadable_part_batch_prevents_reuse_and_owner_overwrite():
+    ctx = _interrupted_owner()
+    batch = next(path for path in ctx.dst_objects if "/copy_context/parts/" in path)
+    FakeEngine(ctx.store, ctx.target_config["storage"]).upload_data(b"broken", batch)
+    ctx.copy(["child"])
+    assert all(not part.link for part in ctx.target_layout.backups["child"].get_parts())
+    ctx.target_layout.copied.clear()
+    with pytest.raises(gzip.BadGzipFile):
+        ctx.copy(["owner"])
+    assert not ctx.target_layout.copied
+
+
+def test_missing_cloud_member_does_not_publish_a_part():
+    ctx = _two_part_owner()
+    del ctx.layout.cloud_storage_files["ch_backup/owner/disks/s3/db1/t1.tar.gz"][1]
+    ctx.target_layout.object_errors["data/xyz/ccc"] = StorageError("interrupted")
+    with pytest.raises(StorageError, match="interrupted"):
+        ctx.copy(["owner"])
+    assert not any("/copy_context/parts/" in path for path in ctx.dst_objects)
+
+
+def test_failed_archive_cannot_publish_cloud_parts():
+    ctx = _two_part_owner()
+    ctx.target_layout.metadata_errors["t1.tar.gz"] = StorageError("no metadata")
+    with pytest.raises(StorageError, match="no metadata"):
+        ctx.copy(["owner"])
+    assert not any("/copy_context/parts/" in path for path in ctx.dst_objects)
+    assert not ctx.store.bucket("disk-copy")
+
+
+def test_keep_going_indexes_committed_parts_in_the_same_run():
+    ctx = _two_part_owner()
+    child = ctx.layout.backups["child"]
+    table = child.get_table("db1", "t1")
+    child.remove_parts(table, [child.find_part("db1", "t1", "all_2_2_0")])
+    del ctx.layout.cloud_storage_files["ch_backup/child/disks/s3/db1/t1.tar.gz"][2:]
+    ctx.target_layout.object_errors["data/xyz/ccc"] = StorageError("interrupted")
+    with pytest.raises(ClickhouseBackupError, match="Copy failed"):
+        ctx.copy(["owner", "child"], keep_going=True)
+    copied = ctx.target_layout.backups["child"]
+    assert copied.state == BackupState.CREATED
+    assert copied.get_parts()[0].link == "owner"
+    assert "copies/child/xyz/bbb" not in ctx.store.bucket("disk-copy")
+    assert "copies/owner/xyz/bbb" in ctx.store.bucket("disk-copy")
+
+
+def test_files_only_retry_after_failure_before_cloud_transfer():
+    ctx = _owner_context()
+    ctx.target_layout.copy_error = StorageError("files unavailable")
+    with pytest.raises(StorageError, match="files unavailable"):
+        ctx.copy(["owner"])
+    ctx.target_layout.copy_error = None
+    ctx.copy(["owner"], scopes=["files"])
+    assert ctx.target_layout.backups["owner"].files_copied()
