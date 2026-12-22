@@ -1752,6 +1752,21 @@ Feature: Copy backups to another storage
         --target-cloud-storage-bucket <payload_bucket> --target-cloud-storage-path export
     """
     And we delete all objects in s3 bucket ch-backup
+    And we execute command on clickhouse02
+    """
+    ch-backup -c /etc/yandex/ch-backup/ch-backup.conf \
+        --config-parameter backup.restore_context_path '"/tmp/export-files.json"' \
+        restore --data --skip-cloud-storage export-next
+    """
+    And we execute query on clickhouse02
+    """
+    SELECT (SELECT sum(n) FROM export_db.local_data), (SELECT count() FROM export_db.cold_data)
+    """
+    Then we get response
+    """
+    13	0
+    """
+    When we drop all databases at clickhouse02
     And we execute command on clickhouse01
     """
     ch-backup -c /etc/yandex/ch-backup/ch-backup.conf \

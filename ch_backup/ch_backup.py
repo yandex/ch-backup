@@ -435,7 +435,9 @@ class ClickhouseBackup:
             self._context.backup_meta = backup
             export = backup.copy_encryption
             if export is not None:
-                if not layout.export_matches_publication(backup, light):
+                if not layout.export_matches_publication(
+                    backup, light, skip_cloud_storage=skip_cloud_storage
+                ):
                     raise ClickhouseBackupError(
                         f"Export of backup {backup_name} is incomplete"
                     )
