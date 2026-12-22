@@ -2990,7 +2990,7 @@ class BackupCopier:
         if not backup.state.has_published_parts or not backup.cloud_storage.source:
             return
         if (
-            backup.copy_scopes
+            backup.has_copy_scopes
             and backup.copy_scopes.get(CopyScope.CLOUD_STORAGE)
             != CopyScopeStatus.COMPLETED
         ):
