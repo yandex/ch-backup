@@ -12,7 +12,7 @@ import pytest
 
 from ch_backup.backup.copier import BackupCopier, _cloud_part_reuse_key
 from ch_backup.backup.layout import BackupLayout
-from ch_backup.backup.metadata import BackupState
+from ch_backup.backup.metadata import BackupState, CopyScope, CopyScopeStatus
 from ch_backup.encryption import (
     build_data_encryption_identity,
 )
@@ -56,7 +56,8 @@ def command_clock(monkeypatch):
         (7, 7, BackupState.CREATED, "owner"),
         (7, 8, BackupState.CREATED, None),
         (7, -1, BackupState.CREATED, None),
-        (7, 1, BackupState.PARTIALLY_DELETED, None),
+        (7, 1, BackupState.PARTIALLY_DELETED, "owner"),
+        (7, 8, BackupState.PARTIALLY_DELETED, None),
     ],
 )
 def test_independent_cloud_owner_window(window, age, state, expected_link):
@@ -79,6 +80,32 @@ def test_independent_cloud_owner_window(window, age, state, expected_link):
     ]
     assert len([read for read in full_reads if read.kwargs.get("allow_pending")]) == 1
     assert len(full_reads) == 1 + int(window > 0 and 0 <= age <= window)
+
+
+@pytest.mark.parametrize("completed", [True, False])
+def test_cloud_copy_after_owner_deletion(completed):
+    ctx = _owner_context()
+    _add_same_source(ctx, "third")
+    ctx.copy(["owner"])
+    if completed:
+        _add_same_source(ctx, "second")
+        ctx.copy(["second"])
+        assert ctx.target_layout.backups["second"].get_parts()[0].link == "owner"
+    owner = ctx.target_layout.backups["owner"]
+    owner.state = BackupState.PARTIALLY_DELETED
+    if not completed:
+        owner.copy_scopes[CopyScope.CLOUD_STORAGE] = CopyScopeStatus.FAILED
+
+    ctx.copy(["third"], scopes=["files"])
+    ctx.target_layout.copied.clear()
+    ctx.copy(["third"], scopes=["cloud_storage"])
+    assert ctx.target_layout.backups["third"].get_parts()[0].link == (
+        "owner" if completed else None
+    )
+    transferred = any(
+        entry.dst_path.startswith("copies/third/") for entry in ctx.target_layout.copied
+    )
+    assert transferred == (not completed)
 
 
 @pytest.mark.parametrize("window", [0, 1])

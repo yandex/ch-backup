@@ -2987,7 +2987,13 @@ class BackupCopier:
         return filename, objects
 
     def _remember_cloud_storage_parts(self, backup: BackupMetadata) -> None:
-        if backup.state != BackupState.CREATED or not backup.cloud_storage.source:
+        if not backup.state.has_published_parts or not backup.cloud_storage.source:
+            return
+        if (
+            backup.copy_scopes
+            and backup.copy_scopes.get(CopyScope.CLOUD_STORAGE)
+            != CopyScopeStatus.COMPLETED
+        ):
             return
         storage, prefix = self._get_target_cloud_storage()
         source = backup.cloud_storage.source

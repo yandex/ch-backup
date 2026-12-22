@@ -4510,7 +4510,7 @@ def test_cloud_copy_reuses_only_complete_owning_parts(
     assert ctx.copy(["child"]) == (["child"], [])
 
     copied_part = ctx.target_layout.backups["child"].get_parts()[0]
-    if state != BackupState.CREATED or difference:
+    if state not in (BackupState.CREATED, BackupState.PARTIALLY_DELETED) or difference:
         assert copied_part.link is None
         assert any(
             e.dst_path == "copies/child/xyz/data" for e in ctx.target_layout.copied
