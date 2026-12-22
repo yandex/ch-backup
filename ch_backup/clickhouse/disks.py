@@ -7,6 +7,7 @@ Clickhouse-disks controls temporary cloud storage disks management.
 import copy
 import hashlib
 import os
+import re
 import shlex
 import shutil
 from collections import defaultdict
@@ -14,6 +15,7 @@ from contextlib import ExitStack
 from functools import partial
 from pathlib import Path
 from subprocess import PIPE, Popen
+from tempfile import mkdtemp
 from types import TracebackType
 from typing import Any, Callable, Iterator, Literal, Sequence
 from urllib.parse import ParseResult, urlparse
@@ -35,6 +37,7 @@ from ch_backup.backup.metadata import (
 )
 from ch_backup.backup.metadata.cloud_storage_metadata import CloudStorageBackup
 from ch_backup.backup.metadata.table_metadata import TableMetadata
+from ch_backup.backup.restore_context import PartState, RestoreContext
 from ch_backup.clickhouse.config import ClickhouseConfig
 from ch_backup.clickhouse.control import ClickhouseCTL
 from ch_backup.clickhouse.models import Disk, FrozenPart, Table
@@ -54,7 +57,6 @@ from ch_backup.storage.object_copy import (
 from ch_backup.util import (
     is_equal_s3_endpoints,
     s3_uri_from_path_style_to_virtual_hosted,
-    temp_directory,
 )
 
 
@@ -68,6 +70,7 @@ class ClickHouseDisksException(RuntimeError):
 
 CH_DISK_CONFIG_PATH = "/dev/stdin"
 CH_DISK_HISTORY_FILE_PATH = "/tmp/.disks-file-history"
+SSE_C_KEY = "server_side_encryption_customer_key_base64"
 CH_OBJECT_STORAGE_REQUEST_TIMEOUT_MS = 1 * 60 * 60 * 1000
 CH_DISKS_S3_RETRY_MIN_VERSION = "25.9"
 CH_DISKS_S3_RETRY_CONFIG_KEYS = (
@@ -195,7 +198,8 @@ class ClickHouseDiskManager:
 
         root = os.path.abspath(self._config["clickhouse"]["tmp_path"])
         os.makedirs(root, exist_ok=True)
-        path = self._metadata.enter_context(temp_directory(root, "disks"))
+        path = mkdtemp(prefix="disks_tmp_", dir=root)
+        self._metadata.callback(shutil.rmtree, path)
         temporary = Disk(name, os.path.join(path, ""), "s3")
         self._ch_availible_disks[name] = temporary
         config.pop("send_metadata", None)
@@ -206,8 +210,16 @@ class ClickHouseDiskManager:
     def _cleanup(
         self, exc_type: type[BaseException] | None, value: BaseException | None
     ) -> bool:
-        """Keep local metadata on failure, including when a transfer is still running."""
-        return self._metadata.__exit__(exc_type, value, None)
+        """Drain outstanding transfers before removing their local metadata."""
+        try:
+            if exc_type is not None:
+                self._backup_layout.wait(keep_going=True)
+            return self._metadata.__exit__(exc_type, value, None)
+        except BaseException:
+            if exc_type is None:
+                raise
+            logging.exception("Failed to clean up temporary disk metadata")
+            return False
 
 
 # pylint: disable=too-many-instance-attributes
@@ -452,7 +464,8 @@ class ClickHouseTemporaryDisks(ClickHouseDiskManager):
             disk_config = {
                 key: value
                 for key, value in disk_config.items()
-                if key in (*BACKUP_DISK_CONFIG_KEYS, "endpoint", "proxy", "region")
+                if key
+                in (*BACKUP_DISK_CONFIG_KEYS, "endpoint", "proxy", "region", SSE_C_KEY)
             }
             settings = auth.get("aws_config")
             if not settings:
@@ -632,6 +645,18 @@ class ClickHouseTemporaryDisks(ClickHouseDiskManager):
             source_path,
             "",
         )
+        sse_key = disk_config.pop(SSE_C_KEY, None)
+        if sse_key and not recorded_location:
+            src = get_s3_disk_location(disk_config)
+            dst = get_s3_disk_location(self._disks[disk_name])
+            if (
+                src
+                and dst
+                and src[1]
+                and src[1] == dst[1]
+                and s3_origin(urlparse(src[0])) == s3_origin(urlparse(dst[0]))
+            ):
+                disk_config[SSE_C_KEY] = sse_key
         return disk_config
 
     # pylint: disable=too-many-positional-arguments
@@ -642,6 +667,7 @@ class ClickHouseTemporaryDisks(ClickHouseDiskManager):
         max_proccesses_count: int,
         keep_going: bool,
         part_callback: Callable,
+        restore_context: RestoreContext,
         on_error: Callable[[PartMetadata, BaseException], None] | None = None,
     ) -> None:
         """
@@ -651,34 +677,55 @@ class ClickHouseTemporaryDisks(ClickHouseDiskManager):
         Spawns no more than max_processes_count of clickhouse-disks subproceses to copy part from tmp disk.
         """
 
+        prepared_parts = []
+        for table, part in parts_to_copy:
+            try:
+                copy_command = self._prepare_copy_command(
+                    backup_meta, table, part, restore_context
+                )
+                prepared_parts.append((part, copy_command))
+            except Exception as error:
+                if on_error:
+                    on_error(part, error)
+                if keep_going:
+                    continue
+                raise
+
+        if not prepared_parts:
+            return
+        # All destinations are clean. Save COPYING for the entire batch
+        # before any worker can create objects, including partial copies.
+        restore_context.dump_state()
+
         if max_proccesses_count > 1 and not self._ch_ctl.ch_version_ge("23.3"):
             logging.warning(
                 "It is unsafe to use cloud_storage_restore_workers > 1 with clickhouse version < 23.3"
                 f"(cloud_storage_restore_workers: {max_proccesses_count}, ch_version: {self._ch_ctl.get_version()}"
             )
         with ThreadExecPool(max_proccesses_count) as executor:
-            for part in parts_to_copy:
+            for part, copy_command in prepared_parts:
                 try:
                     executor.submit(
-                        f"Restore of part {part[1].name}",
-                        self._run_copy_command,
-                        backup_meta,
-                        part[0],
-                        part[1],
-                        callback=partial(part_callback, part[1]),
-                        on_error=partial(on_error, part[1]) if on_error else None,
+                        f"Restore of part {part.name}",
+                        copy_command,
+                        callback=partial(part_callback, part),
+                        on_error=partial(on_error, part) if on_error else None,
                     )
                 except Exception as error:
                     if on_error:
-                        on_error(part[1], error)
+                        on_error(part, error)
                     raise
             executor.wait_all(keep_going)
 
-    def _run_copy_command(
-        self, backup_meta: BackupMetadata, table: Table, part: PartMetadata
-    ) -> None:
+    def _prepare_copy_command(
+        self,
+        backup_meta: BackupMetadata,
+        table: Table,
+        part: PartMetadata,
+        restore_context: RestoreContext,
+    ) -> Callable[[], None]:
         """
-        Copy data from temporary cloud storage disk to actual.
+        Clean an incomplete destination and prepare its copy command.
         """
         stored_part = part.resolve_stored_reference(backup_meta.name)
 
@@ -703,42 +750,41 @@ class ClickHouseTemporaryDisks(ClickHouseDiskManager):
                     stored_part.name,
                     "",
                 )
-                args = (
+                self._prepare_part_copy(
+                    target_disk,
+                    target_part_path,
+                    routine_tag,
+                    remove_objects=restore_context.owns_cloud_part(part),
+                )
+                database_name, table_name, part_name = part.logical_identity
+                # pylint: disable=protected-access
+                restore_context._databases[database_name][table_name][
+                    part_name
+                ] = PartState.COPYING
+                return partial(
+                    self._copy_dir,
                     source_disk.name,
                     source_path,
                     target_disk.name,
                     target_path,
                     routine_tag,
                 )
-                config_xml = (
-                    None
-                    if self._use_local_copy
-                    else self._disk_config(source_disk.name, target_disk.name)
-                )
-                self._prepare_part_copy(target_disk, target_part_path, routine_tag)
-                if config_xml is None:
-                    self._os_copy(*args)
-                else:
-                    _ch_disks_copy(self._ch_ctl, *args, config_xml)
-                return
 
         raise RuntimeError(
             f'Disk "{target_disk.name}" path not found for table `{table.database}`.`{table.name}`'
         )
 
-    def _prepare_part_copy(self, disk: Disk, path: str, routine_tag: str) -> None:
+    def _prepare_part_copy(
+        self, disk: Disk, path: str, routine_tag: str, *, remove_objects: bool
+    ) -> None:
         full_path = Path(disk.path) / path
-        mode_file = full_path.with_name(f".{full_path.name}.ch-backup-copy-mode")
-        previous_mode = None
-        if mode_file.exists():
-            previous_mode = mode_file.read_text(encoding="utf-8")
 
         if full_path.exists():
             # The directory may come from an earlier inplace restore, even if
             # this invocation copies objects. Only a recorded object copy owns
             # its S3 objects; unknown/legacy directories get metadata-only cleanup.
             logging.info("Removing incomplete part {} from disk {}", path, disk.name)
-            if previous_mode == "copy":
+            if remove_objects:
                 _ch_disks_remove(
                     self._ch_ctl,
                     disk.name,
@@ -748,26 +794,29 @@ class ClickHouseTemporaryDisks(ClickHouseDiskManager):
                 )
             else:
                 shutil.rmtree(full_path)
+        full_path.parent.mkdir(parents=True, exist_ok=True)
 
-        mode_file.parent.mkdir(parents=True, exist_ok=True)
-        # ATTACH can fail after copying succeeds. Keep ownership until ATTACH
-        # succeeds so a retry can remove copied objects, not just their metadata.
-        mode_file.write_text(
-            "inplace" if self._use_local_copy else "copy", encoding="utf-8"
-        )
-
-    def remove_part_copy_marker(self, table: Table, part: PartMetadata) -> None:
-        """Forget ownership after ATTACH so later detached parts cannot inherit it."""
-        part_name = (
-            part.name
-            if self._ch_ctl.ch_version_ge("23.7")
-            else part.deduplicated_part_name
-        )
-        full_path = Path(
-            self._ch_ctl.get_detached_part_path(table, part.disk_name, part_name)
-        )
-        mode_file = full_path.with_name(f".{full_path.name}.ch-backup-copy-mode")
-        mode_file.unlink(missing_ok=True)
+    # pylint: disable=too-many-positional-arguments
+    def _copy_dir(
+        self,
+        from_disk: str,
+        from_path: str,
+        to_disk: str,
+        to_path: str,
+        routine_tag: str,
+    ) -> None:
+        if self._use_local_copy:
+            self._os_copy(from_disk, from_path, to_disk, to_path, routine_tag)
+        else:
+            _ch_disks_copy(
+                self._ch_ctl,
+                from_disk,
+                from_path,
+                to_disk,
+                to_path,
+                routine_tag,
+                self._disk_config(from_disk, to_disk),
+            )
 
     # pylint: disable=too-many-positional-arguments
     def _os_copy(
@@ -801,15 +850,19 @@ class ClickHouseBackupDisks(ClickHouseDiskManager):
     def __enter__(self) -> "ClickHouseBackupDisks":
         self._backup_layout.write_legacy_cloud_owner(self._backup_meta.name)
         self._read_configured_disks()
-        self._backup_disks = {
-            disk.name: self._temporary_disk(
-                disk.name,
-                _get_backup_disk_name(disk.name),
-                self._backup_disk_config(self._backup_meta.name, disk.name),
-            )
-            for disk in list(self._ch_availible_disks.values())
-            if disk.keeps_object_metadata and disk.name in self._disks
-        }
+        try:
+            self._backup_disks = {
+                disk.name: self._temporary_disk(
+                    disk.name,
+                    _get_backup_disk_name(disk.name),
+                    self._backup_disk_config(self._backup_meta.name, disk.name),
+                )
+                for disk in list(self._ch_availible_disks.values())
+                if disk.keeps_object_metadata and disk.name in self._disks
+            }
+        except BaseException:
+            self._metadata.close()
+            raise
         return self
 
     def __exit__(
@@ -1101,13 +1154,23 @@ def _exec(
 
     with proc:
         stdout, stderr = proc.communicate(config_xml)
+        errors = []
         if config_xml is not None:
             if proc.returncode or stderr.strip():
+                if match := re.search(
+                    rb"(?m)^(?:Error: )?(Code: [0-9]{1,6})\b", stderr
+                ):
+                    errors.append(match[1].decode("ascii"))
+                if match := re.search(
+                    rb"\b(?:AccessDenied|NoSuchKey|NoSuchBucket|InvalidAccessKeyId|"
+                    rb"SignatureDoesNotMatch|ExpiredToken|InvalidToken)\b",
+                    stderr,
+                ):
+                    errors.append(match[0].decode("ascii"))
                 raise ClickHouseDisksException(
-                    f"{exe} call failed with exitcode: {proc.returncode}, command: {command}, tag: {routine_tag}"
+                    f"{exe} call failed with exitcode: {proc.returncode}, command: {command}, tag: {routine_tag}, errors: {errors}"
                 )
             return []
-        errors = []
         for line in stderr.splitlines():
             message = line.decode("utf-8").strip()
             proc_logger.info(message)

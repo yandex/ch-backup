@@ -544,6 +544,23 @@ class ClickhouseBackup:
             else:
                 logging.debug("Picking all tables from backup.")
 
+            cloud = self._context.backup_meta.cloud_storage
+            if sources.data and not skip_cloud_storage and cloud.enabled:
+                selected = tables or [
+                    table
+                    for db in databases
+                    for table in self._context.backup_meta.get_tables(db)
+                ]
+                if any(
+                    part.disk_name in cloud.disks
+                    for table in selected
+                    for part in table.get_parts()
+                ):
+                    self._context.restore_context.set_cloud_restore_mode(
+                        self._context.config_root["restore"][
+                            "use_inplace_cloud_restore"
+                        ]
+                    )
             self._check_zookeeper_for_restore(sources, databases, tables)
             self._restore(
                 sources=sources,

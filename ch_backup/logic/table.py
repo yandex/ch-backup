@@ -1867,15 +1867,23 @@ class TableBackup(BackupManager):
                     )
                     attach_parts.append(part)
 
-                def download_failed(part: PartMetadata, error: BaseException) -> None:
+                def part_failed(part: PartMetadata, error: BaseException) -> None:
                     if (
                         not isinstance(error, Exception)
                         or part.logical_identity in failed_part_identities
                     ):
                         return
                     failed_part_identities.add(part.logical_identity)
+                    # Preserve ownership of incomplete cloud copies for cleanup
+                    # on retry. Local and unknown parts remain INVALID.
+                    state = (
+                        PartState.COPYING
+                        if part.disk_name in context.backup_meta.cloud_storage.disks
+                        and context.restore_context.owns_cloud_part(part)
+                        else PartState.INVALID
+                    )
+                    context.restore_context.change_part_state(state, part)
                     context.restore_context.add_failed_part(part, error)
-                    context.restore_context.change_part_state(PartState.INVALID, part)
                     logging.warning(
                         'Restoring part {} of "{}"."{}" from backup {} failed: {}',
                         part.name,
@@ -1891,7 +1899,7 @@ class TableBackup(BackupManager):
                     context.backup_meta,
                     keep_going=keep_going,
                     on_success=downloaded,
-                    on_error=download_failed,
+                    on_error=part_failed,
                 )
                 for data_path, disk in table.paths_with_disks:
                     if disk.type == "local":
@@ -1907,10 +1915,6 @@ class TableBackup(BackupManager):
                     )
                 for part in parts:
                     if context.restore_context.part_restored(part):
-                        if part.disk_name in context.backup_meta.cloud_storage.disks:
-                            # Retry marker cleanup if the previous invocation stopped
-                            # after persisting RESTORED but before removing the marker.
-                            disks.remove_part_copy_marker(table, part)
                         logging.debug(
                             f"{table.database}.{table.name} part {part.name} already restored, skipping it"
                         )
@@ -1948,7 +1952,7 @@ class TableBackup(BackupManager):
                             )
                             local_parts.download(part, fs_part_path)
                     except Exception as error:
-                        download_failed(part, error)
+                        part_failed(part, error)
                         if not keep_going or is_broken_executor(error):
                             raise
 
@@ -1960,7 +1964,8 @@ class TableBackup(BackupManager):
                     ],
                     keep_going,
                     part_callback=downloaded,
-                    on_error=download_failed,
+                    on_error=part_failed,
+                    restore_context=context.restore_context,
                 )
 
                 local_parts.wait()
@@ -1980,27 +1985,12 @@ class TableBackup(BackupManager):
                     )
                     try:
                         context.ch_ctl.attach_part(table, part.name)
-                    except Exception as e:
-                        logging.warning(
-                            'Attaching "{}.{}" part {} failed: {}',
-                            table.database,
-                            table.name,
-                            part.name,
-                            repr(e),
-                        )
-                        context.restore_context.add_failed_part(part, e)
-                        # if part failed to attach due to corrupted data during download
-                        context.restore_context.change_part_state(
-                            PartState.INVALID, part
-                        )
+                    except Exception as error:
+                        part_failed(part, error)
                     else:
                         context.restore_context.change_part_state(
                             PartState.RESTORED, part
                         )
-                        if part.disk_name in context.backup_meta.cloud_storage.disks:
-                            # A marker cleanup failure must not mark an attached part
-                            # INVALID and cause it to be copied again.
-                            disks.remove_part_copy_marker(table, part)
             finally:
                 context.restore_context.dump_state()
 
