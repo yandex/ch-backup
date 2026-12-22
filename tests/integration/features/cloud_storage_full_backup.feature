@@ -283,7 +283,7 @@ Feature: Full backup of cloud storage data
     ENGINE = MergeTree()
     PARTITION BY CounterID
     ORDER BY UserID
-    SETTINGS storage_policy = 's3';
+    SETTINGS storage_policy = 's3', min_bytes_for_full_part_storage = 0;
 
     INSERT INTO test_db.table_s3 SELECT 0, number, repeat('a', 256) FROM system.numbers LIMIT 1000;
     INSERT INTO test_db.table_s3 SELECT 1, number, repeat('b', 256) FROM system.numbers LIMIT 1000;
@@ -325,7 +325,7 @@ Feature: Full backup of cloud storage data
     ENGINE = MergeTree()
     PARTITION BY CounterID
     ORDER BY UserID
-    SETTINGS storage_policy = 's3';
+    SETTINGS storage_policy = 's3', min_bytes_for_full_part_storage = 0;
 
     INSERT INTO test_db.table_s3 SELECT 0, number, repeat('a', 256) FROM system.numbers LIMIT 1000;
     INSERT INTO test_db.table_s3 SELECT 1, number, repeat('b', 256) FROM system.numbers LIMIT 1000;
@@ -415,7 +415,7 @@ Feature: Full backup of cloud storage data
     ENGINE = MergeTree()
     PARTITION BY CounterID
     ORDER BY UserID
-    SETTINGS storage_policy = 's3';
+    SETTINGS storage_policy = 's3', min_bytes_for_full_part_storage = 0;
 
     INSERT INTO test_db.table_s3 SELECT 0, number, repeat('a', 256) FROM system.numbers LIMIT 1000;
     INSERT INTO test_db.table_s3 SELECT 1, number, repeat('b', 256) FROM system.numbers LIMIT 1000;
@@ -490,7 +490,7 @@ Feature: Full backup of cloud storage data
     ENGINE = MergeTree()
     PARTITION BY CounterID
     ORDER BY UserID
-    SETTINGS storage_policy = 's3';
+    SETTINGS storage_policy = 's3', min_bytes_for_full_part_storage = 0;
 
     INSERT INTO test_db.table_s3 SELECT 0, number, repeat('a', 256) FROM system.numbers LIMIT 1000;
     INSERT INTO test_db.table_s3 SELECT 1, number, repeat('b', 256) FROM system.numbers LIMIT 1000;

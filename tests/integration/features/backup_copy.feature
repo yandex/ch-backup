@@ -33,7 +33,7 @@ Feature: Copy backups to another storage
     CREATE DATABASE test_db;
     CREATE TABLE test_db.cloud_test (n UInt32)
     ENGINE = MergeTree ORDER BY n
-    SETTINGS storage_policy = 's3', min_bytes_for_wide_part = 0, min_rows_for_wide_part = 0;
+    SETTINGS storage_policy = 's3', min_bytes_for_wide_part = 0, min_rows_for_wide_part = 0, min_bytes_for_full_part_storage = 0;
     INSERT INTO test_db.cloud_test SELECT number FROM numbers(20);
     """
     And we have created clickhouse01 clickhouse backup
@@ -1312,7 +1312,7 @@ Feature: Copy backups to another storage
     CREATE DATABASE test_db;
     CREATE TABLE test_db.table_s3 (partition_id UInt32, n UInt32)
     ENGINE = MergeTree() PARTITION BY partition_id ORDER BY n
-    SETTINGS storage_policy = 's3';
+    SETTINGS storage_policy = 's3', min_bytes_for_full_part_storage = 0;
     INSERT INTO test_db.table_s3 SELECT 0, number FROM numbers(10);
     """
     And we have created clickhouse01 clickhouse backup
@@ -1427,7 +1427,7 @@ Feature: Copy backups to another storage
     CREATE DATABASE test_db;
     CREATE TABLE test_db.table_s3 (p UInt32, n UInt32)
     ENGINE = MergeTree() PARTITION BY p ORDER BY n
-    SETTINGS storage_policy = 's3';
+    SETTINGS storage_policy = 's3', min_bytes_for_full_part_storage = 0;
     INSERT INTO test_db.table_s3 SELECT 0, number FROM numbers(10);
     INSERT INTO test_db.table_s3 SELECT 1, number FROM numbers(10);
     """
@@ -1530,7 +1530,7 @@ Feature: Copy backups to another storage
     CREATE DATABASE test_db;
     CREATE TABLE test_db.table_s3 (p UInt32, n UInt32)
     ENGINE = MergeTree() PARTITION BY p ORDER BY n
-    SETTINGS storage_policy = 's3';
+    SETTINGS storage_policy = 's3', min_bytes_for_full_part_storage = 0;
     INSERT INTO test_db.table_s3 SELECT 0, number FROM numbers(10);
     INSERT INTO test_db.table_s3 SELECT 1, number FROM numbers(10);
     """
@@ -1643,7 +1643,7 @@ Feature: Copy backups to another storage
     CREATE DATABASE test_db;
     CREATE TABLE test_db.cloud_test (n UInt32)
     ENGINE = MergeTree ORDER BY n
-    SETTINGS storage_policy = 's3', min_bytes_for_wide_part = 0, min_rows_for_wide_part = 0;
+    SETTINGS storage_policy = 's3', min_bytes_for_wide_part = 0, min_rows_for_wide_part = 0, min_bytes_for_full_part_storage = 0;
     INSERT INTO test_db.cloud_test SELECT number FROM numbers(20);
     """
     And we have created clickhouse01 clickhouse backup

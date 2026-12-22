@@ -116,7 +116,9 @@ class WorkloadEntitiesBackup(BackupManager):
             )
             return
 
-        we_list = context.backup_meta.get_workload_entities()
+        we_list = [
+            name for name in context.backup_meta.get_workload_entities() if name != ""
+        ]
         if not we_list:
             return
 

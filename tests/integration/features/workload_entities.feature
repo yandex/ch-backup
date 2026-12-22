@@ -147,7 +147,7 @@ Feature: Workload entities (WORKLOADs and RESOURCEs) support
     """
     When we execute query on clickhouse02
     """
-    SELECT create_query FROM system.workloads ORDER BY name;
+    SELECT create_query FROM system.workloads WHERE name != '' ORDER BY name;
     """
     Then we get response
     """
@@ -172,7 +172,7 @@ Feature: Workload entities (WORKLOADs and RESOURCEs) support
     And we restore clickhouse backup #0 to clickhouse02
     And we execute query on clickhouse02
     """
-    SELECT create_query FROM system.workloads ORDER BY name;
+    SELECT create_query FROM system.workloads WHERE name != '' ORDER BY name;
     """
     Then we get response
     """
@@ -194,7 +194,7 @@ Feature: Workload entities (WORKLOADs and RESOURCEs) support
     And we restore clickhouse backup #0 to clickhouse02
     And we execute query on clickhouse02
     """
-    SELECT create_query FROM system.workloads ORDER BY name;
+    SELECT create_query FROM system.workloads WHERE name != '' ORDER BY name;
     """
     Then we get response
     """
@@ -218,7 +218,7 @@ Feature: Workload entities (WORKLOADs and RESOURCEs) support
     And we restore clickhouse backup #0 to clickhouse02
     And we execute query on clickhouse02
     """
-    SELECT create_query FROM system.workloads ORDER BY name;
+    SELECT create_query FROM system.workloads WHERE name != '' ORDER BY name;
     """
     Then we get response
     """

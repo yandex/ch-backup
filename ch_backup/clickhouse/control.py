@@ -562,9 +562,9 @@ ACCESS_ENTITY_TABLES = {
 GET_WORKLOAD_ENTITIES_QUERY_SQL = strip_query(
     f"""
     SELECT name, type, create_query FROM (
-        SELECT name, '{WorkloadEntityType.WORKLOAD.value}' AS type, create_query FROM system.workloads
+        SELECT name, '{WorkloadEntityType.WORKLOAD.value}' AS type, create_query FROM system.workloads {{condition}}
         UNION ALL
-        SELECT name, '{WorkloadEntityType.RESOURCE.value}' AS type, create_query FROM system.resources
+        SELECT name, '{WorkloadEntityType.RESOURCE.value}' AS type, create_query FROM system.resources {{condition}}
     )
     ORDER BY name
     FORMAT JSON
@@ -1697,7 +1697,9 @@ class ClickhouseCTL:
                         part_path, rel_paths, fail_on_unparsable_metadata
                     )
                 else:
-                    checksum = _get_part_checksum(part_path)
+                    checksum = _get_part_checksum(
+                        part_path, rel_paths if disk.keeps_object_metadata else ()
+                    )
                     abs_paths = [Path(part_path) / file for file in rel_paths]
                     size = calc_aligned_files_size(abs_paths, alignment=BLOCKSIZE)
             except Exception as e:
@@ -1871,7 +1873,10 @@ class ClickhouseCTL:
         """
         Get workload entity names, types and live create queries from system tables.
         """
-        resp = self._ch_client.query(GET_WORKLOAD_ENTITIES_QUERY_SQL)
+        condition = "WHERE source != 'implicit'" if self.ch_version_ge("26.12") else ""
+        resp = self._ch_client.query(
+            GET_WORKLOAD_ENTITIES_QUERY_SQL.format(condition=condition)
+        )
         return {
             row["name"]: (WorkloadEntityType(row["type"]), row["create_query"])
             for row in resp.get("data", [])
@@ -2171,11 +2176,12 @@ class ClickhouseCTL:
         )
 
 
-def _get_part_checksum(part_path: str) -> str:
-    """
-    Calculate checksum of a part stored on a local disk.
-    """
-    with open(os.path.join(part_path, "checksums.txt"), "rb") as f:
+def _get_part_checksum(part_path: str, metadata_files: Sequence[str] = ()) -> str:
+    """Hash checksums.txt or the local S3 metadata for a packed part."""
+    name = "checksums.txt"
+    if "data.packed" in metadata_files and name not in metadata_files:
+        name = "data.packed"
+    with open(os.path.join(part_path, name), "rb") as f:
         return md5(f.read()).hexdigest()  # nosec
 
 
@@ -2254,7 +2260,7 @@ def _get_cloud_part_checksum_and_size(
         )
         abs_paths = [Path(part_path) / rel_path for rel_path in rel_paths]
         return (
-            _get_part_checksum(part_path),
+            _get_part_checksum(part_path, rel_paths),
             calc_aligned_files_size(abs_paths, alignment=BLOCKSIZE),
         )
 

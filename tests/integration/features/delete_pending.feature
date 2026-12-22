@@ -18,12 +18,18 @@ Feature: Retry deletion of backups without readable manifests
     """
 
   Scenario Outline: Keep linked data until its last dependent backup disappears
-    Given we have executed queries on clickhouse01
+    Given we execute query on clickhouse01
     """
     CREATE DATABASE test_db;
+    """
+    And we execute query on clickhouse01
+    """
     CREATE TABLE test_db.pending_data (id UInt32)
     ENGINE = MergeTree() PARTITION BY id ORDER BY id
-    SETTINGS storage_policy = '<policy>';
+    SETTINGS storage_policy = '<policy>'{% if ch_version_ge('26.12') %}, min_bytes_for_full_part_storage = 0{% endif %};
+    """
+    And we execute query on clickhouse01
+    """
     INSERT INTO test_db.pending_data VALUES (1), (2);
     """
     And we have created clickhouse01 clickhouse backup
