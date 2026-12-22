@@ -133,6 +133,7 @@ class BackupMetadata:
         self.copy_encryption: dict[str, Any] | None = None
         self.local_data_encryption: dict | None = None
         self.copy_scopes: dict[CopyScope, CopyScopeStatus] = {}
+        self._stored_copy_scopes: dict | None = None
         self.copy_updated_at: datetime | None = None
         self._skipped_data_counts = (0, 0)
 
@@ -209,6 +210,11 @@ class BackupMetadata:
                 f"and full ({full.state}) metadata"
             )
 
+    @property
+    def has_copy_scopes(self) -> bool:
+        """Only legacy metadata omits scopes. Newer statuses may all be unknown."""
+        return bool(self.copy_scopes) or self._stored_copy_scopes is not None
+
     def files_copied(self) -> bool:
         """Check whether an unfinished copy has completed its files scope."""
         return (
@@ -224,7 +230,7 @@ class BackupMetadata:
                 or self.state == BackupState.PARTIALLY_DELETED
             ) and not self.cloud_part_journal.get("deleting")
         return self.state.has_published_parts and (
-            not self.copy_scopes
+            not self.has_copy_scopes
             or self.copy_scopes.get(CopyScope.CLOUD_STORAGE)
             == CopyScopeStatus.COMPLETED
         )
@@ -255,13 +261,17 @@ class BackupMetadata:
             meta["copied_from"] = self.copied_from
         if self.local_data_encryption is not None and self.copy_encryption is None:
             meta["local_data_encryption"] = self.local_data_encryption
-        if self.copy_scopes or self.copy_updated_at or self.copy_encryption is not None:
-            meta["copy"] = {
-                "scopes": {
+        if (
+            self.has_copy_scopes
+            or self.copy_updated_at
+            or self.copy_encryption is not None
+        ):
+            meta["copy"] = {}
+            if self.has_copy_scopes:
+                meta["copy"]["scopes"] = {
                     scope.value: status.value
                     for scope, status in self.copy_scopes.items()
-                }
-            }
+                } or self._stored_copy_scopes
             if self.copy_encryption is not None:
                 meta["copy"]["encryption"] = self.copy_encryption
                 meta["copy"]["reencrypted"] = self.copy_reencrypted
@@ -484,6 +494,7 @@ class BackupMetadata:
             backup.copied_from = meta.get("copied_from")
             backup.copy_scopes = {}
             copy_meta = meta.get("copy") or {}
+            backup._stored_copy_scopes = copy_meta.get("scopes")
             backup.copy_encryption = copy_meta.get("encryption")
             backup.local_data_encryption = read_local_data_encryption(
                 backup.copy_encryption.get("target")
@@ -502,7 +513,7 @@ class BackupMetadata:
             for scope in CopyScope:
                 with suppress(ValueError):
                     backup.copy_scopes[scope] = CopyScopeStatus(
-                        (copy_meta.get("scopes") or {}).get(scope.value)
+                        (backup._stored_copy_scopes or {}).get(scope.value)
                     )
             backup.copy_updated_at = cls._load_time(
                 copy_meta, "updated_at", backup.time_format

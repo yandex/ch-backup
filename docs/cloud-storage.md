@@ -33,8 +33,11 @@ Once both scopes complete, the normal full manifest supersedes the part journal.
 Copy can skip transferring a part if the destination already has the same source
 objects in a form that restore can read. To discover a new owner, copy uses the same
 `copy.deduplication_age_limit` as the files scope. Zero disables discovery. A positive
-window admits published parts by the physical owner’s original start time. It never extends
-an owner’s eligibility because a newer backup refers to it. A freeze or a mutation can change part
+window includes completed copies, surviving parts of partially deleted copies
+and parts published by unfinished copies. When the manifest records copy scopes,
+reuse requires a completed cloud scope or a durable record for the specific part.
+The window starts at the physical owner’s original start time. A newer reference
+does not extend it. A freeze or a mutation can change part
 metadata while leaving those objects unchanged. A fingerprint identifies the original
 object references, including their storage namespace: equal suffixes in different
 buckets or prefixes are not equal sources. Each file contributes the SHA-256 of its name and ordered

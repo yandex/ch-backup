@@ -110,6 +110,28 @@ def test_cloud_copy_after_owner_deletion(completed):
     assert transferred == (not completed)
 
 
+@pytest.mark.parametrize(
+    "scopes,expected",
+    [(None, "owner"), ({}, None), ({"cloud_storage": "future"}, None)],
+)
+def test_partial_owner_distinguishes_legacy_and_unrecognized_scopes(scopes, expected):
+    ctx = _owner_context()
+    _add_same_source(ctx, "child")
+    ctx.copy(["owner"])
+    owner = ctx.target_layout.backups["owner"]
+    owner.state = BackupState.PARTIALLY_DELETED
+    data = owner.dump()
+    if scopes is None:
+        del data["meta"]["copy"]["scopes"]
+    else:
+        data["meta"]["copy"]["scopes"] = scopes
+    # Partial deletion rewrites the manifest before another copy can discover it.
+    saved = type(owner).load(data).dump()
+    ctx.target_layout.backups["owner"] = type(owner).load(saved)
+    ctx.copy(["child"])
+    assert ctx.target_layout.backups["child"].get_parts()[0].link == expected
+
+
 @pytest.mark.parametrize("window", [0, 1])
 def test_existing_cloud_link_survives_outside_discovery_window(window):
     ctx = _linked_cloud_copy_context()
