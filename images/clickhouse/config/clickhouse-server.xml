@@ -38,14 +38,16 @@
                 </replica>
             </shard>
         </default>
-        <{{ instance_name }}>
+{% for cluster in ([instance_name, 'clickhouse01'] if instance_name == 'clickhouse02' and ch_version_ge('26.12') else [instance_name]) %}
+        <{{ cluster }}>
             <shard>
                 <replica>
-                    <host>{{ instance_name }}.{{ conf.network_name }}</host>
+                    <host>{{ cluster }}.{{ conf.network_name }}</host>
                     <port>9000</port>
                 </replica>
             </shard>
-        </{{ instance_name }}>
+        </{{ cluster }}>
+{% endfor %}
     </remote_servers>
 
 {% if feature_enabled('zookeeper') %}

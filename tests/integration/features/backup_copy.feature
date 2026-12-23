@@ -944,9 +944,10 @@ Feature: Copy backups to another storage
     """
     When we execute query on clickhouse01
     """
-    DROP TABLE test_db.table_01
+    DROP TABLE test_db.table_01 SYNC
     """
     And we delete clickhouse01 clickhouse backup #0
+    And we wait for S3 blob cleanup on clickhouse01
     Then s3 bucket cloud-storage-01 contains 0 objects
     When we restore clickhouse backup #0 to clickhouse02
     And we execute query on clickhouse02
@@ -1142,9 +1143,10 @@ Feature: Copy backups to another storage
     """
     When we execute query on clickhouse01
     """
-    DROP TABLE test_db.encrypted_copy_restore_feature
+    DROP TABLE test_db.encrypted_copy_restore_feature SYNC
     """
     And we delete clickhouse01 clickhouse backup #0
+    And we wait for S3 blob cleanup on clickhouse01
     Then s3 bucket cloud-storage-01 contains 0 objects
     When we restore clickhouse backup #0 to clickhouse02
     And we execute query on clickhouse02

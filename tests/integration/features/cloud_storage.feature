@@ -233,9 +233,10 @@ Feature: Backup & Clean & Restore
     """
     When we execute query on clickhouse01
     """
-    DROP TABLE test_db.deleted_table;
+    DROP TABLE test_db.deleted_table SYNC;
     """
     And we delete clickhouse01 clickhouse backup #0
+    And we wait for S3 blob cleanup on clickhouse01
     Then we got the following backups on clickhouse01
       | num | state | data_count | link_count | title |
     And s3 contains 0 objects

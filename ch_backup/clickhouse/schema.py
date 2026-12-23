@@ -7,10 +7,15 @@ from dataclasses import dataclass, replace
 from typing import Literal
 
 from ch_backup import logging
-from ch_backup.clickhouse.ddl import ddl_target, replace_ddl_target
+from ch_backup.clickhouse.ddl import (
+    SQL_QUOTED_OR_COMMENT,
+    ddl_target,
+    replace_ddl_target,
+)
 from ch_backup.clickhouse.models import Database, Table
 from ch_backup.clickhouse.storage_schema import find_merge_tree_engine, top_level_sql
-from ch_backup.util import escape, sql_string_literal
+from ch_backup.exceptions import ClickhouseBackupError
+from ch_backup.util import compare_schema, escape, sql_string_literal
 
 
 @dataclass(frozen=True)
@@ -57,6 +62,73 @@ class CreateQuery:
             self._header if target is None else replace_ddl_target(self._header, target)
         )
         return header + (self.body if body is None else body)
+
+
+def _view_header(table: Table, body: str, inner: Table | None) -> re.Match[str]:
+    """Check visible UUIDs against the backup even when SHOW CREATE hides them."""
+    header = re.match(
+        r"(?:\s*UUID\s+'([^']+)')?(?:\s*TO\s+INNER\s+UUID\s+'([^']+)')?", body, re.I
+    )
+    assert header
+    if header[1] not in (None, table.uuid) or (
+        inner
+        and (inner.uuid or inner.create_statement)
+        and header[2] not in (None, inner.uuid)
+    ):
+        raise ClickhouseBackupError(f"Inconsistent UUIDs for {table.qualified_name}")
+    return header
+
+
+def bind_inner_table(view: Table, tables: dict[tuple[str, str], Table]) -> None:
+    """Let CREATE own the inner table. A missing selected schema skips both objects."""
+    name = f".inner_id.{view.uuid}" if view.uuid else f".inner.{view.name}"
+    inner = tables.get((view.database, name))
+    if not view.create_statement:
+        if inner:
+            inner.create_statement = ""
+        return
+    query = CreateQuery.parse(view.create_statement)
+    body = top_level_sql(query.body).upper()
+    prefix, *target = re.split(
+        r"(?<!\S)(TO\s+INNER\s+UUID|TO|ENGINE|AS)\b(?!\.)", body, maxsplit=1
+    )
+    view.is_refreshable = "REFRESH" in prefix.split()
+    if target and target[0] == "TO":
+        return
+    if view.is_refreshable:
+        raise ClickhouseBackupError(
+            f"Cannot safely restore {view.qualified_name}: REFRESH can replace the inner table while loading parts"
+        )
+    if inner and not inner.create_statement:
+        view.create_statement = ""
+        return
+    header = _view_header(view, query.body, inner)
+    view.inner_table = inner or Table.make_dummy(view.database, name, header[2])
+    view.inner_table.inner_of = view.key
+    if header[1] and not header[2] and view.inner_table.uuid:
+        view.create_statement = query.sql(body=query.body[header.end() :])
+
+
+def same_table_schema(current: Table, saved: Table) -> bool:
+    """Compare MV pairs without folding quoted values or relying on visible UUIDs."""
+    if not (saved.inner_table or saved.inner_of):
+        return compare_schema(current.create_statement, saved.create_statement)
+
+    def tokens(table: Table) -> list[str]:
+        """Ignore only hidden UUIDs and formatting outside quoted values."""
+        body = CreateQuery.parse(table.create_statement).body
+        header = _view_header(saved, body, saved.inner_table)
+        return re.findall(
+            rf"{SQL_QUOTED_OR_COMMENT.pattern}|\w+|\S", body[header.end() :], re.S
+        )
+
+    return (
+        current.key == saved.key
+        and current.uuid == saved.uuid
+        and current.engine == saved.engine
+        and bool(current.create_statement)
+        and tokens(current) == tokens(saved)
+    )
 
 
 def to_attach_query(create_query: str) -> str:

@@ -30,6 +30,14 @@ def step_sync_replica(context, database, table, node):
     sync_replica(context, node, database, table)
 
 
+@when("we wait for S3 blob cleanup on {node:w}")
+def step_wait_for_s3_blob_cleanup(context, node):
+    """Wait for ClickHouse to delete the blobs queued by SYSTEM UNFREEZE."""
+    client = ClickhouseClient(context, node)
+    if client.ch_version_ge("26.12"):
+        client.execute("SYSTEM WAIT BLOBS CLEANUP 's3'")
+
+
 @given("clickhouse on {node:w} supports UNIQUE KEY")
 def step_require_unique_key_support(context, node):
     """
@@ -173,7 +181,7 @@ def step_test_request(context, node):
 @when("we execute queries on {node:w}")
 def step_test_data(context, node):
     queries = []
-    for string in context.text.split(";"):
+    for string in render_template(context, context.text).split(";"):
         string = string.strip()
         if string:
             queries.append(string)

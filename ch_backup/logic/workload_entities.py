@@ -6,10 +6,13 @@ import re
 from dataclasses import dataclass
 
 from ch_backup import logging
+from ch_backup.backup.metadata import BackupMetadata
 from ch_backup.backup_context import BackupContext
 from ch_backup.clickhouse.client import ClickhouseError
 from ch_backup.clickhouse.config import ClickhouseConfig
+from ch_backup.clickhouse.control import _parse_version
 from ch_backup.clickhouse.models import WorkloadEntityType
+from ch_backup.exceptions import InvalidBackupStruct
 from ch_backup.logic.backup_manager import BackupManager
 
 CONFIG_ENTITY_NAME_RE = re.compile(
@@ -116,9 +119,7 @@ class WorkloadEntitiesBackup(BackupManager):
             )
             return
 
-        we_list = [
-            name for name in context.backup_meta.get_workload_entities() if name != ""
-        ]
+        we_list = restorable_workload_entities(context.backup_meta)
         if not we_list:
             return
 
@@ -251,6 +252,19 @@ class WorkloadEntitiesBackup(BackupManager):
             _walk_to_parents(workload)
 
         return result
+
+
+def restorable_workload_entities(backup: BackupMetadata) -> list[str]:
+    """Skip implicit entities that older ch-backup versions stored in backups."""
+    names = backup.get_workload_entities()
+    if not isinstance(names, list):
+        raise InvalidBackupStruct("workload entity: invalid list of definition names")
+    return [
+        name
+        for name in names
+        if name not in ("", "__server_cpu__", "__server_memory__")
+        or _parse_version(backup.ch_version) < [26, 12]
+    ]
 
 
 def get_config_workload_entity_names(ch_config: ClickhouseConfig) -> set[str]:

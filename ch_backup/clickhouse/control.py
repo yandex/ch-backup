@@ -1877,10 +1877,15 @@ class ClickhouseCTL:
         resp = self._ch_client.query(
             GET_WORKLOAD_ENTITIES_QUERY_SQL.format(condition=condition)
         )
-        return {
-            row["name"]: (WorkloadEntityType(row["type"]), row["create_query"])
-            for row in resp.get("data", [])
-        }
+        entities = {}
+        for row in resp.get("data", []):
+            name = row["name"]
+            if name in entities:
+                raise ClickhouseBackupError(
+                    f'WORKLOAD and RESOURCE "{name}" share the same backup path'
+                )
+            entities[name] = (WorkloadEntityType(row["type"]), row["create_query"])
+        return entities
 
     def format_query(self, query: str) -> str:
         """

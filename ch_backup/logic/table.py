@@ -28,7 +28,9 @@ from ch_backup.clickhouse.metadata_cleaner import MetadataCleaner
 from ch_backup.clickhouse.models import Database, Disk, FrozenPart, Table
 from ch_backup.clickhouse.part_checksums import check_part_files
 from ch_backup.clickhouse.schema import (
+    bind_inner_table,
     rewrite_table_schema,
+    same_table_schema,
     to_attach_query,
     to_create_query,
 )
@@ -43,7 +45,6 @@ from ch_backup.logic.upload_part_observer import UploadPartObserver
 from ch_backup.storage.async_pipeline.base_pipeline.exec_pool import (
     ThreadExecPool,
 )
-from ch_backup.util import compare_schema
 
 RANDOM_TABLE_NAME_LENGTH = 16
 
@@ -800,6 +801,10 @@ class TableBackup(BackupManager):
                     and any(t.is_view() for t in tables_to_restore)
                     else []
                 )
+                if any(t.inner_table for t in tables_after_data):
+                    tables_after_data = [
+                        t for t in tables_after_data if t.is_refreshable
+                    ]
                 deferred_names = {(t.database, t.name) for t in tables_after_data}
                 failed_tables = self._restore_tables(
                     context,
@@ -810,8 +815,12 @@ class TableBackup(BackupManager):
                         if (t.database, t.name) not in deferred_names
                     ],
                     keep_going,
+                    tables_after_data,
                 )
 
+            if len(tables_after_data) > len(deferred_names):
+                deferred_names.update(t.key for t in tables_after_data)
+            failed_tables += [t.inner_table for t in failed_tables if t.inner_table]
             if storage_restore is not None:
                 # A valid rewrite can still fail during preprocessing or CREATE. Do
                 # not report success with keep-going merely because parsing succeeded.
@@ -1295,7 +1304,6 @@ class TableBackup(BackupManager):
         keep_going: bool,
         restore_tables_in_replicated_database: bool,
     ) -> list[Table]:
-        result = []
         for table in tables:
             try:
                 # Resolve names, UUIDs and engine conversion before choosing the
@@ -1310,7 +1318,6 @@ class TableBackup(BackupManager):
                     or restore_tables_in_replicated_database
                 ):
                     storage_restore.adapt(table)
-                result.append(table)
             except (
                 ClickhouseBackupError,
                 ClickhouseError,
@@ -1322,12 +1329,17 @@ class TableBackup(BackupManager):
                 # Exclude this table from subsequent schema/data restore, but save
                 # the error so independent work can finish before restore fails.
                 storage_restore.errors[(table.database, table.name)] = str(error)
+                related = table.inner_table.key if table.inner_table else table.inner_of
+                if related:
+                    storage_restore.errors.setdefault(related, "MV pair schema failed")
                 logging.exception(
                     "Cannot adapt storage schema of {}.{}; independent tables will be restored",
                     table.database,
                     table.name,
                 )
-        return result
+        if not storage_restore.errors:
+            return tables
+        return [t for t in tables if t.key not in storage_restore.errors]
 
     # pylint: disable=too-many-branches
     # pylint: disable=too-many-statements
@@ -1380,8 +1392,16 @@ class TableBackup(BackupManager):
         tables_to_clean_metadata: list[Table] = []
         preprocessing_failed_skipped = 0
         preprocessing_failed_tables: set[tuple[str, str]] = set()
-        for table in tables:
+        for table in sorted(tables, key=lambda t: not (t.inner_table or t.inner_of)):
             table_name_for_logs = f'"{table.database}"."{table.name}"'
+            if inner := table.inner_table:
+                live = existing_tables_by_name.get(inner.key)
+                if (table.key in existing_tables_by_name) != bool(live) or (
+                    live and inner.uuid and live.uuid != inner.uuid
+                ):
+                    raise ClickhouseBackupError(
+                        f"Cannot restore {table.qualified_name}: missing or conflicting inner table"
+                    )
             try:
                 # Storage adaptation already rewrote names and UUIDs before locks
                 # were taken; repeating it here could change the resolved path.
@@ -1402,6 +1422,10 @@ class TableBackup(BackupManager):
                         (table.database, table.name)
                     )
 
+                if detached_table and (table.inner_table or table.inner_of):
+                    raise ClickhouseBackupError(
+                        f"Cannot replace detached {detached_table.qualified_name}"
+                    )
                 if detached_table and not (
                     table.is_view() and context.ch_ctl.ch_version_ge("23.12")
                 ):
@@ -1445,9 +1469,7 @@ class TableBackup(BackupManager):
                 elif existing_table := existing_tables_by_name.get(
                     (table.database, table.name)
                 ):
-                    if compare_schema(
-                        existing_table.create_statement, table.create_statement
-                    ):
+                    if same_table_schema(existing_table, table):
                         if (
                             existing_table is attached
                             and existing_table.is_replicated()
@@ -1464,6 +1486,11 @@ class TableBackup(BackupManager):
                         "UUID matches but schema mismatches the schema from backup"
                     )
 
+                if existing_table and (table.inner_table or table.inner_of):
+                    raise ClickhouseBackupError(
+                        f"Cannot safely replace {existing_table.qualified_name} when restoring {table.qualified_name}"
+                    )
+
                 drop_performed = False
 
                 if (
@@ -1476,7 +1503,8 @@ class TableBackup(BackupManager):
                         f"and --restore-tables-in-replicated-database flag is not set",
                     )
                 elif not existing_table:
-                    result.append(table)
+                    if not table.inner_of:
+                        result.append(table)
                 else:
                     existing_table_for_logs = existing_tables_by_name.get(
                         (existing_table.database, existing_table.name), existing_table
@@ -1509,7 +1537,7 @@ class TableBackup(BackupManager):
                     )
                     tables_to_clean_metadata.append(table)
             except (ClickhouseBackupError, ClickhouseError, OSError, ValueError) as e:
-                if not keep_going:
+                if not keep_going or table.inner_table or table.inner_of:
                     raise
                 preprocessing_failed_skipped += 1
                 preprocessing_failed_tables.add((table.database, table.name))
@@ -1673,6 +1701,11 @@ class TableBackup(BackupManager):
                 if (database, table_name) in tables:
                     tables[(database, table_name)].create_statement = create_statement
 
+        if context.ch_ctl.ch_version_ge("26.12"):
+            for view in tables.values():
+                if view.is_materialized_view():
+                    bind_inner_table(view, tables)
+
         result = []
         missing_create_statement_skipped = 0
         for table in tables.values():
@@ -1771,6 +1804,7 @@ class TableBackup(BackupManager):
         databases: dict[str, Database],
         tables: Iterable[Table],
         keep_going: bool = False,
+        deferred: list[Table] | None = None,
     ) -> list[Table]:
         logging.info("Preparing tables for restoring")
 
@@ -1792,11 +1826,13 @@ class TableBackup(BackupManager):
             else:
                 other_tables.append(table)
 
+        view_tables.sort(key=lambda t: t.inner_table is not None)
         return self._restore_table_objects(
             context,
             databases,
             chain(merge_tree_tables, other_tables, distributed_tables, view_tables),
             keep_going,
+            deferred,
         )
 
     @staticmethod
@@ -2210,7 +2246,7 @@ class TableBackup(BackupManager):
             add_uuid = True
             # Starting with 21.4 it's required to explicitly set inner table UUID for materialized views.
             if table.is_materialized_view() and context.ch_ctl.ch_version_ge("21.4"):
-                inner_table = context.ch_ctl.get_table(
+                inner_table = table.inner_table or context.ch_ctl.get_table(
                     table.database, f".inner_id.{table.uuid}"
                 )
                 if inner_table:
@@ -2230,6 +2266,7 @@ class TableBackup(BackupManager):
         databases: dict[str, Database],
         tables: Iterable[Table],
         keep_going: bool = False,
+        deferred: list[Table] | None = None,
     ) -> list[Table]:
         logging.info("Restoring tables")
         errors: list[tuple[Table, Exception]] = []
@@ -2252,7 +2289,11 @@ class TableBackup(BackupManager):
                     errors.append((table, error))
 
             if not progress:
-                errors.extend(rejected)
+                for table, missing in rejected:
+                    if deferred and table.engine == "View":
+                        deferred.append(table)
+                    else:
+                        errors.append((table, missing))
                 break
             pending = [table for table, _ in rejected]
 
@@ -2312,13 +2353,20 @@ class TableBackup(BackupManager):
         )
         attach = (
             (table.is_merge_tree() and not use_create_method_for_merge_tree)
-            or table.is_materialized_view()
+            or (table.is_materialized_view() and not table.inner_table)
             or table.is_external_engine()
             or table.is_distributed()
         )
         convert = to_attach_query if attach else to_create_query
         table.create_statement = convert(table.create_statement)
         context.ch_ctl.create_table(table)
+        inner = table.inner_table
+        if inner and inner.create_statement:
+            created = context.ch_ctl.get_table(*inner.key, short_query=True)
+            if not created or not same_table_schema(created, inner):
+                raise ClickhouseBackupError(
+                    f"Inner table {inner.qualified_name} does not match the backup"
+                )
         if attach and table.is_replicated():
             TableBackup._restore_attached_replica(context, table)
 
