@@ -1110,6 +1110,8 @@ class ClickhouseBackup:
         except (Exception, TerminatingSignal) as e:
             logging.critical("Delete failed", exc_info=True)
             backup.state = BackupState.FAILED
+            if backup.cloud_part_journal:
+                backup.cloud_part_journal["deleting"] = True
             backup.exception = f"{type(e).__name__}: {e}"
             self._context.backup_layout.upload_backup_metadata(
                 backup, light_only=metadata_is_light

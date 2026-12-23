@@ -922,7 +922,8 @@ class BackupCopier:
             journal and self._scopes and self._read_cloud_commits(backup.name, journal)
         ):
             raise ClickhouseBackupError(
-                "Cannot replace published cloud parts with a files-only retry"
+                "Cannot replace published cloud parts with a files-only retry. "
+                "Retry files and cloud_storage scopes together."
             )
 
     def _check_references(self, name: str, previous: BackupMetadata | None) -> None:
@@ -1352,6 +1353,21 @@ class BackupCopier:
             with self._planning_step(result, backup.name):
                 self._plan_cloud_storage_objects(backup, target_meta, plan, result)
 
+    def _remove_obsolete_cloud_archives(
+        self, backup: BackupMetadata, planned: set[str]
+    ) -> None:
+        """A retry can replace all parts of a previously uploaded archive with links."""
+        for disk in backup.cloud_storage.disks:
+            for path in self._target_layout.list_cloud_storage_metadata_archives(
+                backup.name,
+                disk,
+                backup.cloud_storage.compressed,
+                "all",
+                mixed_format="include",
+            ):
+                if path.endswith((".tar", ".tar.gz")) and _key(path) not in planned:
+                    self._engine(self._target_storage).delete_file(path)
+
     # pylint: disable=too-many-arguments,too-many-positional-arguments,too-many-branches,too-many-statements
     def _transfer_backup(
         self,
@@ -1370,7 +1386,15 @@ class BackupCopier:
         are preserved.
         """
         files = plan[CopyScope.FILES].entries
-        cloud_entries = plan[CopyScope.CLOUD_STORAGE].entries
+        cloud = plan[CopyScope.CLOUD_STORAGE]
+        cloud_entries = cloud.entries
+        # Publication rewrites every archive. Capture the full set before resume
+        # removes already confirmed uploads from the transfer plan.
+        planned_archives = (
+            {_key(path) for path, _ in cloud.rewritten_cloud_storage_metadata}
+            if self._publication and previous
+            else None
+        )
         self._leave_out_confirmed_objects(backup, plan, result)
         statuses = self._scope_statuses(backup.name, plan, previous)
         if (
@@ -1396,6 +1420,8 @@ class BackupCopier:
                 and CopyScope.CLOUD_STORAGE in self._scopes
             ):
                 self._save_cloud_cleanup_manifest(target_meta, cloud_entries)
+                if planned_archives is not None:
+                    self._remove_obsolete_cloud_archives(backup, planned_archives)
             if CopyScope.FILES in self._scopes and plan[CopyScope.FILES].planned:
                 assert self._copy_context is not None
                 if backup.cloud_storage.requires_source_bucket:
@@ -2507,9 +2533,19 @@ class BackupCopier:
         if owner.cloud_part_journal is None:
             return True
         if owner.name not in self._linked_commits:
-            self._linked_commits[owner.name] = self._read_cloud_commits(
-                owner.name, owner.cloud_part_journal
-            )
+            try:
+                self._linked_commits[owner.name] = self._read_cloud_commits(
+                    owner.name, owner.cloud_part_journal
+                )
+            except Exception as error:
+                if is_broken_executor(error):
+                    raise
+                logging.warning(
+                    "Cannot read cloud part journal of {}, using source data: {}",
+                    owner.name,
+                    error,
+                )
+                self._linked_commits[owner.name] = {}
         return part.stored_identity in self._linked_commits[owner.name]
 
     def _read_cloud_commits(self, name: str, journal: dict) -> Commits:
@@ -3975,13 +4011,14 @@ class BackupCopier:
         logging.info("Copying {} objects ({} bytes)", len(plan.entries), total_size)
 
         publication = self._publication if scope == CopyScope.CLOUD_STORAGE else None
+        metadata_ready = False
 
         def completed(entry: CopyEntry) -> None:
             """Count the copied object and record it in the copy context."""
             result.completed(entry.size)
             context.record(entry)
             context.flush()
-            if publication:
+            if publication and metadata_ready:
                 publication.confirm(entry.dst_path)
                 publication.flush()
 
@@ -4003,21 +4040,24 @@ class BackupCopier:
             result.completed()
             uploaded_archives.append(_RewrittenTarball(remote_path, files))
 
-        metadata_ready = False
         try:
             if publication:
                 # A committed part must be restorable even if the next object fails.
                 self._upload_rewritten_metadata(backup, plan, result, uploaded)
                 self._target_layout.wait(keep_going=self._keep_going)
-                if len(result.errors) != errors or len(uploaded_archives) != len(
-                    plan.rewritten_cloud_storage_metadata
-                ):
-                    raise ClickhouseBackupError(
+                metadata_ready = len(result.errors) == errors and len(
+                    uploaded_archives
+                ) == len(plan.rewritten_cloud_storage_metadata)
+                if not metadata_ready:
+                    error = ClickhouseBackupError(
                         "Cannot publish incomplete cloud metadata"
                     )
+                    if not self._keep_going:
+                        raise error
+                    if len(result.errors) == errors:
+                        result.add_error(error, "copy_metadata")
                 self._record_archives(backup, uploaded_archives)
                 uploaded_archives.clear()
-                metadata_ready = True
             self._target_layout.copy_objects(
                 self._resolve_copy_mode(plan.entries, completed, failed),
                 keep_going=self._keep_going,
@@ -4053,7 +4093,7 @@ class BackupCopier:
             context.flush(force=True)
             raise
         finally:
-            if publication:
+            if publication and metadata_ready:
                 publication.flush(force=True)
         context.flush(force=True, required=scope == CopyScope.FILES or self._reencrypt)
         if len(result.errors) > errors:
