@@ -15,8 +15,12 @@ its scopes in separate runs.
 Copy can skip transferring a part if the destination already has the same source
 objects in a form that restore can read. To discover a new owner, copy uses the same
 `copy.deduplication_age_limit` as the files scope. Zero disables discovery. A positive
-window admits completed physical owners by their original start time. It never extends
-an owner’s eligibility because a newer backup refers to it. A freeze or a mutation can change part
+window includes completed copies and surviving parts of partially deleted copies.
+Both the light and full manifests must show a published owner and a completed
+cloud scope. A failed deletion can update only the light manifest after removing
+objects referenced by the full manifest.
+The window starts at the physical owner’s original start time. A newer reference
+does not extend it. A freeze or a mutation can change part
 metadata while leaving those objects unchanged. A fingerprint identifies the original
 object references, including their storage namespace: equal suffixes in different
 buckets or prefixes are not equal sources. Each file contributes the SHA-256 of its name and ordered

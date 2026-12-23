@@ -30,6 +30,7 @@ from ch_backup.backup.copy_context import (
 from ch_backup.backup.copy_deduplication import (
     CopyDeduplication,
     StoredCopyPart,
+    cloud_scope_published,
     copy_deduplication_cutoff,
     local_files_published,
     local_keys_match,
@@ -2978,7 +2979,7 @@ class BackupCopier:
         return filename, objects
 
     def _remember_cloud_storage_parts(self, backup: BackupMetadata) -> None:
-        if backup.state != BackupState.CREATED or not backup.cloud_storage.source:
+        if not cloud_scope_published(backup) or not backup.cloud_storage.source:
             return
         storage, prefix = self._get_target_cloud_storage()
         source = backup.cloud_storage.source

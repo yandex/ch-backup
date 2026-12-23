@@ -517,7 +517,8 @@ Behavior and limitations:
   `completed` and the part files are present. Otherwise, copy writes the part from source.
   `--all` copies older backups first so later backups can reuse their parts.
 - With a positive target `copy.deduplication_age_limit`, cloud copy can discover a matching
-  part in a completed target backup within that window. Both source references and encryption
+  part in a completed target backup or a surviving part of a partially deleted copy.
+  The window applies to the original owner. Both source references and encryption
   settings must match. With the default zero window, copy still honors usable source links.
   Changing the key, algorithm, or chunk size requires another copy. Keep old keys while backups
   still reference the old encrypted data. Restore does not support multiple keys in one backup.
