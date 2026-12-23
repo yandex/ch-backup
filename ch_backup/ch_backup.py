@@ -48,7 +48,7 @@ from ch_backup.clickhouse.disks import ClickHouseTemporaryDisks
 from ch_backup.clickhouse.metadata_cleaner import MetadataCleaner, select_replica_drop
 from ch_backup.clickhouse.models import Database, Table
 from ch_backup.clickhouse.part_checksums import CLICKHOUSE_BINARY
-from ch_backup.config import Config, as_datetime
+from ch_backup.config import CLOUD_CREDENTIAL_SECTIONS, Config, as_datetime
 from ch_backup.encryption import (
     build_data_encryption_identity,
     read_local_data_encryption,
@@ -79,12 +79,14 @@ from ch_backup.storage.engine import delete_key_batches, get_storage_engine
 from ch_backup.storage.engine.s3 import validate_s3_retry_config
 from ch_backup.storage.engine.s3.s3_config import validate_s3_module_config
 from ch_backup.storage.object_copy import (
+    cloud_credentials,
     make_storage_config,
     normalize_s3_endpoint,
     parse_server_side_copy_mode,
     prefixes_overlap,
     same_storage,
     validate_aws_config,
+    validate_credentials,
 )
 from ch_backup.util import cached_property, now, utcnow
 from ch_backup.version import get_version
@@ -127,6 +129,7 @@ class ClickhouseBackup:
     def __init__(self, config: Config) -> None:
         self._validate_config(config)
         self._config = config
+        self._deletion_credentials: dict | None = None
         self._access_backup_manager = AccessBackup()
         self._database_backup_manager = DatabaseBackup()
         self._table_backup_manager = TableBackup()
@@ -141,6 +144,8 @@ class ClickhouseBackup:
         if isinstance(config, Config):
             config.validate_restore_buffers()
         local_restore_options(config)
+        for operation, storage, section in CLOUD_CREDENTIAL_SECTIONS:
+            validate_credentials(config[operation][storage].get(section, {}))
         if not isinstance(config["backup"].get("delete_unreadable", False), bool):
             raise ValueError("backup.delete_unreadable must be true or false")
         parse_server_side_copy_mode(config["copy"]["server_side_copy_mode"])
@@ -556,15 +561,6 @@ class ClickhouseBackup:
                             "use_inplace_cloud_restore"
                         ]
                     )
-                if self._config["storage"]["credentials"].get("aws_config_file") and (
-                    cloud.data_copied
-                    or any(
-                        part.link and part.disk_name in cloud.disks
-                        for table in selected
-                        for part in table.get_parts()
-                    )
-                ):
-                    self._check_backup_disk_credentials()
             self._check_zookeeper_for_restore(sources, databases, tables)
             self._restore(
                 sources=sources,
@@ -1004,6 +1000,7 @@ class ClickhouseBackup:
         the data validated here without downloading it again.
         A bad later backup must not cause earlier backups to be deleted.
         """
+        self._deletion_credentials = None
         prepared_deletions = []
         for light_metadata in backups_to_delete:
             references = dedup_references[light_metadata.name]
@@ -1460,18 +1457,15 @@ class ClickhouseBackup:
             )
         self._check_cloud_deletion_overlap(backup.name, recorded_location)
 
-        credentials = (
-            configured_copy_target
-            if configured_copy_target.get("access_key_id")
-            else payload_credentials
-        )
+        if self._deletion_credentials is None:
+            self._deletion_credentials = cloud_credentials(
+                configured_copy_target, payload_storage
+            )
         payload_storage = make_storage_config(
             payload_storage,
             configured_endpoint,
             recorded_location["bucket"],
-            credentials.get("access_key_id"),
-            credentials.get("secret_access_key"),
-            aws_config_file=credentials.get("aws_config_file"),
+            **self._deletion_credentials,
         )
         return payload_storage, object_prefix
 

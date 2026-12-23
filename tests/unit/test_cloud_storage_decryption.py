@@ -101,6 +101,7 @@ def test_aws_default_endpoint_cannot_hide_staging_source_overlap():
 @pytest.mark.parametrize(
     "location,allowed,expected_key",
     [
+        (None, None, "backup"),
         ("https://s3.example/backups", None, "backup"),
         ("https://S3.EXAMPLE:443/backups", "copies/", "backup"),
         ("https://s3.example/backups", "copies/export", "backup"),
@@ -113,11 +114,18 @@ def test_aws_default_endpoint_cannot_hide_staging_source_overlap():
         ("https://other.example/backups", "other", "disk"),
     ],
 )
-def test_decryption_credentials_for_external_payload(location, allowed, expected_key):
+@pytest.mark.parametrize("override", [False, True])
+def test_decryption_credentials(location, allowed, expected_key, override, aws_profile):
     config = copy.deepcopy(DEFAULT_CONFIG)
     config["restore"]["cloud_storage"]["allowed_backup_prefix"] = allowed
+    profile = aws_profile("source") if override else None
+    if profile:
+        cloud = config["restore"]["cloud_storage"]
+        cloud["source"]["aws_config_file"] = profile
+        cloud["decryption_staging"].update(access_key_id="stage", secret_access_key="k")
+    endpoint = "https://s3.example/" if location else None
     config["storage"] = make_storage_config(
-        config["storage"], "https://s3.example/", "backups", "backup", "secret"
+        config["storage"], endpoint, "backups", "backup", "secret"
     )
     config["encryption"]["key"] = "a" * 32
     owner = BackupMetadata("export", "2", "26.3", "%Y-%m-%d")
@@ -129,18 +137,28 @@ def test_decryption_credentials_for_external_payload(location, allowed, expected
         "access_key_id": "disk",
         "secret_access_key": "secret",
     }
-    source = dict(disk, endpoint=f"{location}/copies/export/")
+    layout = MagicMock()
+    layout.get_cloud_storage_data_path.return_value = "copies/export"
+    owner.cloud_storage.data_copied = location is None
+    source = dict(disk, endpoint=f"{location}/copies/export/") if location else {}
     disks = [(owner, "s3", source, disk)]
     if expected_key is None:
         with pytest.raises(ConfigurationError, match="allowed_backup_prefix"):
-            resolve_restore_decryption_locations(config, MagicMock(), owner, disks)
+            resolve_restore_decryption_locations(config, layout, owner, disks)
         return
-    locations = resolve_restore_decryption_locations(config, MagicMock(), owner, disks)
+    locations = resolve_restore_decryption_locations(config, layout, owner, disks)
     result = locations[owner.name, "s3"]
+    if location is None:
+        assert result.source_storage["credentials"]["endpoint_url"] is None
+    if profile:
+        assert result.source_storage["_aws_config"].path == profile
+        assert "_aws_config" not in result.staging_storage
+        expected_key = None
     assert result.source_storage["credentials"]["access_key_id"] == expected_key
     assert result.source_path == result.staging_path == "copies/export"
     assert result.staging_storage["credentials"]["bucket"] == "live"
-    assert result.staging_storage["credentials"]["access_key_id"] == "disk"
+    stage_key = "stage" if override else "disk"
+    assert result.staging_storage["credentials"]["access_key_id"] == stage_key
 
 
 @pytest.mark.parametrize("mode", ["unique", "shared", "configured"])
@@ -150,7 +168,6 @@ def test_decryption_separates_owners_and_disks_and_cleans_only_allocations(mode)
     config["encryption"]["key"] = "a" * 32
     root = "restore-temp" if mode == "configured" else None
     config["restore"]["cloud_storage"]["decryption_staging"]["path"] = root
-    encryption = build_data_encryption_identity(config["encryption"])
     sources = []
     for name, disk_name in [
         ("owner/a", "s3"),
@@ -158,14 +175,20 @@ def test_decryption_separates_owners_and_disks_and_cleans_only_allocations(mode)
         ("owner/a", "s3-other"),
     ]:
         owner = BackupMetadata(name, "2", "26.3", "%Y-%m-%d")
-        owner.cloud_storage.data_encryption = encryption
+        owner.cloud_storage.data_encryption = build_data_encryption_identity(
+            config["encryption"]
+        )
         source_path = "same" if mode == "shared" else f"{name}/{disk_name}"
         sources.append(
             (
                 owner,
                 disk_name,
                 {"endpoint": f"https://s3.example/staging/{source_path}/"},
-                {"endpoint": "https://s3.example/staging/data/"},
+                {
+                    "endpoint": "https://s3.example/staging/data/",
+                    "access_key_id": disk_name,
+                    "secret_access_key": "secret",
+                },
             )
         )
     locations = resolve_restore_decryption_locations(
@@ -198,7 +221,7 @@ def test_decryption_separates_owners_and_disks_and_cleans_only_allocations(mode)
         patch(
             "ch_backup.backup.cloud_storage_decryption.get_storage_engine",
             return_value=engine,
-        ),
+        ) as engines,
     ):
         loader.return_value.copy_object.side_effect = lambda entry, **_: objects.update(
             {entry.dst_path: entry.src_path.encode()}
@@ -221,3 +244,10 @@ def test_decryption_separates_owners_and_disks_and_cleans_only_allocations(mode)
             assert objects == expected
         decryption.cleanup()
         assert objects == untouched
+
+        assert {
+            (listing.args[0], client.args[0]["credentials"]["access_key_id"])
+            for client, listing in zip(
+                engines.call_args_list, engine.list_dir.call_args_list, strict=True
+            )
+        } == {(loc.staging_path, disk) for (_, disk), loc in locations.items()}

@@ -124,6 +124,7 @@ from ch_backup.storage.metadata_archive import (
 from ch_backup.storage.object_copy import (
     CopyEntry,
     ServerSideCopyMode,
+    cloud_credentials,
     get_s3_disk_location,
     make_storage_config,
     normalize_s3_endpoint,
@@ -131,6 +132,7 @@ from ch_backup.storage.object_copy import (
     prefixes_overlap,
     same_storage,
     server_side_copy_possible,
+    static_credentials,
     storage_id,
 )
 from ch_backup.storage.temporary_disk_index import TemporaryDiskIndex
@@ -297,6 +299,7 @@ class BackupCopier:
         self._local_owner_window: tuple[datetime, datetime] | None = None
         self._target_data_encryption: dict | None = None
         self._cloud_storage_parts: dict[tuple, _CloudPartOwner] = {}
+        self._cloud_credentials: dict[str, dict] = {}
         self._source_owners: dict[str, SourceOwner] = {}
         self._source_cloud_fingerprints: TemporaryDiskIndex | None = None
         # Availability of server-side copy for bucket pairs with particular credentials.
@@ -339,6 +342,7 @@ class BackupCopier:
         self._unusable_target_owners.clear()
         self._target_table_files.clear()
         self._cloud_storage_parts.clear()
+        self._cloud_credentials.clear()
         self._source_cloud_fingerprints = None
         try:
             self._validate_configs(utcnow() if command_start is None else command_start)
@@ -427,11 +431,12 @@ class BackupCopier:
                     raise
 
     def _validate_cloud_destination(self, backup: BackupMetadata) -> None:
-        """Check that backup deletion cannot reach the external copy destination."""
+        """Check cloud credentials and prevent overlap with the target backup."""
         if (
             backup.cloud_storage.requires_source_bucket
             and CopyScope.CLOUD_STORAGE in self._scopes
         ):
+            self._get_cloud_credentials("source")
             storage, prefix = self._get_target_cloud_storage()
             backup_root = _key(self._target_config["backup"]["path_root"]).rstrip("/")
             if same_storage(storage, self._target_storage) and prefixes_overlap(
@@ -906,12 +911,11 @@ class BackupCopier:
             and backup.copy_encryption is None
             and (journal or self._target_deduplication is not None)
         ):
-            storage, prefix = self._get_target_cloud_storage()
             self._publication = CloudPartPublication(
                 self._engine(self._target_storage),
                 self._target_layout.get_backup_path(backup.name),
                 journal,
-                self._cloud_location(storage, os.path.join(prefix, backup.name)),
+                self._cloud_location(backup.name),
                 self._target_data_encryption,
             )
         elif (
@@ -1048,9 +1052,7 @@ class BackupCopier:
             full.cloud_storage.requires_source_bucket
             and CopyScope.CLOUD_STORAGE in self._scopes
         ):
-            storage, path = self._get_target_cloud_storage()
-            expected = self._cloud_location(storage, os.path.join(path, backup.name))
-            if full.cloud_storage.source != expected:
+            if full.cloud_storage.source != self._cloud_location(backup.name):
                 raise ClickhouseBackupError(
                     f"Conflicting cloud destination for backup {backup.name}"
                 )
@@ -1064,15 +1066,6 @@ class BackupCopier:
             raise ClickhouseBackupError(
                 f'Target prefix "{prefix}" already contains data'
             )
-
-    @staticmethod
-    def _cloud_location(storage: dict, path: str) -> CloudStorageSource:
-        """Describe a cloud destination without credentials."""
-        return {
-            "endpoint_url": storage["credentials"]["endpoint_url"],
-            "bucket": storage["credentials"]["bucket"],
-            "path": path,
-        }
 
     def _raw_export(self, backup: BackupMetadata) -> bool:
         """Identify a bytewise copy whose payload has its own key identity."""
@@ -1498,10 +1491,7 @@ class BackupCopier:
             target_meta.state == BackupState.CREATED
             and target_meta.cloud_storage.requires_source_bucket
         ):
-            storage, path = self._get_target_cloud_storage()
-            target_meta.cloud_storage.source = self._cloud_location(
-                storage, os.path.join(path, target_meta.name)
-            )
+            target_meta.cloud_storage.source = self._cloud_location(target_meta.name)
         scopes = {scope.value: status.value for scope, status in statuses.items()}
         target_meta.copy_scopes = dict(statuses)
         target_meta.copy_updated_at = now()
@@ -3749,10 +3739,17 @@ class BackupCopier:
                     f"Missing cloud metadata of {table.database}.{table.name}/{disk}/{part.name}"
                 )
 
-    def _get_target_cloud_storage(self) -> tuple[dict, str]:
-        """
-        Return storage config and path where objects of object storage disks are copied to.
-        """
+    def _get_cloud_credentials(self, side: str) -> dict:
+        """Read each cloud profile once, including when verifying an earlier scope."""
+        if side not in self._cloud_credentials:
+            self._cloud_credentials[side] = cloud_credentials(
+                self._copy_config["cloud_storage"][side],
+                self._target_storage if side == "target" else None,
+            )
+        return self._cloud_credentials[side]
+
+    def _cloud_location(self, name: str = "") -> CloudStorageSource:
+        """Check the target of an existing copy without loading its credentials."""
         conf = self._copy_config["cloud_storage"]["target"]
         if not conf.get("bucket"):
             raise ConfigurationError(
@@ -3760,23 +3757,25 @@ class BackupCopier:
                 '(option --target-cloud-storage-bucket or "copy.cloud_storage.target.bucket" config option)'
             )
 
-        credentials = self._target_storage["credentials"]
-        endpoint_url = conf.get("endpoint_url") or credentials["endpoint_url"]
-        aws_config_file = credentials.get("aws_config_file")
-        if conf.get("access_key_id"):
-            credentials = conf
-            aws_config_file = None
+        prefix = _key(conf.get("path")).rstrip("/")
+        return {
+            "endpoint_url": conf.get("endpoint_url")
+            or self._target_storage["credentials"]["endpoint_url"],
+            "bucket": conf["bucket"],
+            "path": os.path.join(prefix, name) if name else prefix,
+        }
 
+    def _get_target_cloud_storage(self) -> tuple[dict, str]:
+        """Return the client configuration and prefix for the cloud objects."""
+        location = self._cloud_location()
         storage = make_storage_config(
             self._target_storage,
-            endpoint_url=endpoint_url,
-            bucket=conf["bucket"],
-            access_key_id=credentials.get("access_key_id"),
-            secret_access_key=credentials.get("secret_access_key"),
-            aws_config_file=aws_config_file,
+            location["endpoint_url"],
+            location["bucket"],
+            **self._get_cloud_credentials("target"),
         )
         _inherit_proxy_resolver(storage, self._target_storage)
-        return storage, _key(conf.get("path") or "").rstrip("/")
+        return storage, location["path"]
 
     def _get_source_cloud_storage(
         self, backup: BackupMetadata | CloudStorageBackup, disk_name: str
@@ -3785,7 +3784,8 @@ class BackupCopier:
         Return storage config, original key prefix (None if unknown), and optional path override.
         """
         conf = self._copy_config["cloud_storage"]["source"]
-        disk_location = self._get_disk_location(disk_name)
+        disk = self._get_disk_config(disk_name) or {}
+        disk_location = get_s3_disk_location(disk)
         if backup.cloud_storage.source:
             # Data was copied out of the disk by previous copying of the backup.
             source = backup.cloud_storage.source
@@ -3822,26 +3822,8 @@ class BackupCopier:
         endpoint_url = conf.get("endpoint_url") or endpoint_url
         bucket = conf.get("bucket") or bucket
 
-        aws_config_file = None
-        if conf.get("access_key_id"):
-            credentials = (conf["access_key_id"], conf.get("secret_access_key"))
-        else:
-            disk_keys = self._get_disk_credentials(disk_name)
-            if disk_keys is None:
-                aws_config_file = self._storage["credentials"].get("aws_config_file")
-            credentials = disk_keys or (
-                self._storage["credentials"]["access_key_id"],
-                self._storage["credentials"]["secret_access_key"],
-            )
-
-        storage = make_storage_config(
-            self._storage,
-            endpoint_url=endpoint_url,
-            bucket=bucket,
-            access_key_id=credentials[0],
-            secret_access_key=credentials[1],
-            aws_config_file=aws_config_file,
-        )
+        auth = self._get_cloud_credentials("source") or self._get_disk_credentials(disk)
+        storage = make_storage_config(self._storage, endpoint_url, bucket, **auth)
         _inherit_proxy_resolver(storage, self._storage)
         return (
             storage,
@@ -3859,20 +3841,12 @@ class BackupCopier:
             return None
         return disks.get(disk_name) if disks else None
 
-    def _get_disk_location(self, disk_name: str) -> tuple[str, str, str] | None:
-        """
-        Return endpoint URL, bucket and key prefix of the object storage disk from ClickHouse config.
-        Support path-style and S3 virtual-host endpoints.
-        """
-        return get_s3_disk_location(self._get_disk_config(disk_name) or {})
-
-    def _get_disk_credentials(self, disk_name: str) -> tuple[str, str] | None:
-        disk_config = self._get_disk_config(disk_name) or {}
-        access_key_id = disk_config.get("access_key_id")
-        secret_access_key = disk_config.get("secret_access_key")
-        if isinstance(access_key_id, str) and isinstance(secret_access_key, str):
-            return access_key_id, secret_access_key
-        return None
+    def _get_disk_credentials(self, disk: dict) -> dict:
+        """Use the disk's static keys or inherit the backup storage credentials."""
+        keys = static_credentials(disk)
+        if all(isinstance(value, str) for value in keys.values()):
+            return keys
+        return cloud_credentials({}, self._storage)
 
     def _leave_out_confirmed_objects(
         self, backup: BackupMetadata, plan: _CopyPlan, result: BackupCopyResult

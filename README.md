@@ -598,10 +598,10 @@ Behavior and limitations:
   cloud-data copy cannot be encrypted again. Encrypting data of backups created with
   `cloud_storage.copy_data=true` is not supported.
   Restore decrypts encrypted blobs into `restore.cloud_storage.decryption_staging` before
-  creating the temporary ClickHouse disk. By default staging uses the destination disk's
-  endpoint, bucket and credentials; disks without static credentials use the storage SDK's
-  normal environment/provider chain. Overriding the staging endpoint or bucket requires both
-  `access_key_id` and `secret_access_key`.
+  copying them to the destination disk. By default, staging uses that disk's endpoint,
+  bucket and credentials. If the disk has no static keys, the storage SDK uses its default
+  credential provider chain. If you set a staging endpoint or bucket, also set staging
+  credentials. Use a staging prefix separate from live data.
   Restore clears the default staging directory before and after use. A configured path or a default
   shared by several owner/disk pairs gets a separate subdirectory per pair. Each staging root must
   be disjoint from all selected encrypted sources on the same storage. Serialize restores that use
@@ -623,9 +623,27 @@ Behavior and limitations:
   For version-5 metadata containing full object keys, a source path override replaces the original
   prefix from stored source metadata or disk configuration. If the original prefix is unknown,
   an explicit path must be nonempty and every full key must start with `<path>/`.
-  Restore reads encrypted external objects in the backup bucket with backup-storage credentials.
-  Other external reads use the destination disk credentials. To restrict backup-credential reads,
-  set `restore.cloud_storage.allowed_backup_prefix` to a nonempty prefix such as `cloud-data/shard1`.
+  By default, restore uses backup-storage credentials for objects stored in the backup and
+  for encrypted external objects in the backup bucket. Other external reads use the destination
+  disk credentials. To override either source or staging credentials, set a static key pair
+  or an `aws_config_file` with `credential_process` in the `[default]` profile. Use only one
+  method per section. For example, you can read with static keys and stage with a profile.
+
+  ```yaml
+  restore:
+    cloud_storage:
+      source:
+        access_key_id: <source-access-key>
+        secret_access_key: <source-secret-key>
+      decryption_staging:
+        bucket: restore-staging
+        aws_config_file: /etc/ch-backup/staging.aws
+  ```
+
+  Session tokens require `clickhouse-disks` 24.6 or later. To copy between disks with
+  separate permissions on the same S3 endpoint, use 25.1 or later.
+  To restrict reads from the backup bucket during decryption, set
+  `restore.cloud_storage.allowed_backup_prefix` to a nonempty prefix such as `cloud-data/shard1`.
   Restore rejects sources outside that directory before staging. The default `null` allows any prefix.
   A recorded endpoint must match a configured disk or backup-storage endpoint. To use another endpoint,
   set `--cloud-storage-source-endpoint` explicitly. A null endpoint selects the AWS default.

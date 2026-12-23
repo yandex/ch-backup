@@ -49,12 +49,13 @@ from ch_backup.exceptions import (
     TerminatingSignal,
 )
 from ch_backup.storage.engine.base import PipeLineCompatibleStorageEngine
+from ch_backup.storage.engine.s3.s3_client_factory import S3ClientFactory
 from ch_backup.storage.metadata_archive import (
     MetadataFiles,
     TemporaryMetadataArchive,
     spool_metadata,
 )
-from ch_backup.storage.object_copy import CopyEntry, storage_id
+from ch_backup.storage.object_copy import CopyEntry, storage_id, validate_aws_config
 from ch_backup.util import now
 
 TIME_FORMAT = "%Y-%m-%d %H:%M:%S %z"
@@ -203,6 +204,8 @@ class FakeLayout:
     get_table_data_files = BackupLayout.get_table_data_files
     check_data_part_files = BackupLayout.check_data_part_files
     matches_legacy_tar_size = BackupLayout.matches_legacy_tar_size
+    export_is_published = BackupLayout.export_is_published
+    export_matches_publication = BackupLayout.export_matches_publication
     # Reuse the production tar/encryption size check with the in-memory storage.
     # pylint: disable=protected-access
     _target_part_size = BackupLayout._target_part_size
@@ -222,6 +225,7 @@ class FakeLayout:
         use_light_meta=False,
         *,
         allow_pending=False,
+        fallback_to_full=True,
     ):
         if backup_name in self.pending and not allow_pending:
             raise StorageError(f"Backup {backup_name} is pending deletion")
@@ -799,7 +803,18 @@ def test_no_server_side_copy_with_different_credentials() -> None:
     assert [e.server_side for e in ctx.target_layout.copied] == [False]
 
 
-def test_server_side_copy_cache_respects_credentials() -> None:
+def _assert_signing_key(storage: dict, key: str) -> None:
+    """Check which access key signs the request without contacting S3."""
+    client = S3ClientFactory(storage).create_s3_client()
+    request = client.generate_presigned_url("list_buckets")
+    assert f"={key}" in request
+
+
+@pytest.mark.parametrize(
+    "profiles", [(), ("source",), ("target",), ("source", "target")]
+)
+def test_server_side_copy_cache_respects_credentials(aws_profile, profiles):
+    """Use distinct disk credentials even when the backup buckets support native copy."""
     ctx = _cloud_storage_context()
     ctx.target_config["copy"]["server_side_copy_mode"] = "auto"
     ctx.target_config["copy"]["cloud_storage"]["target"]["bucket"] = DST_BUCKET
@@ -807,12 +822,23 @@ def test_server_side_copy_cache_respects_credentials() -> None:
         "endpoint"
     ] = f"{ENDPOINT}/{SRC_BUCKET}/data/"
     _with_files(ctx, "b1", {"metadata/databases.tar": 100})
+    cloud = ctx.target_config["copy"]["cloud_storage"]
+    for side in ("source", "target"):
+        if side in profiles:
+            cloud[side]["aws_config_file"] = aws_profile(side)
+        elif profiles:
+            cloud[side].update(access_key_id=side, secret_access_key=side + "-secret")
 
-    ctx.copy(["b1"])
+    assert ctx.copy(["b1"]) == (["b1"], [])
 
     entries = [e for e in ctx.target_layout.copied if e.dst_path.startswith("copies/")]
     assert len(entries) == 2
     assert all(not entry.server_side for entry in entries)
+    for side in profiles:
+        Path(cloud[side]["aws_config_file"]).unlink()
+    _assert_signing_key(entries[0].src_storage, "source" if profiles else "disk_key")
+    _assert_signing_key(entries[0].dst_storage, "target" if profiles else "key")
+    assert ctx.copy(["b1"]) == ([], ["b1"])
 
 
 @pytest.mark.parametrize("credential", ["access_key_id", "secret_access_key"])
@@ -1375,6 +1401,26 @@ def test_cloud_storage(backup_name: str) -> None:
     }
 
 
+@pytest.mark.parametrize("side", ["source", "target"])
+def test_cloud_copy_validates_profiles_only_for_used_scopes(tmp_path, side):
+    """A bad cloud profile must not prevent independent work."""
+    ctx = _cloud_storage_context()
+    profile = tmp_path / "invalid"
+    profile.write_text("[default]\nregion=us-east-1\n")
+    ctx.target_config["copy"]["cloud_storage"][side]["aws_config_file"] = str(profile)
+    with pytest.raises(ConfigurationError, match="credential_process"):
+        ctx.copy()
+    assert not ctx.target_layout.uploaded and not ctx.target_layout.copied
+
+    ctx.layout.backups["local"] = _backup("local")
+    _with_files(ctx, "local", {"metadata/a.tar": 1})
+    with pytest.raises(ClickhouseBackupError, match="Copy failed for 1 backup.*b1"):
+        ctx.copy(keep_going=True)
+    assert set(ctx.target_layout.backups) == {"local"}
+    assert set(ctx.copied_paths()) == {"ch_backup/local/metadata/a.tar"}
+    assert ctx.copy(["b1"], scopes=["files"]) == (["b1"], [])
+
+
 def test_cloud_storage_data_encryption_requires_key() -> None:
     ctx = _cloud_storage_context()
     ctx.target_config["copy"]["cloud_storage"]["encrypt_data"] = True
@@ -1599,9 +1645,21 @@ def test_unmappable_full_key_override_fails_before_writes(
 
 
 @pytest.mark.parametrize("version", [3, 5])
-def test_explicit_cloud_source_without_disk_configuration(version: int) -> None:
+@pytest.mark.parametrize("profiles", [False, True])
+def test_explicit_cloud_source_without_disk_configuration(
+    version, profiles, aws_profile
+):
     ctx = _cloud_storage_context()
     ctx.ch_config.config = {}
+    if profiles:
+        for side, config in (("source", ctx.config), ("target", ctx.target_config)):
+            storage = config["storage"]
+            keys = storage["credentials"]
+            del keys["access_key_id"], keys["secret_access_key"]
+            keys["aws_config_file"] = aws_profile(side)
+            validate_aws_config(storage)
+            Path(keys["aws_config_file"]).unlink()
+            _assert_signing_key(storage, side)
     ctx.target_config["copy"]["cloud_storage"]["source"]["bucket"] = "source"
     ctx.layout.cloud_storage_files["ch_backup/b1/disks/s3/db1/t1.tar.gz"] = [
         (
@@ -1611,7 +1669,7 @@ def test_explicit_cloud_source_without_disk_configuration(version: int) -> None:
             ),
         )
     ]
-    ctx.copy(["b1"])
+    assert ctx.copy(["b1"]) == (["b1"], [])
     entries = [
         e
         for e in ctx.target_layout.copied
@@ -1621,6 +1679,8 @@ def test_explicit_cloud_source_without_disk_configuration(version: int) -> None:
     assert all(
         e.src_storage["credentials"]["endpoint_url"] == ENDPOINT for e in entries
     )
+    _assert_signing_key(entries[0].src_storage, "source" if profiles else "key")
+    _assert_signing_key(entries[0].dst_storage, "target" if profiles else "key")
 
 
 def test_copy_rejects_unconfigured_stored_endpoint_before_requests() -> None:
@@ -1648,9 +1708,10 @@ def test_copy_rejects_unconfigured_stored_endpoint_before_requests() -> None:
 
 @pytest.mark.parametrize("endpoint_override", [None, "http://other-s3:9000"])
 @pytest.mark.parametrize("default_endpoint", [False, True])
+@pytest.mark.parametrize("profiles", [False, True])
 def test_cloud_storage_of_copied_backup(
-    endpoint_override: str | None, default_endpoint: bool
-) -> None:
+    endpoint_override, default_endpoint, profiles, aws_profile, monkeypatch
+):
     ctx = _cloud_storage_context()
     ctx.ch_config.config = {}
     configured_endpoint = None if default_endpoint else ENDPOINT
@@ -1658,6 +1719,11 @@ def test_cloud_storage_of_copied_backup(
     ctx.target_config["storage"]["credentials"]["endpoint_url"] = configured_endpoint
     if default_endpoint:
         ctx.store.buckets[("s3", None, SRC_BUCKET)] = ctx.src_objects
+    if profiles:
+        cloud = ctx.target_config["copy"]["cloud_storage"]
+        for side in ("source", "target"):
+            cloud[side]["aws_config_file"] = aws_profile(side)
+        ctx.target_config["storage"]["boto_config"]["region_name"] = "eu-central-1"
     source_endpoint = endpoint_override or configured_endpoint
     ctx.layout.backups["b1"].cloud_storage.source = {
         "endpoint_url": (source_endpoint or "https://s3.amazonaws.com") + "/",
@@ -1668,7 +1734,19 @@ def test_cloud_storage_of_copied_backup(
         "endpoint_url"
     ] = endpoint_override
 
-    ctx.copy(["b1"])
+    assert ctx.copy(["b1"]) == (["b1"], [])
+    entries = [
+        e
+        for e in ctx.target_layout.copied
+        if e.dst_storage["credentials"]["bucket"] == "disk-copy"
+    ]
+    if default_endpoint and profiles:
+        target = entries[0].dst_storage
+        assert target["credentials"]["endpoint_url"] is None
+        monkeypatch.setenv("AWS_ENDPOINT_URL_S3", "https://other.invalid")
+        client = S3ClientFactory(target).create_s3_client()
+        assert client.meta.endpoint_url == "https://s3.eu-central-1.amazonaws.com"
+        assert "target" in client.generate_presigned_url("list_buckets")
 
     assert {
         (
@@ -1676,8 +1754,7 @@ def test_cloud_storage_of_copied_backup(
             e.src_storage["credentials"]["bucket"],
             e.src_path,
         )
-        for e in ctx.target_layout.copied
-        if e.dst_storage["credentials"]["bucket"] == "disk-copy"
+        for e in entries
     } == {
         (source_endpoint, "copied-disk-data", "prev/b1/xyz/aaa"),
         (source_endpoint, "copied-disk-data", "prev/b1/xyz/bbb"),
@@ -4895,6 +4972,17 @@ def test_export_of_staged_cloud_owner(embedded: bool) -> None:
     )
     assert payload.encrypt == (not embedded)
     assert payload.dst_size > 100
+
+    full = ctx.target_layout.backups["child"]
+    ctx.target_layout.descriptors["child"] = CloudStorageBackup(
+        "child", full.cloud_storage
+    )
+    target = ctx.target_config["copy"]["cloud_storage"]["target"]
+    target["aws_config_file"] = "/missing/profile"
+    assert ctx.copy(["child"], scopes=["cloud_storage"]) == ([], ["child"])
+    target["path"] = "elsewhere"
+    with pytest.raises(ClickhouseBackupError, match="Conflicting cloud destination"):
+        ctx.copy(["child"], scopes=["cloud_storage"])
 
 
 def test_completed_copy_accepts_missing_source_identity():
