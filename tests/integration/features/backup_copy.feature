@@ -1166,6 +1166,74 @@ Feature: Copy backups to another storage
       | configured source bucket | cloud-storage-02 | {{ conf.s3.access_key_id }} | {{ conf.s3.access_secret_key }} | cloud-storage-02 | copy/87654321T123456_decrypted/ |
       | another bucket           | cloud-storage-01 | {{ conf.s3.access_key_id }} | {{ conf.s3.access_secret_key }} | cloud-storage-01 | copy/87654321T123456/           |
 
+  @require_version_25.1
+  Scenario Outline: Copy, restore and delete with separate S3 credentials (encrypt_data=<encrypt_data>)
+    Given S3 user metadata can access only bucket ch-backup
+    And S3 user source can access only bucket cloud-storage-01
+    And S3 user payload can access only bucket ch-backup-copy
+    And the s3 disk on clickhouse02 can access only bucket cloud-storage-02
+    And we have executed queries on clickhouse01
+    """
+    CREATE DATABASE test_db;
+    CREATE TABLE test_db.cold (n UInt32) ENGINE = MergeTree ORDER BY n SETTINGS storage_policy = 's3';
+    INSERT INTO test_db.cold VALUES (1), (2);
+    """
+    And we have created clickhouse01 clickhouse backup
+    """
+    name: independent
+    """
+    And ch-backup configuration on clickhouse02
+    """
+    storage:
+        credentials: {access_key_id: metadata-key, secret_access_key: metadata-secret}
+    copy:
+        cloud_storage:
+            encrypt_data: <encrypt_data>
+            source: {bucket: cloud-storage-01, <source_credentials>}
+            target: {bucket: ch-backup-copy, path: payload, aws_config_file: /tmp/payload.aws}
+    restore:
+        cloud_storage:
+            source: {aws_config_file: /tmp/payload.aws}
+            decryption_staging: {bucket: cloud-storage-01, aws_config_file: /tmp/source.aws}
+    """
+    When we put following info in "/tmp/source.aws" at clickhouse02
+    """
+    [default]
+    credential_process = echo '{"Version":1,"AccessKeyId":"source-key","SecretAccessKey":"source-secret"}'
+    """
+    And we put following info in "/tmp/payload.aws" at clickhouse02
+    """
+    [default]
+    credential_process = echo '{"Version":1,"AccessKeyId":"payload-key","SecretAccessKey":"payload-secret"}'
+    """
+    And we execute command on clickhouse02
+    """
+    ch-backup -c /etc/yandex/ch-backup/ch-backup.conf copy independent \
+        --target-config-parameter backup.path_root '"copied/"'
+    """
+    Given ch-backup configuration on clickhouse02
+    """
+    backup: {path_root: copied/}
+    """
+    When we put object in S3
+    """
+    {bucket: cloud-storage-01, path: payload/independent/stale, data: stale}
+    """
+    And we restore clickhouse backup "independent" to clickhouse02
+    Then s3 bucket ch-backup-copy contains objects with prefix "payload/independent/"
+    And s3 bucket cloud-storage-01 contains <staging> with prefix "payload/independent/"
+    When we execute command on clickhouse02
+    """
+    ch-backup -c /etc/yandex/ch-backup/ch-backup.conf delete independent --delete-cloud-storage-data
+    """
+    Then s3 bucket ch-backup-copy contains no objects with prefix "payload/independent/"
+    And we got same clickhouse data at clickhouse01 clickhouse02
+
+    Examples:
+      | encrypt_data | source_credentials                                          | staging    |
+      | false        | access_key_id: source-key, secret_access_key: source-secret | objects    |
+      | true         | aws_config_file: /tmp/source.aws                            | no objects |
+
   # A copy prefix can contain foreign objects, and cleanup is optional.
   # Exercise both CLI choices against real storage and restore the original backup.
   @require_version_22.8
