@@ -111,8 +111,9 @@ def interrupt_inplace_copy(filename: str, arguments: list[str]) -> None:
     # pylint: disable=too-many-positional-arguments
     def interrupted_copy(manager, from_disk, from_path, to_disk, to_path, _tag):
         # pylint: disable=protected-access
-        source = Path(manager._ch_ctl.get_disk(from_disk).path) / from_path / filename
-        target = Path(manager._ch_ctl.get_disk(to_disk).path) / to_path
+        disks = manager._ch_availible_disks
+        source = Path(disks[from_disk].path) / from_path / filename
+        target = Path(disks[to_disk].path) / to_path
         target.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source, target / filename)
         metadata = parse_object_storage_metadata(source.read_bytes())
