@@ -2505,6 +2505,13 @@ class BackupCopier:
         """Check individual cloud commits when the manifest is still a resume view."""
         if part.disk_name not in owner.cloud_storage.disks:
             return owner.state.has_published_parts
+        # Existing links can point to complete backups predating copy scopes.
+        if (
+            owner.state == BackupState.CREATED
+            and not owner.copy_scopes
+            and owner.cloud_part_journal is None
+        ):
+            return True
         if not owner.can_own_cloud_parts():
             return False
         if owner.cloud_part_journal is None:

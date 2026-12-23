@@ -110,11 +110,8 @@ def test_cloud_copy_after_owner_deletion(completed):
     assert transferred == (not completed)
 
 
-@pytest.mark.parametrize(
-    "scopes,expected",
-    [(None, "owner"), ({}, None), ({"cloud_storage": "future"}, None)],
-)
-def test_partial_owner_distinguishes_legacy_and_unrecognized_scopes(scopes, expected):
+@pytest.mark.parametrize("scopes", [None, {}, {"cloud_storage": "future"}])
+def test_partial_owner_requires_explicit_cloud_completion(scopes):
     ctx = _owner_context()
     _add_same_source(ctx, "child")
     ctx.copy(["owner"])
@@ -125,11 +122,29 @@ def test_partial_owner_distinguishes_legacy_and_unrecognized_scopes(scopes, expe
         del data["meta"]["copy"]["scopes"]
     else:
         data["meta"]["copy"]["scopes"] = scopes
-    # Partial deletion rewrites the manifest before another copy can discover it.
-    saved = type(owner).load(data).dump()
-    ctx.target_layout.backups["owner"] = type(owner).load(saved)
+    ctx.target_layout.backups["owner"] = type(owner).load(data)
     ctx.copy(["child"])
-    assert ctx.target_layout.backups["child"].get_parts()[0].link == expected
+    assert ctx.target_layout.backups["child"].get_parts()[0].link is None
+
+
+def test_failed_light_only_delete_excludes_stale_cloud_owner(monkeypatch):
+    ctx = _owner_context()
+    _add_same_source(ctx, "child")
+    ctx.copy(["owner"])
+    ctx.target_layout.backups["owner"].state = BackupState.PARTIALLY_DELETED
+    get_backup = ctx.target_layout.get_backup
+
+    def read(name, use_light_meta=False, **kwargs):
+        backup = get_backup(name, use_light_meta=use_light_meta, **kwargs)
+        if name == "owner" and use_light_meta:
+            backup.state = BackupState.FAILED
+        return backup
+
+    monkeypatch.setattr(ctx.target_layout, "get_backup", read)
+    ctx.target_layout.copied.clear()
+    ctx.copy(["child"])
+    assert ctx.target_layout.backups["child"].get_parts()[0].link is None
+    assert "data/xyz/bbb" in ctx.copied_paths()
 
 
 @pytest.mark.parametrize("window", [0, 1])

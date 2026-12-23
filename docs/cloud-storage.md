@@ -34,8 +34,9 @@ Copy can skip transferring a part if the destination already has the same source
 objects in a form that restore can read. To discover a new owner, copy uses the same
 `copy.deduplication_age_limit` as the files scope. Zero disables discovery. A positive
 window includes completed copies, surviving parts of partially deleted copies
-and parts published by unfinished copies. When the manifest records copy scopes,
-reuse requires a completed cloud scope or a durable record for the specific part.
+and parts published by unfinished copies. Copy checks both the light and full
+manifests because a failed deletion can leave stale full metadata. Reuse requires
+an explicitly completed cloud scope or a durable record for the specific part.
 The window starts at the physical owner’s original start time. A newer reference
 does not extend it. A freeze or a mutation can change part
 metadata while leaving those objects unchanged. A fingerprint identifies the original
