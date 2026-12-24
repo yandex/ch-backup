@@ -423,10 +423,10 @@ def test_failed_journal_uploads_keep_bounded_retry_chunks() -> None:
     for i in range(40):
         context.record(_entry(str(i)))
         context.flush()
-    assert len(context._buffer) == 40
+    assert len(context._journal._buffer) == 40
     engine.upload_error = None
     context.flush(force=True)
-    assert not context._buffer
+    assert not context._journal._buffer
     for data in engine.objects.values():
         assert len(gzip.decompress(data).splitlines()) <= 3
     resumed = _context(engine)
