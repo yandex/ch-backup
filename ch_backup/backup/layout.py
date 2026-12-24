@@ -36,6 +36,8 @@ from ch_backup.backup.cloud_cleanup import (
 from ch_backup.backup.metadata import (
     BackupMetadata,
     BackupState,
+    CopyScope,
+    CopyScopeStatus,
     DetachedPartMetadata,
     PartMetadata,
     split_part_name,
@@ -861,12 +863,15 @@ class BackupLayout:
         return self.export_matches_publication(backup, light)
 
     def export_matches_publication(
-        self, backup: BackupMetadata, light: BackupMetadata | None
+        self,
+        backup: BackupMetadata,
+        light: BackupMetadata | None,
+        *,
+        skip_cloud_storage: bool = False,
     ) -> bool:
         """Compare full and light metadata and read the cloud descriptor when required."""
         if (
             light is None
-            or not backup.state.has_published_parts
             or (
                 light.start_time,
                 light.hostname,
@@ -886,6 +891,19 @@ class BackupLayout:
             or light.cloud_storage.dump() != backup.cloud_storage.dump()
         ):
             return False
+        if not backup.state.has_published_parts:
+            # A failed deletion can leave files marked completed after removing parts.
+            return (
+                skip_cloud_storage
+                and backup.copy_reencrypted is True
+                and light.copy_reencrypted is True
+                and backup.state == BackupState.CREATING
+                and backup.copy_scopes
+                == {
+                    CopyScope.FILES: CopyScopeStatus.COMPLETED,
+                    CopyScope.CLOUD_STORAGE: CopyScopeStatus.PENDING,
+                }
+            )
         if not backup.cloud_storage.enabled:
             return True
         cloud = self.get_cloud_storage_backup(backup.name)

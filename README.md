@@ -412,8 +412,14 @@ Behavior and limitations:
   object-storage disks are unsupported. Before creating target backup metadata, the export
   checks that the backup prefix and any external cold prefix used in that run are empty.
 - For a staged export, run `--scope files` first. After it succeeds, the original
-  backup files and source backup key are no longer needed by this export. The subsequent
-  `--scope cloud_storage` run resumes the export and can overwrite matching keys. Choose
+  backup files and source backup key are no longer needed by this export.
+  While the copy is `creating` with `files: completed` and `cloud_storage: pending`,
+  use `ch-backup restore --skip-cloud-storage BACKUP` with the target key to restore
+  schemas and local data. If the cloud stage fails, retry it before restoring.
+  Restore rejects `failed` exports because an interrupted deletion can also leave
+  `files: completed` after removing parts. If you start a separate full restore
+  later, use a fresh `backup.restore_context_path` so it does not skip previously restored parts.
+  The subsequent `--scope cloud_storage` run resumes the export and can overwrite matching keys. Choose
   an empty cold prefix for this stage and keep it dedicated to the export on retries.
   Keep the original disk objects and their read credentials until
   `--scope cloud_storage` succeeds and the destination backup reaches `created`.
