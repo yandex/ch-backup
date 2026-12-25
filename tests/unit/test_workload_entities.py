@@ -6,6 +6,7 @@ from unittest.mock import MagicMock, call
 
 import pytest
 
+from ch_backup.backup.metadata import BackupMetadata
 from ch_backup.backup_context import BackupContext
 from ch_backup.clickhouse.client import ClickhouseError
 from ch_backup.clickhouse.config import ClickhouseConfig
@@ -14,6 +15,7 @@ from ch_backup.logic.workload_entities import (
     WorkloadEntitiesBackup,
     WorkloadEntity,
     get_config_workload_entity_names,
+    restorable_workload_entities,
 )
 
 CONFIG_ENTITIES = """
@@ -23,13 +25,25 @@ CONFIG_ENTITIES = """
 """
 
 
+@pytest.mark.parametrize("version", ["26.11.1.1", "26.12.1.1"])
+def test_restorable_workload_entities(version: str) -> None:
+    """Only backups from ClickHouse 26.12 and later can contain implicit entities."""
+    backup = BackupMetadata("backup", "1", version, "")
+    names = ["", "__server_cpu__", "user", "__server_memory__"]
+    for name in names:
+        backup.add_workload_entity(name)
+
+    expected = names if version == "26.11.1.1" else ["user"]
+    assert restorable_workload_entities(backup) == expected
+
+
 @pytest.fixture(name="restore_context")
 def fixture_restore_context() -> MagicMock:
     context = MagicMock()
     context.ch_ctl.ch_version_ge.return_value = True
     context.ch_config.config = {}
     context.ch_ctl.get_workload_entities.return_value = {
-        "io": (WorkloadEntityType.RESOURCE, "CREATE RESOURCE io (READ ANY DISK)")
+        ("io", WorkloadEntityType.RESOURCE): "CREATE RESOURCE io (READ ANY DISK)"
     }
     context.ch_ctl.format_query.side_effect = lambda query: query
     context.backup_meta.get_workload_entities.return_value = ["io"]
@@ -40,6 +54,8 @@ def fixture_restore_context() -> MagicMock:
 
 
 def test_restore_skips_identical_live_definition(restore_context: MagicMock) -> None:
+    existing = restore_context.ch_ctl.get_workload_entities.return_value
+    existing["io", WorkloadEntityType.WORKLOAD] = "CREATE WORKLOAD io"
     WorkloadEntitiesBackup().restore(restore_context)
 
     restore_context.ch_ctl.restore_workload_entity.assert_not_called()
@@ -71,7 +87,7 @@ def test_restore_replaces_changed_definition(
     replacement: str,
 ) -> None:
     restore_context.ch_ctl.get_workload_entities.return_value = {
-        "io": (entity_type, old)
+        ("io", entity_type): old
     }
     restore_context.backup_layout.get_workload_entity_create_statement.return_value = (
         new
@@ -83,8 +99,11 @@ def test_restore_replaces_changed_definition(
 
 
 def test_restore_rejects_type_mismatch(restore_context: MagicMock) -> None:
+    restore_context.ch_ctl.ch_version_ge.side_effect = (
+        lambda version: version == "24.11"
+    )
     restore_context.ch_ctl.get_workload_entities.return_value = {
-        "io": (WorkloadEntityType.WORKLOAD, "CREATE WORKLOAD io")
+        ("io", WorkloadEntityType.WORKLOAD): "CREATE WORKLOAD io"
     }
 
     with pytest.raises(RuntimeError, match="'io'.*type mismatch"):
@@ -134,7 +153,8 @@ def test_restore_creates_missing_entities_in_dependency_order(
 
 def test_restore_uses_existing_parent(restore_context: MagicMock) -> None:
     restore_context.ch_ctl.get_workload_entities.return_value = {
-        "root": (WorkloadEntityType.WORKLOAD, "CREATE WORKLOAD root")
+        ("root", WorkloadEntityType.WORKLOAD): "CREATE WORKLOAD root",
+        ("root", WorkloadEntityType.RESOURCE): "CREATE RESOURCE root (READ ANY DISK)",
     }
     restore_context.backup_meta.get_workload_entities.return_value = ["child"]
     restore_context.backup_layout.get_workload_entity_create_statement.return_value = (
@@ -152,12 +172,12 @@ def test_restore_uses_existing_parent(restore_context: MagicMock) -> None:
     "existing",
     [
         {},
-        {"root": (WorkloadEntityType.RESOURCE, "CREATE RESOURCE root (READ ANY DISK)")},
+        {("root", WorkloadEntityType.RESOURCE): "CREATE RESOURCE root (READ ANY DISK)"},
     ],
     ids=["missing-parent", "resource-parent"],
 )
 def test_restore_rejects_unavailable_parent(
-    restore_context: MagicMock, existing: dict[str, tuple[WorkloadEntityType, str]]
+    restore_context: MagicMock, existing: dict[tuple[str, WorkloadEntityType], str]
 ) -> None:
     restore_context.ch_ctl.get_workload_entities.return_value = existing
     restore_context.backup_meta.get_workload_entities.return_value = ["child"]
@@ -178,7 +198,7 @@ def _context(
     ch_ctl = MagicMock()
     ch_ctl.ch_version_ge.return_value = True
     ch_ctl.get_workload_entities.return_value = {
-        name: (WorkloadEntity.from_create_statement(statement).type, statement)
+        (name, WorkloadEntity.from_create_statement(statement).type): statement
         for name, statement in on_server.items()
     }
     ch_ctl.format_query.side_effect = lambda query: query
@@ -254,10 +274,12 @@ def test_config_entity_names(config: str | dict) -> None:
     """
     ch_config = SimpleNamespace(config={"resources_and_workloads": config})
 
-    assert get_config_workload_entity_names(cast(ClickhouseConfig, ch_config)) == {
-        "xml_s3_read",
-        "xml_all",
-        "xml_production",
+    assert get_config_workload_entity_names(
+        cast(ClickhouseConfig, ch_config), by_type=True
+    ) == {
+        ("xml_s3_read", WorkloadEntityType.RESOURCE),
+        ("xml_all", WorkloadEntityType.WORKLOAD),
+        ("xml_production", WorkloadEntityType.WORKLOAD),
     }
 
 

@@ -10,6 +10,7 @@ from kazoo.exceptions import LockTimeout, NoNodeError
 from ch_backup import logging
 from ch_backup.backup_context import BackupContext
 from ch_backup.clickhouse.models import Table
+from ch_backup.clickhouse.schema import same_table_schema
 from ch_backup.clickhouse.storage_schema import (
     StorageSchemaChange,
     StorageSchemaError,
@@ -18,7 +19,7 @@ from ch_backup.clickhouse.storage_schema import (
     replicated_engine_path,
 )
 from ch_backup.exceptions import ClickhouseBackupError
-from ch_backup.util import compare_schema, replace_macros
+from ch_backup.util import replace_macros
 
 
 class StorageSchemaKeeperError(ClickhouseBackupError):
@@ -203,9 +204,7 @@ class StorageSchemaRestore:
             table = by_name.get((current.database, current.name))
             if table is None and current.uuid is not None and current.uuid != "":
                 table = by_uuid.get(current.uuid)
-            if table is not None and not compare_schema(
-                current.create_statement, table.create_statement
-            ):
+            if table is not None and not same_table_schema(current, table):
                 # Cloud parts are intentionally skipped, so DROP could discard
                 # data that this restore will never replace. Abort the whole
                 # preflight, also with keep-going, before database-level drops.

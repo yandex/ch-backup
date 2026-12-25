@@ -271,7 +271,7 @@ Feature: Full backup of cloud storage data
 
   @object_storage_copy
   @require_version_24.1
-  Scenario: Repeated backup of an unchanged table copies no data
+  Scenario Outline: Repeated backup of an unchanged table with <storage> parts
     Given we have executed queries on clickhouse01
     """
     CREATE DATABASE IF NOT EXISTS test_db;
@@ -283,11 +283,21 @@ Feature: Full backup of cloud storage data
     ENGINE = MergeTree()
     PARTITION BY CounterID
     ORDER BY UserID
-    SETTINGS storage_policy = 's3';
+    SETTINGS storage_policy = 's3', min_bytes_for_full_part_storage = <min_bytes>;
 
     INSERT INTO test_db.table_s3 SELECT 0, number, repeat('a', 256) FROM system.numbers LIMIT 1000;
     INSERT INTO test_db.table_s3 SELECT 1, number, repeat('b', 256) FROM system.numbers LIMIT 1000;
     INSERT INTO test_db.table_s3 SELECT 2, number, repeat('c', 256) FROM system.numbers LIMIT 1000;
+    """
+    When we execute query on clickhouse01
+    """
+    SELECT count() FROM system.parts
+    WHERE database = 'test_db' AND table = 'table_s3' AND active
+    {% if ch_version_ge('26.12') %}AND part_storage_type = '<storage>'{% endif %}
+    """
+    Then we get response
+    """
+    3
     """
     When we create clickhouse01 clickhouse backup
     """
@@ -303,13 +313,22 @@ Feature: Full backup of cloud storage data
     """
     Then we got the following backups on clickhouse01
       | num | state   | data_count | link_count |
-      | 0   | created | 0          | 3          |
+      | 0   | created | <data>     | <links>    |
       | 1   | created | 3          | 0          |
-    And s3 bucket ch-backup contains no objects with prefix "ch_backup/test_backup2/cloud_storage/"
+    And s3 bucket ch-backup contains <objects> with prefix "ch_backup/test_backup2/cloud_storage/"
     When we delete all objects in s3 bucket cloud-storage-01
-    And we restore clickhouse backup #0 to clickhouse02
+    And we restore clickhouse backup "test_backup2" to clickhouse02
     Then the user's data equal to saved one on clickhouse02
     And data part checksums equal to saved ones on clickhouse02
+
+    Examples:
+      | storage | min_bytes | data | links | objects    |
+      | Full    | 0         | 0    | 3     | no objects |
+
+    @require_version_26.12
+    Examples:
+      | storage | min_bytes | data | links | objects |
+      | Packed  | 10000000  | 3    | 0     | objects |
 
   @object_storage_copy
   @require_version_24.1
@@ -325,7 +344,7 @@ Feature: Full backup of cloud storage data
     ENGINE = MergeTree()
     PARTITION BY CounterID
     ORDER BY UserID
-    SETTINGS storage_policy = 's3';
+    SETTINGS storage_policy = 's3', min_bytes_for_full_part_storage = 0;
 
     INSERT INTO test_db.table_s3 SELECT 0, number, repeat('a', 256) FROM system.numbers LIMIT 1000;
     INSERT INTO test_db.table_s3 SELECT 1, number, repeat('b', 256) FROM system.numbers LIMIT 1000;
@@ -355,6 +374,7 @@ Feature: Full backup of cloud storage data
     """
     DROP TABLE test_db.table_s3 SYNC;
     """
+    And we wait for S3 blob cleanup on clickhouse01
     Then s3 bucket cloud-storage-01 contains 0 objects
 
   @object_storage_copy
@@ -415,7 +435,7 @@ Feature: Full backup of cloud storage data
     ENGINE = MergeTree()
     PARTITION BY CounterID
     ORDER BY UserID
-    SETTINGS storage_policy = 's3';
+    SETTINGS storage_policy = 's3', min_bytes_for_full_part_storage = 0;
 
     INSERT INTO test_db.table_s3 SELECT 0, number, repeat('a', 256) FROM system.numbers LIMIT 1000;
     INSERT INTO test_db.table_s3 SELECT 1, number, repeat('b', 256) FROM system.numbers LIMIT 1000;
@@ -490,7 +510,7 @@ Feature: Full backup of cloud storage data
     ENGINE = MergeTree()
     PARTITION BY CounterID
     ORDER BY UserID
-    SETTINGS storage_policy = 's3';
+    SETTINGS storage_policy = 's3', min_bytes_for_full_part_storage = 0;
 
     INSERT INTO test_db.table_s3 SELECT 0, number, repeat('a', 256) FROM system.numbers LIMIT 1000;
     INSERT INTO test_db.table_s3 SELECT 1, number, repeat('b', 256) FROM system.numbers LIMIT 1000;

@@ -47,8 +47,10 @@ from ch_backup.encryption import calc_encrypted_size_from_config
 from ch_backup.exceptions import (
     BackupCheckError,
     BackupNotFound,
+    InvalidBackupStruct,
     StorageError,
 )
+from ch_backup.logic.workload_entities import restorable_workload_entities
 from ch_backup.storage.engine import get_storage_engine
 from ch_backup.storage.engine.s3 import S3RetryingError
 from ch_backup.util import list_dir_files, scan_dir_files
@@ -298,6 +300,11 @@ class BackupChecker:
         layout: BackupLayout, backup: BackupMetadata, problems: list[str]
     ) -> None:
         """Read the stored definitions required by restore."""
+        try:
+            workloads = restorable_workload_entities(backup)
+        except InvalidBackupStruct as error:
+            problems.append(str(error))
+            workloads = []
         definitions = (
             ("UDF", backup.get_udf(), layout.get_udf_create_statement),
             (
@@ -305,11 +312,7 @@ class BackupChecker:
                 backup.get_named_collections(),
                 layout.get_named_collection_create_statement,
             ),
-            (
-                "workload entity",
-                backup.get_workload_entities(),
-                layout.get_workload_entity_create_statement,
-            ),
+            ("workload entity", workloads, layout.get_workload_entity_create_statement),
             (
                 "HTTP handler",
                 backup.get_http_handlers(),

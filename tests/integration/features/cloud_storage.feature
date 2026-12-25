@@ -233,9 +233,10 @@ Feature: Backup & Clean & Restore
     """
     When we execute query on clickhouse01
     """
-    DROP TABLE test_db.deleted_table;
+    DROP TABLE test_db.deleted_table SYNC;
     """
     And we delete clickhouse01 clickhouse backup #0
+    And we wait for S3 blob cleanup on clickhouse01
     Then we got the following backups on clickhouse01
       | num | state | data_count | link_count | title |
     And s3 contains 0 objects
@@ -257,9 +258,15 @@ Feature: Backup & Clean & Restore
     | 11           |
 
     @require_version_26.8
+    @require_version_less_than_26.12
     Examples:
     | object_count |
     | 12           |
+
+    @require_version_26.12
+    Examples:
+    | object_count |
+    | 3            |
 
   Scenario: Restore succeeds when target node has no storage_configuration section
     # Regression test for: ClickHouseTemporaryDisks.__enter__ raised KeyError when
@@ -942,7 +949,7 @@ Feature: Backup & Clean & Restore
     CREATE DATABASE IF NOT EXISTS test_db;
     CREATE TABLE test_db.restore_retry (id UInt64, payload String)
     ENGINE = MergeTree ORDER BY id
-    SETTINGS storage_policy = 'multiple_s3', min_bytes_for_wide_part = 0;
+    SETTINGS storage_policy = 'multiple_s3', min_bytes_for_wide_part = 0, min_bytes_for_full_part_storage = 0;
     INSERT INTO test_db.restore_retry SELECT number, toString(number) FROM numbers(100);
     """
     When we execute query on clickhouse01
@@ -1147,7 +1154,7 @@ Feature: Backup & Clean & Restore
     CREATE DATABASE IF NOT EXISTS test_db;
     CREATE TABLE test_db.restore_switch (id UInt64, payload String)
     ENGINE = MergeTree ORDER BY id
-    SETTINGS storage_policy = 'multiple_s3', min_bytes_for_wide_part = 0;
+    SETTINGS storage_policy = 'multiple_s3', min_bytes_for_wide_part = 0, min_bytes_for_full_part_storage = 0;
     INSERT INTO test_db.restore_switch SELECT number, toString(number) FROM numbers(100);
     """
     When we save all user's data in context on clickhouse01

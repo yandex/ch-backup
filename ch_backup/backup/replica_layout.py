@@ -14,7 +14,10 @@ from ch_backup.clickhouse.schema import rewrite_database_schema, rewrite_table_s
 from ch_backup.config import Config
 from ch_backup.exceptions import ClickhouseBackupError
 from ch_backup.logic.named_collections import NamedCollectionsStorageConfig
-from ch_backup.logic.workload_entities import get_config_workload_entity_names
+from ch_backup.logic.workload_entities import (
+    get_config_workload_entity_names,
+    workload_entities_for_backup,
+)
 from ch_backup.version import get_version
 
 MIN_CLICKHOUSE_VERSION = "23.8"
@@ -252,21 +255,25 @@ class ReplicaLayout(BackupLayout):
     def _read_workload_entities(self, backup: BackupMetadata) -> None:
         """
         Read workloads and resources, except ones from the server config of this host,
-        failing on ones this host has of another type. ClickHouse keeps them in ZooKeeper
+        rejecting type conflicts before ClickHouse 26.12. ClickHouse keeps them in ZooKeeper
         if workload_zookeeper_path is set, then they are shared with the replica and only
         missing ones are read.
         """
         if not self._source_ctl.ch_version_ge(WORKLOAD_ENTITIES_MIN_CLICKHOUSE_VERSION):
             return
         local = self._local_ctl.get_workload_entities()
-        from_config = get_config_workload_entity_names(self._ch_config)
-        shared = "workload_zookeeper_path" in self._ch_config.config
-        source = self._source_ctl.get_workload_entities()
+        by_type = self._local_ctl.ch_version_ge("26.12")
+        legacy_types = {} if by_type else dict(local.keys())
+        excluded = get_config_workload_entity_names(self._ch_config, by_type)
+        entities = self._source_ctl.get_workload_entities()
+        if "workload_zookeeper_path" in self._ch_config.config:
+            excluded.update(
+                key for key in entities if key in local or key[0] in legacy_types
+            )
+        source = workload_entities_for_backup(entities, excluded)
         for name, (entity_type, statement) in source.items():
-            if name in from_config or (shared and name in local):
-                continue
-            if name in local:
-                local_type = local[name][0]
+            if name in legacy_types:
+                local_type = legacy_types[name]
                 if local_type != entity_type:
                     raise ClickhouseBackupError(
                         f"{name} is a {entity_type.value} on {self._host} and a "

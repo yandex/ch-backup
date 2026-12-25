@@ -737,6 +737,7 @@ Feature: Backup replicated merge tree table
     Then we got same clickhouse data at clickhouse01 clickhouse02
 
   @require_version_22.7
+  @require_version_less_than_26.12
   Scenario: Backup replicated table with invalid zk path
     Given ClickHouse settings
     """

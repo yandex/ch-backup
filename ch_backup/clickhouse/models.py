@@ -87,6 +87,9 @@ class Table(SimpleNamespace):
     """
 
     ZERO_UUID = "00000000-0000-0000-0000-000000000000"
+    inner_of: tuple[str, str] | None = None
+    is_refreshable = False
+    dynamic_uuid = False
 
     # pylint: disable=too-many-positional-arguments
     def __init__(
@@ -106,6 +109,7 @@ class Table(SimpleNamespace):
         self.engine = engine
         self.create_statement = create_statement
         self._uuid = uuid
+        self.inner_table: Table | None = None
         self.paths_with_disks = self._map_paths_to_disks(disks, data_paths)
         self.metadata_path = metadata_path
         self.data_skipped_reason: str | None = None
@@ -118,6 +122,18 @@ class Table(SimpleNamespace):
     def __repr__(self) -> str:
         """Identify the table without exposing its schema or storage credentials."""
         return f"Table(database={self.database!r}, name={self.name!r})"
+
+    @property
+    def key(self) -> tuple[str, str]:
+        """Return the catalog key, including names with dots."""
+        return self.database, self.name
+
+    @staticmethod
+    def inner_name(name: str, uuid: str | None) -> str:
+        """Return the name ClickHouse assigns to a view's own table."""
+        if uuid and uuid != Table.ZERO_UUID:
+            return f".inner_id.{uuid}"
+        return f".inner.{name}"
 
     @property
     def qualified_name(self) -> str:
