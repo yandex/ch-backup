@@ -1075,6 +1075,10 @@ class ClickhouseBackup:
         )
 
         backup.state = BackupState.DELETING
+        if backup.cloud_part_journal:
+            # A failed delete must never look like a resumable copy. Keep the
+            # destination for existing links, but stop issuing new ones.
+            backup.cloud_part_journal["deleting"] = True
         backup.exception = None
 
         try:
@@ -1118,6 +1122,8 @@ class ClickhouseBackup:
             if not cloud_cleanup.keep_frozen_data:
                 self._system_unfreeze(backup)
             backup.state = BackupState.PARTIALLY_DELETED
+            if backup.cloud_part_journal:
+                backup.cloud_part_journal.pop("deleting", None)
             self._context.backup_layout.upload_backup_metadata(
                 backup, light_only=metadata_is_light
             )
@@ -1130,6 +1136,8 @@ class ClickhouseBackup:
         except (Exception, TerminatingSignal) as e:
             logging.critical("Delete failed", exc_info=True)
             backup.state = BackupState.FAILED
+            if backup.cloud_part_journal:
+                backup.cloud_part_journal["deleting"] = True
             backup.exception = f"{type(e).__name__}: {e}"
             self._context.backup_layout.upload_backup_metadata(
                 backup, light_only=metadata_is_light

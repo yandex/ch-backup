@@ -515,6 +515,7 @@ def test_restore_reports_failed_zookeeper_check(error: Exception) -> None:
 def _mock_backup_metadata(name: str, **attributes: object) -> Mock:
     """Build a minimal named backup for deletion tests."""
     attributes.setdefault("copy_scopes", {})
+    attributes.setdefault("cloud_part_journal", None)
     meta = Mock(state=BackupState.CREATED, **attributes)
     meta.files_copied.side_effect = lambda: BackupMetadata.files_copied(meta)
     meta.name = name

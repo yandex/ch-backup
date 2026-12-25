@@ -290,7 +290,13 @@ class FakeLayout:
                 )
 
     def list_cloud_storage_metadata_archives(
-        self, backup_name, disk_name, compression, desired_tables
+        self,
+        backup_name,
+        disk_name,
+        compression,
+        desired_tables,
+        *,
+        mixed_format="prefer_disk",
     ):
         metadata_directory = os.path.join(
             self.get_backup_path(backup_name), "disks", disk_name

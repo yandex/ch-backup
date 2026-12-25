@@ -392,6 +392,8 @@ class ClickHouseTemporaryDisks(ClickHouseDiskManager):
                 backup_meta = None
             if backup_meta is None:
                 backup_meta = self._backup_layout.get_cloud_storage_backup(backup_name)
+            elif isinstance(backup_meta, BackupMetadata):
+                backup_meta = backup_meta.as_cloud_owner()
             if backup_meta is None or not (
                 backup_meta.cloud_storage.data_copied
                 or backup_meta.cloud_storage.source

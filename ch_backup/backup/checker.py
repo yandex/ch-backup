@@ -565,7 +565,12 @@ class BackupChecker:
             if key.linked
             else self._backups[key.source].meta
         )
-        if not backup or (key.linked and not backup.cloud_storage.data_copied):
+        if key.linked and isinstance(backup, BackupMetadata):
+            backup = backup.as_cloud_owner()
+        if not backup or (
+            key.linked
+            and not (backup.cloud_storage.data_copied or backup.cloud_storage.source)
+        ):
             return _ObjectCheckResult(
                 f'backup "{key.source}" holding the data is missing or holds no copied data'
             )
