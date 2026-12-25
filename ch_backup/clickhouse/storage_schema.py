@@ -89,6 +89,14 @@ class StorageSchemaChange:
         )
 
 
+def storage_end(statement: str, start: int) -> int:
+    """Find the end of the storage clause before view security, comments or SELECT."""
+    for name, begin, _ in _storage_clauses(statement[start:]):
+        if name in _STORAGE_END_CLAUSES:
+            return start + begin
+    return len(statement)
+
+
 def adapt_storage_schema(
     statement: str, policies: dict[str, StoragePolicy], default_policy: str = "default"
 ) -> StorageSchemaChange | None:
@@ -99,14 +107,7 @@ def adapt_storage_schema(
 
     # Only the storage clause after ENGINE and before a view's AS SELECT is edited.
     start = engine.end()
-    end = next(
-        (
-            start + begin
-            for name, begin, _ in _storage_clauses(statement[start:])
-            if name in _STORAGE_END_CLAUSES
-        ),
-        len(statement),
-    )
+    end = storage_end(statement, start)
     storage = statement[start:end]
     # An explicit disk bypasses the target server's default policy. Drop it before
     # resolving placement so TTL checks and restored parts use the same policy.

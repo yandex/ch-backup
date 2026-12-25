@@ -503,6 +503,119 @@ class TestValidateUploadedParts:
         assert check_mock.call_count == 3
 
 
+_INNER_UUID = "9e881a76-381f-462f-8cef-b9608d3badac"
+_NEW_UUID = "e168991e-7682-46a1-b0d0-c89f963e1083"
+_INNER_NAME = f".inner_id.{UUID}"
+_MERGE_TREE = "(ts DateTime) ENGINE = MergeTree ORDER BY ts"
+_ALTERED = (
+    "(ts DateTime, INDEX idx ts TYPE minmax GRANULARITY 1) ENGINE = MergeTree "
+    "ORDER BY ts TTL ts + toIntervalDay(1) SETTINGS index_granularity = 4096"
+)
+_TO_INNER = f" TO INNER UUID '{_INNER_UUID}'"
+_VIEW_SELECT = (
+    " COMMENT 'My view' AS SELECT arr AS ts "
+    "FROM (SELECT [now()] AS arr FROM system.one) ARRAY JOIN arr"
+)
+
+
+def _view_backup(
+    tmp_path: Path, header: str, schema: str, live_uuid: str, conflict: bool
+) -> tuple[BackupContext, MagicMock, MagicMock, dict[str, Table]]:
+    """Build the saved schemas and provide real part files for restore."""
+    context = _make_backup_context()
+    context.config["restore_context_path"] = str(tmp_path / "restore.json")
+    context.ch_ctl = ctl = MagicMock()
+    context.backup_layout = layout = MagicMock()
+    ctl.ch_version_ge.return_value = True
+    ctl.get_databases.return_value = [DATABASE]
+    ctl.get_detached_part_path.side_effect = lambda t, d, p: str(tmp_path / t.name / p)
+    inner_sql = f"CREATE TABLE db1.`{_INNER_NAME}` {schema}"
+    schemas = {"mv": f"{header} {_MERGE_TREE}{_VIEW_SELECT}", _INNER_NAME: inner_sql}
+    context.backup_meta.add_table(TableMetadata("db1", "mv", "MaterializedView", UUID))
+    files = (md5(b"data").hexdigest(), 512, ["checksums.txt"], True)
+    tables = [TableMetadata("db1", _INNER_NAME, "MergeTree", _INNER_UUID)]
+    if conflict:
+        tables.append(TableMetadata("db1", "healthy", "MergeTree", None))
+        schemas["healthy"] = f"CREATE TABLE db1.healthy {_MERGE_TREE}"
+    else:
+        context.backup_meta.add_table(TableMetadata("db1", "arr", "Dictionary", None))
+        schemas["arr"] = (
+            "CREATE DICTIONARY db1.arr (id UInt64) PRIMARY KEY id "
+            "SOURCE(CLICKHOUSE(QUERY 'SELECT 1 AS id')) LAYOUT(FLAT()) LIFETIME(0)"
+        )
+    for table in tables:
+        table.add_part(PartMetadata("db1", table.name, "all_1_1_0", *files))
+        context.backup_meta.add_table(table)
+
+    def download(_backup, part, path, callback, **_kwargs):
+        """Write a part for the local restore checks."""
+        Path(path).mkdir()
+        (Path(path) / "checksums.txt").write_bytes(b"data")
+        callback(part)
+
+    layout.get_table_create_statements.return_value = schemas.items()
+    layout.download_data_part.side_effect = download
+    sql = f"{header} {schema}{_VIEW_SELECT}"
+    mv = Table("db1", "mv", "MaterializedView", [], [], "", sql, UUID)
+    target = Table("db1", _INNER_NAME, "MergeTree", [], [], "", inner_sql, live_uuid)
+    return context, ctl, layout, {"mv": mv, _INNER_NAME: target}
+
+
+@pytest.mark.parametrize(
+    "target,schema,live_uuid,conflict",
+    [
+        (_TO_INNER, _ALTERED, _INNER_UUID, False),
+        (f" REFRESH EVERY 1 DAY APPEND{_TO_INNER}", _MERGE_TREE, _INNER_UUID, False),
+        (" REFRESH EVERY 1 DAY", _MERGE_TREE, _NEW_UUID, False),
+        (_TO_INNER, _MERGE_TREE, _NEW_UUID, True),
+    ],
+    ids=["altered", "append", "replace", "conflict"],
+)
+def test_restore_materialized_view(
+    tmp_path: Path, target: str, schema: str, live_uuid: str, conflict: bool
+) -> None:
+    """Load parts into matching pairs before creating unrelated dictionaries."""
+    header = f"CREATE MATERIALIZED VIEW db1.mv UUID '{UUID}'{target}"
+    context, ctl, layout, pair = _view_backup(
+        tmp_path, header, schema, live_uuid, conflict
+    )
+    live = pair.copy() if conflict else {}
+    ctl.get_tables.return_value = live.values()
+    ctl.get_table.side_effect = lambda db, name, **kwargs: live.get(name)
+    events = []
+    refresh = "REFRESH" in target
+
+    def create(table: Table) -> None:
+        """Expose the schemas that ClickHouse reports after CREATE."""
+        events.append(table.name)
+        if table.is_materialized_view():
+            expected = f"{header} {schema}{' EMPTY' if refresh else ''}{_VIEW_SELECT}"
+            assert table.create_statement == expected
+            live.update(pair)
+        else:
+            live[table.name] = table
+
+    ctl.create_table.side_effect = create
+    ctl.stop_new_refreshable_view.side_effect = lambda t: events.append("stop")
+    ctl.attach_part.side_effect = lambda t, name: events.append(f"attach {t.name}")
+    databases = {"db1": DATABASE}
+    for _ in range(2):
+        TableBackup().restore(
+            context, databases, MagicMock(), [], None, False, False, conflict, False
+        )
+
+    ctl.drop_table_if_exists.assert_not_called()
+    layout.download_data_part.assert_called_once()
+    part = layout.download_data_part.call_args.args[1]
+    assert part.table == ("healthy" if conflict else _INNER_NAME)
+    assert context.restore_context.part_restored(part)
+    if conflict:
+        assert events == ["healthy", "attach healthy"]
+    else:
+        created = ["mv", "stop"] if refresh else ["mv"]
+        assert events == [*created, f"attach {_INNER_NAME}", "arr"]
+
+
 class TestRestorePreprocessing:
     @pytest.mark.parametrize(
         ("backup_uuid", "expected_detached_name"),

@@ -89,6 +89,7 @@ class Table(SimpleNamespace):
     ZERO_UUID = "00000000-0000-0000-0000-000000000000"
     inner_of: tuple[str, str] | None = None
     is_refreshable = False
+    dynamic_uuid = False
 
     # pylint: disable=too-many-positional-arguments
     def __init__(
@@ -126,6 +127,13 @@ class Table(SimpleNamespace):
     def key(self) -> tuple[str, str]:
         """Return the catalog key, including names with dots."""
         return self.database, self.name
+
+    @staticmethod
+    def inner_name(name: str, uuid: str | None) -> str:
+        """Return the name ClickHouse assigns to a view's own table."""
+        if uuid and uuid != Table.ZERO_UUID:
+            return f".inner_id.{uuid}"
+        return f".inner.{name}"
 
     @property
     def qualified_name(self) -> str:

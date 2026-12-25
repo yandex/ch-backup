@@ -70,7 +70,7 @@ from ch_backup.logic.http_handlers import HTTPHandlersBackup
 from ch_backup.logic.lock_manager import storage_locks
 from ch_backup.logic.named_collections import NamedCollectionsBackup
 from ch_backup.logic.partial_restore import PartialRestoreFilter
-from ch_backup.logic.table import TableBackup
+from ch_backup.logic.table import PreparedTableRestore, TableBackup
 from ch_backup.logic.udf import UDFBackup
 from ch_backup.logic.workload_entities import WorkloadEntitiesBackup
 from ch_backup.storage.async_pipeline.restore import local_restore_options
@@ -431,8 +431,11 @@ class ClickhouseBackup:
             header = self._get_backup(backup_name, use_light_meta=True)
             if header.copy_encryption is not None and any(vars(sources).values()):
                 validate_export_encryption(self._config, header.copy_encryption)
-        with self._context.locker(
-            distributed=not sources.schema_only, operation="RESTORE"
+        with (
+            self._context.locker(
+                distributed=not sources.schema_only, operation="RESTORE"
+            ),
+            ExitStack() as schema_locks,
         ):
             backup = self.get(backup_name)
             layout = self._context.backup_layout
@@ -544,6 +547,28 @@ class ClickhouseBackup:
             else:
                 logging.debug("Picking all tables from backup.")
 
+            prepared = None
+            if (
+                partial_restore_filter
+                and not partial_restore_filter.inverted
+                and sources.schemas_included()
+                and any(t.engine == "MaterializedView" for t in tables)
+                and self._context.ch_ctl.ch_version_ge("26.12")
+            ):
+                selected_dbs = {name: backup.get_database(name) for name in databases}
+                prepared = self._table_backup_manager.prepare_restore(
+                    self._context,
+                    selected_dbs,
+                    tables,
+                    keep_going,
+                    skip_cloud_storage,
+                    restore_tables_in_replicated_database,
+                    schema_locks,
+                    include_inner=True,
+                )
+                databases = list(selected_dbs)
+                tables = prepared.tables_meta or tables
+
             cloud = self._context.backup_meta.cloud_storage
             if sources.data and not skip_cloud_storage and cloud.enabled:
                 selected = tables or [
@@ -566,6 +591,7 @@ class ClickhouseBackup:
                 sources=sources,
                 db_names=databases,
                 tables=tables,
+                prepared_restore=prepared,
                 replica_name=replica_name,
                 cloud_storage_source_bucket=cloud_storage_source_bucket,
                 cloud_storage_source_path=cloud_storage_source_path,
@@ -1553,6 +1579,7 @@ class ClickhouseBackup:
         clean_zookeeper_mode: CleanZooKeeperMode = CleanZooKeeperMode.DISABLED,
         keep_going: bool = False,
         restore_tables_in_replicated_database: bool = False,
+        prepared_restore: PreparedTableRestore | None = None,
     ) -> None:
         # pylint: disable=too-many-locals
 
@@ -1603,9 +1630,12 @@ class ClickhouseBackup:
             # Validate adapted schemas before DatabaseBackup can drop an entire
             # database. Reuse the prepared tables and locks through table CREATE.
             with ExitStack() as disk_stack, ExitStack() as schema_locks:
-                prepared_restore = None
                 disks = None
-                if skip_cloud_storage or sources.data:
+                if prepared_restore is None and (
+                    skip_cloud_storage
+                    or sources.data
+                    or self._context.ch_ctl.ch_version_ge("26.12")
+                ):
                     prepared_restore = self._table_backup_manager.prepare_restore(
                         self._context,
                         databases,
