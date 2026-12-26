@@ -1880,7 +1880,7 @@ Feature: Copy backups to another storage
     CREATE DATABASE test_db;
     CREATE TABLE test_db.cloud_test (n UInt32)
     ENGINE = MergeTree ORDER BY n
-    SETTINGS storage_policy = 's3', min_bytes_for_wide_part = 0, min_rows_for_wide_part = 0;
+    SETTINGS storage_policy = 's3', min_bytes_for_wide_part = 0, min_rows_for_wide_part = 0, min_bytes_for_full_part_storage = 0;
     SYSTEM STOP MERGES test_db.cloud_test;
     INSERT INTO test_db.cloud_test SELECT number FROM numbers(10);
     INSERT INTO test_db.cloud_test SELECT number + 10 FROM numbers(10);
