@@ -262,7 +262,7 @@ Feature: Backward compatibility support for old backups
     """
     CREATE DATABASE legacy_cloud;
     CREATE TABLE legacy_cloud.data (n UInt32) ENGINE = MergeTree ORDER BY n
-    SETTINGS storage_policy = 's3';
+    SETTINGS storage_policy = 's3', min_bytes_for_full_part_storage = 0;
     INSERT INTO legacy_cloud.data SELECT number FROM numbers(20);
     """
     And we have created clickhouse01 clickhouse backup

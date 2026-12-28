@@ -19,6 +19,7 @@ from tempfile import mkdtemp
 from types import TracebackType
 from typing import Any, Callable, Iterator, Literal, Sequence
 from urllib.parse import ParseResult, urlparse
+from uuid import UUID
 
 import xmltodict
 from botocore.credentials import Credentials
@@ -728,6 +729,8 @@ class ClickHouseTemporaryDisks(ClickHouseDiskManager):
     ) -> Callable[[], None]:
         """
         Clean an incomplete destination and prepare its copy command.
+
+        A REFRESH can change the inner table's UUID after backup.
         """
         stored_part = part.resolve_stored_reference(backup_meta.name)
 
@@ -745,23 +748,35 @@ class ClickHouseTemporaryDisks(ClickHouseDiskManager):
                     target_part_path = target_path
                 else:
                     target_part_path = os.path.join(target_path, stored_part.name)
+                source_table = table_path
+                if table.name.startswith(".inner_id."):
+                    saved_uuid = backup_meta.get_table(*table.key).uuid
+                    if saved_uuid and saved_uuid != table.uuid:
+                        saved_uuid = str(UUID(saved_uuid))
+                        source_table = f"store/{saved_uuid[:3]}/{saved_uuid}"
                 source_path = os.path.join(
                     "shadow",
                     sanitize_backup_name(stored_part.owner),
-                    table_path,
+                    source_table,
                     stored_part.name,
                     "",
                 )
+                if (
+                    source_table != table_path
+                    and not Path(source_disk.path, source_path).is_dir()
+                ):
+                    raise ClickHouseDisksException(
+                        f"Missing part metadata at {source_path}"
+                    )
                 self._prepare_part_copy(
                     target_disk,
                     target_part_path,
                     routine_tag,
                     remove_objects=restore_context.owns_cloud_part(part),
                 )
-                database_name, table_name, part_name = part.logical_identity
                 # pylint: disable=protected-access
-                restore_context._databases[database_name][table_name][
-                    part_name
+                restore_context._databases[part.database][part.table][
+                    part.name
                 ] = PartState.COPYING
                 return partial(
                     self._copy_dir,

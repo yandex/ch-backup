@@ -8,7 +8,6 @@ import threading
 from collections import defaultdict
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
-from hashlib import md5
 from pathlib import Path
 from tarfile import BLOCKSIZE
 from typing import Callable, Iterable, Mapping, NamedTuple, Sequence
@@ -42,6 +41,7 @@ from ch_backup.backup.metadata.cloud_storage_metadata import CloudStorageBackup
 from ch_backup.calculators import calc_aligned_files_size
 from ch_backup.clickhouse.control import ClickhouseCTL
 from ch_backup.clickhouse.object_storage_metadata import parse_object_storage_metadata
+from ch_backup.clickhouse.part_checksums import get_part_checksum, part_checksum_file
 from ch_backup.config import Config
 from ch_backup.encryption import calc_encrypted_size_from_config
 from ch_backup.exceptions import (
@@ -49,6 +49,7 @@ from ch_backup.exceptions import (
     BackupNotFound,
     StorageError,
 )
+from ch_backup.logic.workload_entities import restorable_workload_entities
 from ch_backup.storage.engine import get_storage_engine
 from ch_backup.storage.engine.s3 import S3RetryingError
 from ch_backup.util import list_dir_files, scan_dir_files
@@ -307,7 +308,7 @@ class BackupChecker:
             ),
             (
                 "workload entity",
-                backup.get_workload_entities(),
+                restorable_workload_entities(backup),
                 layout.get_workload_entity_create_statement,
             ),
             (
@@ -499,8 +500,7 @@ class BackupChecker:
         """
         Check presence and size of a part tarball, listing data of its table once.
 
-        Deep check downloads the part as restore does, not encrypted parts are verified only by
-        checksums.txt.
+        Deep check validates downloaded parts against the same checksum as restore.
         """
         layout = self._layout()
         stored = self._listing(
@@ -538,15 +538,11 @@ class BackupChecker:
                 and calc_aligned_files_size(paths) != part.size
             ):
                 return _ObjectCheckResult("files have wrong size")
-            if (
-                "checksums.txt" not in files
-                or md5((root / "checksums.txt").read_bytes()).hexdigest()
-                != part.checksum
-            ):  # nosec
-                return _ObjectCheckResult("checksums.txt differs from metadata")
-            return _ObjectCheckResult(
-                unverified=int(not part.encrypted or not part.tarball)
-            )
+            source = part_checksum_file(files)
+            if source not in files or get_part_checksum(root, files) != part.checksum:
+                return _ObjectCheckResult(f"{source} differs from metadata")
+            verified = source == "data.packed" or (part.encrypted and part.tarball)
+            return _ObjectCheckResult(unverified=int(not verified))
 
     def _check_cloud_storage_data(
         self, key: _ObjectKey, obj: dict

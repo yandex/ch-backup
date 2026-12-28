@@ -23,6 +23,7 @@ from ch_backup.clickhouse.client import (
     ClickhouseClient,
     ClickhouseConnectTimeout,
     ClickhouseError,
+    ClickhouseMissingDependency,
 )
 from ch_backup.clickhouse.ddl import has_query_parameters, replace_ddl_target
 from ch_backup.clickhouse.models import (
@@ -34,7 +35,9 @@ from ch_backup.clickhouse.models import (
     Table,
     WorkloadEntityType,
 )
-from ch_backup.clickhouse.storage_schema import StoragePolicy
+from ch_backup.clickhouse.part_checksums import get_part_checksum as _get_part_checksum
+from ch_backup.clickhouse.part_checksums import part_checksum_file
+from ch_backup.clickhouse.storage_schema import StoragePolicy, top_level_sql
 from ch_backup.exceptions import ClickhouseBackupError, ConfigurationError
 from ch_backup.logic.part_restore import (
     LOCAL_RESTORE_DIR,
@@ -562,9 +565,9 @@ ACCESS_ENTITY_TABLES = {
 GET_WORKLOAD_ENTITIES_QUERY_SQL = strip_query(
     f"""
     SELECT name, type, create_query FROM (
-        SELECT name, '{WorkloadEntityType.WORKLOAD.value}' AS type, create_query FROM system.workloads
+        SELECT name, '{WorkloadEntityType.WORKLOAD.value}' AS type, create_query FROM system.workloads {{condition}}
         UNION ALL
-        SELECT name, '{WorkloadEntityType.RESOURCE.value}' AS type, create_query FROM system.resources
+        SELECT name, '{WorkloadEntityType.RESOURCE.value}' AS type, create_query FROM system.resources {{condition}}
     )
     ORDER BY name
     FORMAT JSON
@@ -760,6 +763,14 @@ class ClickhouseCTL:
         """
         self._execute_ddl(
             PART_ATTACH_SQL.format(part_name=sql_string_literal(part_name)),
+            db_name=table.database,
+            table_name=table.name,
+        )
+
+    def detach_table(self, table: Table) -> None:
+        """Keep the view detached until its inner table and dependencies are ready."""
+        self._execute_ddl(
+            "DETACH TABLE {db_name:Identifier}.{table_name:Identifier} PERMANENTLY SYNC",
             db_name=table.database,
             table_name=table.name,
         )
@@ -1246,11 +1257,17 @@ class ClickhouseCTL:
 
         Materialized views relax SELECT validation only after a missing dependency
         error, so valid views work with profiles that prohibit changing the setting.
+        ClickHouse omits EMPTY from saved DDL. Restore it for REFRESH views
+        with their own table to prevent a refresh between CREATE and DETACH.
         """
         settings = (
             {"allow_experimental_unique_key": 1} if table.has_unique_key() else {}
         )
         statement = table.create_statement
+        if table.inner_table and table.is_refreshable:
+            if select := re.search(r"(?<!\S)AS\b", top_level_sql(statement), re.I):
+                pos = select.start()
+                statement = statement[:pos] + "EMPTY " + statement[pos:]
         # Before 26.6 a view parameter disables substitution in the whole CREATE.
         if (
             table.engine == "View"
@@ -1273,7 +1290,13 @@ class ClickhouseCTL:
             if not (
                 table.is_materialized_view()
                 and self.ch_version_ge("24.9")
-                and error.has_error_name("UNKNOWN_TABLE", "UNKNOWN_IDENTIFIER")
+                and (
+                    error.has_error_name("UNKNOWN_TABLE", "UNKNOWN_IDENTIFIER")
+                    or (
+                        table.inner_table
+                        and isinstance(error, ClickhouseMissingDependency)
+                    )
+                )
             ):
                 raise
 
@@ -1502,12 +1525,12 @@ class ClickhouseCTL:
                 return False
             if not part.checksum:
                 return True
-            if not part.object_storage and "checksums.txt" not in files:
+            if not part.object_storage and part_checksum_file(files) not in files:
                 return False
             checksum = (
                 _get_cloud_part_checksum_and_size(part_path, files)[0]
                 if part.object_storage
-                else _get_part_checksum(part_path)
+                else _get_part_checksum(part_path, files)
             )
             return checksum == part.checksum
         except OSError:
@@ -1697,7 +1720,9 @@ class ClickhouseCTL:
                         part_path, rel_paths, fail_on_unparsable_metadata
                     )
                 else:
-                    checksum = _get_part_checksum(part_path)
+                    checksum = _get_part_checksum(
+                        part_path, rel_paths, metadata_only=disk.keeps_object_metadata
+                    )
                     abs_paths = [Path(part_path) / file for file in rel_paths]
                     size = calc_aligned_files_size(abs_paths, alignment=BLOCKSIZE)
             except Exception as e:
@@ -1867,13 +1892,15 @@ class ClickhouseCTL:
         resp = self._ch_client.query(GET_SQL_NAMED_COLLECTIONS_CREATE_QUERY_SQL)
         return {row["name"]: row["create_query"] for row in resp["data"]}
 
-    def get_workload_entities(self) -> dict[str, tuple[WorkloadEntityType, str]]:
+    def get_workload_entities(self) -> dict[tuple[str, WorkloadEntityType], str]:
         """
         Get workload entity names, types and live create queries from system tables.
         """
-        resp = self._ch_client.query(GET_WORKLOAD_ENTITIES_QUERY_SQL)
+        condition = "WHERE source != 'implicit'" if self.ch_version_ge("26.12") else ""
+        query = GET_WORKLOAD_ENTITIES_QUERY_SQL.format(condition=condition)
+        resp = self._ch_client.query(query)
         return {
-            row["name"]: (WorkloadEntityType(row["type"]), row["create_query"])
+            (row["name"], WorkloadEntityType(row["type"])): row["create_query"]
             for row in resp.get("data", [])
         }
 
@@ -2171,14 +2198,6 @@ class ClickhouseCTL:
         )
 
 
-def _get_part_checksum(part_path: str) -> str:
-    """
-    Calculate checksum of a part stored on a local disk.
-    """
-    with open(os.path.join(part_path, "checksums.txt"), "rb") as f:
-        return md5(f.read()).hexdigest()  # nosec
-
-
 def _get_detached_part_reason(part_name: str) -> str:
     """Parse a detached directory name in the same order as ClickHouse."""
     name_to_parse = part_name
@@ -2205,7 +2224,7 @@ def _get_detached_part_checksum(
         if disk.keeps_object_metadata:
             checksum, _ = _get_cloud_part_checksum_and_size(part_path, rel_paths)
             return checksum
-        return _get_part_checksum(part_path)
+        return _get_part_checksum(part_path, rel_paths)
     except OSError:
         # Broken detached parts are precisely one of the things this feature must
         # preserve, and they may have no checksums.txt.
@@ -2254,7 +2273,7 @@ def _get_cloud_part_checksum_and_size(
         )
         abs_paths = [Path(part_path) / rel_path for rel_path in rel_paths]
         return (
-            _get_part_checksum(part_path),
+            _get_part_checksum(part_path, rel_paths, metadata_only=True),
             calc_aligned_files_size(abs_paths, alignment=BLOCKSIZE),
         )
 
