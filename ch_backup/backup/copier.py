@@ -20,6 +20,11 @@ from typing import Callable, Iterator, Literal, NamedTuple, Sequence
 from ch_backup import logging
 from ch_backup.backup.checker_archive import cloud_part_member, cloud_table_paths
 from ch_backup.backup.cloud_cleanup import CloudCleanupManifests
+from ch_backup.backup.cloud_part_publication import (
+    CloudPartPublication,
+    Commits,
+    read_commits,
+)
 from ch_backup.backup.copy_context import (
     COPY_CONTEXT_DIR,
     CopyContext,
@@ -119,6 +124,7 @@ from ch_backup.storage.metadata_archive import (
 from ch_backup.storage.object_copy import (
     CopyEntry,
     ServerSideCopyMode,
+    cloud_credentials,
     get_s3_disk_location,
     make_storage_config,
     normalize_s3_endpoint,
@@ -126,6 +132,7 @@ from ch_backup.storage.object_copy import (
     prefixes_overlap,
     same_storage,
     server_side_copy_possible,
+    static_credentials,
     storage_id,
 )
 from ch_backup.storage.temporary_disk_index import TemporaryDiskIndex
@@ -292,15 +299,18 @@ class BackupCopier:
         self._local_owner_window: tuple[datetime, datetime] | None = None
         self._target_data_encryption: dict | None = None
         self._cloud_storage_parts: dict[tuple, _CloudPartOwner] = {}
+        self._cloud_credentials: dict[str, dict] = {}
         self._source_owners: dict[str, SourceOwner] = {}
         self._source_cloud_fingerprints: TemporaryDiskIndex | None = None
         # Availability of server-side copy for bucket pairs with particular credentials.
         self._server_side_copy: dict[tuple, bool] = {}
         self._copy_context: CopyContext | None = None
+        self._publication: CloudPartPublication | None = None
+        self._linked_commits: dict[str, Commits] = {}
         self._keep_going = False
         self._server_side_copy_mode = ServerSideCopyMode.AUTO
         self._unchecked_targets: set[str] = set()
-        self._local_referrers: dict[str, set[str]] = {}
+        self._referrers: dict[str, set[str]] = {}
         self._requested_scopes = tuple(CopyScope)
         self._scopes = self._requested_scopes
         self._report = CopyReport()
@@ -327,11 +337,12 @@ class BackupCopier:
         self._report.error = None
         self._report.backups.clear()
         self._unchecked_targets.clear()
-        self._local_referrers.clear()
+        self._referrers.clear()
         self._materialized_parts.clear()
         self._unusable_target_owners.clear()
         self._target_table_files.clear()
         self._cloud_storage_parts.clear()
+        self._cloud_credentials.clear()
         self._source_cloud_fingerprints = None
         try:
             self._validate_configs(utcnow() if command_start is None else command_start)
@@ -365,6 +376,10 @@ class BackupCopier:
                         or is_broken_executor(e)
                     ):
                         raise
+                finally:
+                    if self._publication is not None:
+                        self._publication.close()
+                        self._publication = None
 
             failed = [
                 result.name
@@ -416,11 +431,12 @@ class BackupCopier:
                     raise
 
     def _validate_cloud_destination(self, backup: BackupMetadata) -> None:
-        """Check that backup deletion cannot reach the external copy destination."""
+        """Check cloud credentials and prevent overlap with the target backup."""
         if (
             backup.cloud_storage.requires_source_bucket
             and CopyScope.CLOUD_STORAGE in self._scopes
         ):
+            self._get_cloud_credentials("source")
             storage, prefix = self._get_target_cloud_storage()
             backup_root = _key(self._target_config["backup"]["path_root"]).rstrip("/")
             if same_storage(storage, self._target_storage) and prefixes_overlap(
@@ -733,6 +749,7 @@ class BackupCopier:
         self._source_backup_files.clear()
         self._source_owners.clear()
         self._target_backups.clear()
+        self._linked_commits.clear()
         self._scopes = self._requested_scopes
         backup_name = selected.name
         target_backup = self._target_layout.get_backup(backup_name)
@@ -773,8 +790,6 @@ class BackupCopier:
             )
             backup = files_owner
             pending_meta = self._make_target_metadata(backup)
-        elif CopyScope.FILES in self._scopes:
-            self._check_local_references(backup.name, target_backup)
         if target_backup:
             logging.info(
                 (
@@ -812,8 +827,12 @@ class BackupCopier:
             data_encryption=target_data_encryption,
             backup_encryption=pending_meta.copy_encryption,
         )
+        journal = target_backup.cloud_part_journal if target_backup else None
+        self._start_cloud_publication(pending_meta, journal)
+        if CopyScope.FILES in self._scopes or (journal and self._scopes):
+            self._check_references(backup.name, target_backup)
         if target_backup and (
-            self._copy_config["resume"] or set(CopyScope) - set(self._scopes)
+            self._copy_config["resume"] or set(CopyScope) - set(self._scopes) or journal
         ):
             self._copy_context.load()
 
@@ -821,6 +840,18 @@ class BackupCopier:
         plan, target_meta = self._plan_and_validate_copy_scopes(
             backup, pending_meta, previous, result
         )
+
+        if self._publication and not plan[CopyScope.CLOUD_STORAGE].planned:
+            if self._publication.committed:
+                raise ClickhouseBackupError(
+                    "Incomplete retry plan for published cloud parts"
+                )
+            self._publication.close()
+            self._publication = None
+        if self._publication:
+            self._publication.prepare(target_meta)
+            pending_meta.cloud_part_journal = self._publication.descriptor
+            target_meta.cloud_part_journal = None
 
         if backup.cloud_storage.enabled:
             result.cloud_parts_reused = sum(
@@ -870,11 +901,35 @@ class BackupCopier:
         )
         return True
 
-    def _check_local_references(
-        self, name: str, previous: BackupMetadata | None
+    def _start_cloud_publication(
+        self, backup: BackupMetadata, journal: dict | None
     ) -> None:
-        """Stop a files retry before it can replace the owner of a retained local part."""
-        neighbors = self._unchecked_targets | self._local_referrers.get(name, set())
+        """Track external parts only for independent deduplication or an existing journal."""
+        if (
+            backup.cloud_storage.requires_source_bucket
+            and CopyScope.CLOUD_STORAGE in self._scopes
+            and backup.copy_encryption is None
+            and (journal or self._target_deduplication is not None)
+        ):
+            self._publication = CloudPartPublication(
+                self._engine(self._target_storage),
+                self._target_layout.get_backup_path(backup.name),
+                journal,
+                self._cloud_location(backup.name),
+                self._target_data_encryption,
+            )
+        elif (
+            journal and self._scopes and self._read_cloud_commits(backup.name, journal)
+        ):
+            raise ClickhouseBackupError(
+                "Cannot replace published cloud parts with a files-only retry. "
+                "Retry files and cloud_storage scopes together."
+            )
+
+    def _check_references(self, name: str, previous: BackupMetadata | None) -> None:
+        """Fail closed if a retry cannot account for existing physical references."""
+        committed = self._publication.committed if self._publication else {}
+        neighbors = self._unchecked_targets | self._referrers.get(name, set())
         neighbors.discard(name)
         for neighbor in neighbors:
             try:
@@ -892,13 +947,27 @@ class BackupCopier:
                 if previous is not None or is_broken_executor(error):
                     raise
                 continue
-            for part in backup.iter_local_parts():
-                if part.link == name:
+            for part in backup.iter_parts():
+                if not part.link:
+                    continue
+                self._referrers.setdefault(part.link, set()).add(neighbor)
+                if part.link != name:
+                    continue
+                if part.disk_name not in backup.cloud_storage.disks:
+                    if CopyScope.FILES in self._scopes:
+                        raise ClickhouseBackupError(
+                            f"Cannot copy files of backup {name}: backup {neighbor} references a local part"
+                        )
+                # Only a published child's cloud links refer to the destination.
+                elif (
+                    previous
+                    and previous.cloud_part_journal
+                    and backup.state.has_published_parts
+                    and part.stored_identity not in committed
+                ):
                     raise ClickhouseBackupError(
-                        f"Cannot copy files of backup {name}: backup {neighbor} references a local part"
+                        f"Missing published cloud part of {name} referenced by {neighbor}"
                     )
-                if part.link:
-                    self._local_referrers.setdefault(part.link, set()).add(neighbor)
             self._unchecked_targets.discard(neighbor)
 
     def _resume_export_publication(
@@ -984,9 +1053,7 @@ class BackupCopier:
             full.cloud_storage.requires_source_bucket
             and CopyScope.CLOUD_STORAGE in self._scopes
         ):
-            storage, path = self._get_target_cloud_storage()
-            expected = self._cloud_location(storage, os.path.join(path, backup.name))
-            if full.cloud_storage.source != expected:
+            if full.cloud_storage.source != self._cloud_location(backup.name):
                 raise ClickhouseBackupError(
                     f"Conflicting cloud destination for backup {backup.name}"
                 )
@@ -1001,15 +1068,6 @@ class BackupCopier:
                 f'Target prefix "{prefix}" already contains data'
             )
 
-    @staticmethod
-    def _cloud_location(storage: dict, path: str) -> CloudStorageSource:
-        """Describe a cloud destination without credentials."""
-        return {
-            "endpoint_url": storage["credentials"]["endpoint_url"],
-            "bucket": storage["credentials"]["bucket"],
-            "path": path,
-        }
-
     def _raw_export(self, backup: BackupMetadata) -> bool:
         """Identify a bytewise copy whose payload has its own key identity."""
         return not self._reencrypt and backup.copy_encryption is not None
@@ -1019,7 +1077,7 @@ class BackupCopier:
         if not self._reencrypt:
             return backup.copy_encryption is None
         return (
-            backup.state == BackupState.CREATED
+            backup.state.has_published_parts
             and backup.copy_encryption is not None
             and backup.copy_encryption.get("target") == self._target_encryption
             and (
@@ -1056,8 +1114,12 @@ class BackupCopier:
             raise ClickhouseBackupError(
                 f"Backup {backup.name} already exists in target storage and it is not a copy of the source backup"
             )
+        deleting = target_backup.state in (
+            BackupState.DELETING,
+            BackupState.PARTIALLY_DELETED,
+        ) or (target_backup.cloud_part_journal or {}).get("deleting")
         if backup.cloud_storage.enabled and (
-            target_backup.state in (BackupState.DELETING, BackupState.PARTIALLY_DELETED)
+            deleting
             or (
                 target_backup.state == BackupState.FAILED
                 and (
@@ -1291,6 +1353,21 @@ class BackupCopier:
             with self._planning_step(result, backup.name):
                 self._plan_cloud_storage_objects(backup, target_meta, plan, result)
 
+    def _remove_obsolete_cloud_archives(
+        self, backup: BackupMetadata, planned: set[str]
+    ) -> None:
+        """A retry can replace all parts of a previously uploaded archive with links."""
+        for disk in backup.cloud_storage.disks:
+            for path in self._target_layout.list_cloud_storage_metadata_archives(
+                backup.name,
+                disk,
+                backup.cloud_storage.compressed,
+                "all",
+                mixed_format="include",
+            ):
+                if path.endswith((".tar", ".tar.gz")) and _key(path) not in planned:
+                    self._engine(self._target_storage).delete_file(path)
+
     # pylint: disable=too-many-arguments,too-many-positional-arguments,too-many-branches,too-many-statements
     def _transfer_backup(
         self,
@@ -1309,7 +1386,15 @@ class BackupCopier:
         are preserved.
         """
         files = plan[CopyScope.FILES].entries
-        cloud_entries = plan[CopyScope.CLOUD_STORAGE].entries
+        cloud = plan[CopyScope.CLOUD_STORAGE]
+        cloud_entries = cloud.entries
+        # Publication rewrites every archive. Capture the full set before resume
+        # removes already confirmed uploads from the transfer plan.
+        planned_archives = (
+            {_key(path) for path, _ in cloud.rewritten_cloud_storage_metadata}
+            if self._publication and previous
+            else None
+        )
         self._leave_out_confirmed_objects(backup, plan, result)
         statuses = self._scope_statuses(backup.name, plan, previous)
         if (
@@ -1335,6 +1420,8 @@ class BackupCopier:
                 and CopyScope.CLOUD_STORAGE in self._scopes
             ):
                 self._save_cloud_cleanup_manifest(target_meta, cloud_entries)
+                if planned_archives is not None:
+                    self._remove_obsolete_cloud_archives(backup, planned_archives)
             if CopyScope.FILES in self._scopes and plan[CopyScope.FILES].planned:
                 assert self._copy_context is not None
                 if backup.cloud_storage.requires_source_bucket:
@@ -1399,6 +1486,13 @@ class BackupCopier:
             target_meta.exception = result.errors[0]["message"]
             try:
                 self._upload_target_metadata(target_meta, result, statuses)
+                if (
+                    self._keep_going
+                    and self._publication
+                    and self._target_deduplication
+                ):
+                    # Later backups in the same run may use the durable subset too.
+                    self._target_deduplication.load([target_meta])
             except (Exception, TerminatingSignal) as metadata_error:
                 logging.exception(
                     "Saving FAILED metadata for backup {} failed", backup.name
@@ -1423,10 +1517,7 @@ class BackupCopier:
             target_meta.state == BackupState.CREATED
             and target_meta.cloud_storage.requires_source_bucket
         ):
-            storage, path = self._get_target_cloud_storage()
-            target_meta.cloud_storage.source = self._cloud_location(
-                storage, os.path.join(path, target_meta.name)
-            )
+            target_meta.cloud_storage.source = self._cloud_location(target_meta.name)
         scopes = {scope.value: status.value for scope, status in statuses.items()}
         target_meta.copy_scopes = dict(statuses)
         target_meta.copy_updated_at = now()
@@ -1895,6 +1986,8 @@ class BackupCopier:
     ) -> tuple[BackupMetadata, SourceOwner, set[str]]:
         """Validate owner references and collect the missing metadata."""
         owner = self._layout.get_backup(owner_name)
+        if owner is not None:
+            owner = owner.as_cloud_owner()
         if owner is None or not (
             owner.cloud_storage.data_copied or owner.cloud_storage.source
         ):
@@ -2424,6 +2517,44 @@ class BackupCopier:
             and self._target_layout.get_delete_pending(name) is None
         )
 
+    def _stored_part_published(self, owner: BackupMetadata, part: PartMetadata) -> bool:
+        """Check individual cloud commits when the manifest is still a resume view."""
+        if part.disk_name not in owner.cloud_storage.disks:
+            return owner.state.has_published_parts
+        # Existing links can point to complete backups predating copy scopes.
+        if (
+            owner.state == BackupState.CREATED
+            and not owner.copy_scopes
+            and owner.cloud_part_journal is None
+        ):
+            return True
+        if not owner.can_own_cloud_parts():
+            return False
+        if owner.cloud_part_journal is None:
+            return True
+        if owner.name not in self._linked_commits:
+            try:
+                self._linked_commits[owner.name] = self._read_cloud_commits(
+                    owner.name, owner.cloud_part_journal
+                )
+            except Exception as error:
+                if is_broken_executor(error):
+                    raise
+                logging.warning(
+                    "Cannot read cloud part journal of {}, using source data: {}",
+                    owner.name,
+                    error,
+                )
+                self._linked_commits[owner.name] = {}
+        return part.stored_identity in self._linked_commits[owner.name]
+
+    def _read_cloud_commits(self, name: str, journal: dict) -> Commits:
+        return read_commits(
+            self._engine(self._target_storage),
+            self._target_layout.get_backup_path(name),
+            journal,
+        )
+
     def _is_link_valid_in_target(
         self,
         part: PartMetadata,
@@ -2464,7 +2595,7 @@ class BackupCopier:
             or (local is not None and not self._local_owner_in_window(target_backup))
         ):
             return False
-        complete = target_backup.state.has_published_parts
+        complete = self._stored_part_published(target_backup, part)
         if local is not None:
             if not local_files_published(target_backup):
                 return False
@@ -2780,6 +2911,7 @@ class BackupCopier:
         source_data_encryption: dict | None = None,
         src_path_override: str | None = None,
         preserve_encryption: bool = False,
+        tracked_part: PartMetadata | None = None,
     ) -> bytes:
         """Plan referenced objects and rewrite their destination keys."""
         metadata = _parse_metadata_file(
@@ -2808,6 +2940,10 @@ class BackupCopier:
                 )
                 _add_cloud_storage_copy_entry(entries, entry)
                 dst_keys.append(entry.dst_path)
+        if self._publication and tracked_part and not tracked_part.link:
+            self._publication.add_file(
+                tracked_part, remote_path, file_name, data, dst_keys
+            )
         # An incomplete file must not be rewritten with a shortened object list.
         # Collected planning errors keep the backup FAILED until a successful retry.
         return (
@@ -2987,10 +3123,13 @@ class BackupCopier:
         return filename, objects
 
     def _remember_cloud_storage_parts(self, backup: BackupMetadata) -> None:
-        if backup.state != BackupState.CREATED or not backup.cloud_storage.source:
+        if not backup.can_own_cloud_parts():
+            return
+        backup = backup.as_cloud_owner()
+        source = backup.cloud_storage.source
+        if not source:
             return
         storage, prefix = self._get_target_cloud_storage()
-        source = backup.cloud_storage.source
         if (
             normalize_s3_endpoint(source.get("endpoint_url"))
             != normalize_s3_endpoint(storage["credentials"]["endpoint_url"])
@@ -2998,9 +3137,19 @@ class BackupCopier:
             or _key(source["path"]).rstrip("/") != os.path.join(prefix, backup.name)
         ):
             return
+        commits = (
+            self._read_cloud_commits(backup.name, backup.cloud_part_journal)
+            if backup.cloud_part_journal
+            else None
+        )
         for part in backup.get_parts():
+            if part.link or part.disk_name not in backup.cloud_storage.disks:
+                continue
             fingerprint = part.cloud_storage_fingerprint
-            if not part.link and fingerprint and fingerprint.startswith("v2:"):
+            if commits is not None:
+                record = commits.get(part.logical_identity)
+                fingerprint = record[0] if record else None
+            if fingerprint and fingerprint.startswith("v2:"):
                 self._cloud_storage_parts.setdefault(
                     _cloud_part_reuse_key(
                         part,
@@ -3030,6 +3179,8 @@ class BackupCopier:
             if fingerprint is None:
                 continue
             target.set_cloud_storage_fingerprint(part, fingerprint)
+            if self._publication and identity in self._publication.committed:
+                continue
             owner = self._cloud_storage_parts.get(
                 _cloud_part_reuse_key(
                     part,
@@ -3143,7 +3294,7 @@ class BackupCopier:
                             backup, remote_path
                         )
                         with closing(MetadataArchiveWriter()) as writer:
-                            rewritten = has_links
+                            rewritten = has_links or self._publication is not None
                             continuation = None
                             while True:
                                 batch, continuation = source_files.read_batch(
@@ -3204,6 +3355,7 @@ class BackupCopier:
                                             result,
                                             source_data_encryption=backup.cloud_storage.data_encryption,
                                             src_path_override=src_path_override,
+                                            tracked_part=part,
                                         )
                                         if rewritten_data != data:
                                             rewritten = True
@@ -3322,6 +3474,7 @@ class BackupCopier:
             return False
         owner = self._target_backups[part.link]
         assert owner is not None
+        owner = owner.as_cloud_owner()
         stored = owner.find_part(part.database, part.table, part.deduplicated_part_name)
         return bool(
             stored
@@ -3347,6 +3500,8 @@ class BackupCopier:
             metadata_name = self._owner_stage_name(backup, owner)
         else:
             source = self._layout.get_backup(owner)
+            if source is not None:
+                source = source.as_cloud_owner()
             layout = self._layout
             metadata_name = owner
         if source is None or not (
@@ -3620,10 +3775,17 @@ class BackupCopier:
                     f"Missing cloud metadata of {table.database}.{table.name}/{disk}/{part.name}"
                 )
 
-    def _get_target_cloud_storage(self) -> tuple[dict, str]:
-        """
-        Return storage config and path where objects of object storage disks are copied to.
-        """
+    def _get_cloud_credentials(self, side: str) -> dict:
+        """Read each cloud profile once, including when verifying an earlier scope."""
+        if side not in self._cloud_credentials:
+            self._cloud_credentials[side] = cloud_credentials(
+                self._copy_config["cloud_storage"][side],
+                self._target_storage if side == "target" else None,
+            )
+        return self._cloud_credentials[side]
+
+    def _cloud_location(self, name: str = "") -> CloudStorageSource:
+        """Check the target of an existing copy without loading its credentials."""
         conf = self._copy_config["cloud_storage"]["target"]
         if not conf.get("bucket"):
             raise ConfigurationError(
@@ -3631,23 +3793,25 @@ class BackupCopier:
                 '(option --target-cloud-storage-bucket or "copy.cloud_storage.target.bucket" config option)'
             )
 
-        credentials = self._target_storage["credentials"]
-        endpoint_url = conf.get("endpoint_url") or credentials["endpoint_url"]
-        aws_config_file = credentials.get("aws_config_file")
-        if conf.get("access_key_id"):
-            credentials = conf
-            aws_config_file = None
+        prefix = _key(conf.get("path")).rstrip("/")
+        return {
+            "endpoint_url": conf.get("endpoint_url")
+            or self._target_storage["credentials"]["endpoint_url"],
+            "bucket": conf["bucket"],
+            "path": os.path.join(prefix, name) if name else prefix,
+        }
 
+    def _get_target_cloud_storage(self) -> tuple[dict, str]:
+        """Return the client configuration and prefix for the cloud objects."""
+        location = self._cloud_location()
         storage = make_storage_config(
             self._target_storage,
-            endpoint_url=endpoint_url,
-            bucket=conf["bucket"],
-            access_key_id=credentials.get("access_key_id"),
-            secret_access_key=credentials.get("secret_access_key"),
-            aws_config_file=aws_config_file,
+            location["endpoint_url"],
+            location["bucket"],
+            **self._get_cloud_credentials("target"),
         )
         _inherit_proxy_resolver(storage, self._target_storage)
-        return storage, _key(conf.get("path") or "").rstrip("/")
+        return storage, location["path"]
 
     def _get_source_cloud_storage(
         self, backup: BackupMetadata | CloudStorageBackup, disk_name: str
@@ -3656,7 +3820,8 @@ class BackupCopier:
         Return storage config, original key prefix (None if unknown), and optional path override.
         """
         conf = self._copy_config["cloud_storage"]["source"]
-        disk_location = self._get_disk_location(disk_name)
+        disk = self._get_disk_config(disk_name) or {}
+        disk_location = get_s3_disk_location(disk)
         if backup.cloud_storage.source:
             # Data was copied out of the disk by previous copying of the backup.
             source = backup.cloud_storage.source
@@ -3693,26 +3858,8 @@ class BackupCopier:
         endpoint_url = conf.get("endpoint_url") or endpoint_url
         bucket = conf.get("bucket") or bucket
 
-        aws_config_file = None
-        if conf.get("access_key_id"):
-            credentials = (conf["access_key_id"], conf.get("secret_access_key"))
-        else:
-            disk_keys = self._get_disk_credentials(disk_name)
-            if disk_keys is None:
-                aws_config_file = self._storage["credentials"].get("aws_config_file")
-            credentials = disk_keys or (
-                self._storage["credentials"]["access_key_id"],
-                self._storage["credentials"]["secret_access_key"],
-            )
-
-        storage = make_storage_config(
-            self._storage,
-            endpoint_url=endpoint_url,
-            bucket=bucket,
-            access_key_id=credentials[0],
-            secret_access_key=credentials[1],
-            aws_config_file=aws_config_file,
-        )
+        auth = self._get_cloud_credentials("source") or self._get_disk_credentials(disk)
+        storage = make_storage_config(self._storage, endpoint_url, bucket, **auth)
         _inherit_proxy_resolver(storage, self._storage)
         return (
             storage,
@@ -3730,20 +3877,12 @@ class BackupCopier:
             return None
         return disks.get(disk_name) if disks else None
 
-    def _get_disk_location(self, disk_name: str) -> tuple[str, str, str] | None:
-        """
-        Return endpoint URL, bucket and key prefix of the object storage disk from ClickHouse config.
-        Support path-style and S3 virtual-host endpoints.
-        """
-        return get_s3_disk_location(self._get_disk_config(disk_name) or {})
-
-    def _get_disk_credentials(self, disk_name: str) -> tuple[str, str] | None:
-        disk_config = self._get_disk_config(disk_name) or {}
-        access_key_id = disk_config.get("access_key_id")
-        secret_access_key = disk_config.get("secret_access_key")
-        if isinstance(access_key_id, str) and isinstance(secret_access_key, str):
-            return access_key_id, secret_access_key
-        return None
+    def _get_disk_credentials(self, disk: dict) -> dict:
+        """Use the disk's static keys or inherit the backup storage credentials."""
+        keys = static_credentials(disk)
+        if all(isinstance(value, str) for value in keys.values()):
+            return keys
+        return cloud_credentials({}, self._storage)
 
     def _leave_out_confirmed_objects(
         self, backup: BackupMetadata, plan: _CopyPlan, result: BackupCopyResult
@@ -3754,29 +3893,37 @@ class BackupCopier:
         A matching size alone does not prove that an existing object belongs to this copy,
         and a record of the copy context alone does not prove that the object was not
         deleted since then, e.g. by a failed or partial delete. Only objects with both
-        are left out. Without resuming, only scopes that are not copied by this run are checked.
+        are left out. A published part also protects its objects during a restart.
         """
         context = self._copy_context
         assert context is not None
-        if not context.has_records():
+        publication = self._publication
+        if not context.has_records() and not (publication and publication.committed):
             return
         listing = self._list_target_objects(backup, plan)
 
-        def pending(entry: CopyEntry, sizes: TemporaryDiskIndex = listing) -> bool:
-            """Keep objects unless both their target size and journal record match."""
-            blob = sizes.get(
-                json.dumps([storage_id(entry.dst_storage), _key(entry.dst_path)])
-            )
-            return (
-                blob is None
-                or int(blob) != entry.dst_size
-                or not context.is_recorded(entry)
-            )
+        def pending(entry: CopyEntry) -> bool:
+            """Always protect published objects, including on a fresh transfer."""
+            assert context is not None
+            key = json.dumps([storage_id(entry.dst_storage), _key(entry.dst_path)])
+            present = _listed_size(listing, key) == entry.dst_size
+            if parts and parts.protected(entry.dst_path):
+                if not present:
+                    raise ClickhouseBackupError("Cannot verify published cloud object")
+            elif restart or not present or not context.is_recorded(entry):
+                return True
+            if parts:
+                parts.confirm(entry.dst_path)
+            return False
 
         for scope, scope_plan in plan.items():
-            if scope in self._scopes and not self._copy_config["resume"]:
+            parts = publication if scope == CopyScope.CLOUD_STORAGE else None
+            restart = scope in self._scopes and not self._copy_config["resume"]
+            if restart and not (parts and parts.committed):
                 continue
             scope_plan.entries = scope_plan.entries.filtered(pending)
+            if restart:
+                continue
             scope_plan.rewritten_cloud_storage_metadata = [
                 _RewrittenTarball(path, files)
                 for path, files in scope_plan.rewritten_cloud_storage_metadata
@@ -3790,7 +3937,6 @@ class BackupCopier:
                     ),
                 )
             ]
-        del listing, pending
         context.forget()
         total = result.objects_total or 0
         result.objects_skipped = total - sum(
@@ -3864,11 +4010,17 @@ class BackupCopier:
                 break
         logging.info("Copying {} objects ({} bytes)", len(plan.entries), total_size)
 
+        publication = self._publication if scope == CopyScope.CLOUD_STORAGE else None
+        metadata_ready = False
+
         def completed(entry: CopyEntry) -> None:
             """Count the copied object and record it in the copy context."""
             result.completed(entry.size)
             context.record(entry)
             context.flush()
+            if publication and metadata_ready:
+                publication.confirm(entry.dst_path)
+                publication.flush()
 
         def failed(entry: CopyEntry, error: BaseException) -> None:
             """Report the object that failed to copy."""
@@ -3889,14 +4041,32 @@ class BackupCopier:
             uploaded_archives.append(_RewrittenTarball(remote_path, files))
 
         try:
+            if publication:
+                # A committed part must be restorable even if the next object fails.
+                self._upload_rewritten_metadata(backup, plan, result, uploaded)
+                self._target_layout.wait(keep_going=self._keep_going)
+                metadata_ready = len(result.errors) == errors and len(
+                    uploaded_archives
+                ) == len(plan.rewritten_cloud_storage_metadata)
+                if not metadata_ready:
+                    error = ClickhouseBackupError(
+                        "Cannot publish incomplete cloud metadata"
+                    )
+                    if not self._keep_going:
+                        raise error
+                    if len(result.errors) == errors:
+                        result.add_error(error, "copy_metadata")
+                self._record_archives(backup, uploaded_archives)
+                uploaded_archives.clear()
             self._target_layout.copy_objects(
-                self._resolve_copy_mode(plan.entries, result, on_error=failed),
+                self._resolve_copy_mode(plan.entries, completed, failed),
                 keep_going=self._keep_going,
                 source_encryption=self._source_encryption,
                 callback=completed,
                 on_error=failed,
             )
-            self._upload_rewritten_metadata(backup, plan, result, uploaded)
+            if not publication:
+                self._upload_rewritten_metadata(backup, plan, result, uploaded)
         except (Exception, TerminatingSignal) as e:
             # Submission can fail after other uploads have already started. Wait before
             # publishing FAILED and releasing the locks, preserving the original error.
@@ -3913,6 +4083,8 @@ class BackupCopier:
                     raise e from drain_error
             finally:
                 context.flush(force=True)
+                if publication and metadata_ready:
+                    publication.flush(force=True)
             raise
         try:
             self._target_layout.wait(keep_going=self._keep_going)
@@ -3920,6 +4092,9 @@ class BackupCopier:
         except BaseException:
             context.flush(force=True)
             raise
+        finally:
+            if publication and metadata_ready:
+                publication.flush(force=True)
         context.flush(force=True, required=scope == CopyScope.FILES or self._reencrypt)
         if len(result.errors) > errors:
             raise ClickhouseBackupError(
@@ -3934,7 +4109,7 @@ class BackupCopier:
         result: BackupCopyResult,
         uploaded: Callable,
     ) -> None:
-        """Schedule metadata uploads after object copies, waiting every 256 archives."""
+        """Schedule metadata uploads, waiting every 256 archives."""
         for index, (remote_path, files) in enumerate(
             plan.rewritten_cloud_storage_metadata, 1
         ):
@@ -4007,7 +4182,7 @@ class BackupCopier:
     def _resolve_copy_mode(
         self,
         entries: CopyEntries,
-        copy_result: BackupCopyResult | None = None,
+        on_probe: Callable[[CopyEntry], None] | None = None,
         on_error: Callable[[CopyEntry, BaseException], None] | None = None,
     ) -> Iterator[CopyEntry]:
         """
@@ -4024,7 +4199,7 @@ class BackupCopier:
                     yield entry
                     continue
                 try:
-                    resolved = self._resolve_object_copy_mode(entry, copy_result)
+                    resolved = self._resolve_object_copy_mode(entry)
                 except Exception as e:
                     if (
                         self._server_side_copy_mode != ServerSideCopyMode.STRICT
@@ -4038,12 +4213,12 @@ class BackupCopier:
                     continue
                 if resolved is not None:
                     yield resolved
+                elif on_probe:
+                    on_probe(entry)
             if continuation is None:
                 break
 
-    def _resolve_object_copy_mode(
-        self, entry: CopyEntry, copy_result: BackupCopyResult | None
-    ) -> CopyEntry | None:
+    def _resolve_object_copy_mode(self, entry: CopyEntry) -> CopyEntry | None:
         """Resolve one object's mode, returning None when the probe already copied it."""
         if entry.encrypt or entry.decrypt:
             if self._server_side_copy_mode == ServerSideCopyMode.STRICT:
@@ -4080,10 +4255,6 @@ class BackupCopier:
                     return entry._replace(server_side=False)
             self._server_side_copy[cache_key] = available
             if available:
-                if copy_result is not None:
-                    copy_result.completed(entry.size)
-                if self._copy_context is not None:
-                    self._copy_context.record(entry)
                 logging.info(
                     "Objects are copied on the server side from {} to {}",
                     *pair,

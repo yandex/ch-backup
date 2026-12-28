@@ -446,12 +446,11 @@ Behavior and limitations:
   a signal. The next run skips an object only if the context records it with the
   same source, target and size and the target storage still holds it with that size: size alone does not
   establish that the contents are correct, and a failed or partial delete may have removed recorded
-  objects. Other objects are overwritten. If the target listing or a context file cannot be read, the
-  affected objects are copied again. `objects_skipped` in the report counts skipped objects. Before
+  objects. If the target listing or an object journal cannot be read, the affected objects are
+  copied again. A retry stops if it cannot verify a published cloud part. `objects_skipped` in the report counts skipped objects. Before
   copying, resuming holds the listing of the target backup in memory, comparable to the object plan.
-  For an unfinished backup, `--no-resume` (or `copy.resume: false`) ignores records of previous runs and copies all selected objects;
-  the run still records confirmed copies, so an interrupted run should be repeated with `--no-resume`
-  to overwrite every object.
+  For an unfinished backup, `--no-resume` (or `copy.resume: false`) copies selected objects again
+  except for objects protected by published cloud parts. The run still records confirmations.
   The context is not copied with the backup and is deleted together with it.
   Both modes skip completed backups.
   When a linked part has already been materialized in a successfully copied backup, subsequent
@@ -487,8 +486,8 @@ Behavior and limitations:
   backup as `partial` with `backup_state: creating`, and the command exits with 0 if the copied
   scopes succeed. Saved statuses are not trusted: a scope that is not copied is completed only if
   the copy context and the target listing confirm all its objects, otherwise it becomes `pending`
-  again, e.g. after a failed delete. `--no-resume` overwrites objects of the scopes that are copied
-  and still checks the other scopes this way. Between scopes, the copy is in the state `creating`.
+  again, e.g. after a failed delete. `--no-resume` still checks the other scopes this way.
+  Between scopes, the copy is in the state `creating`.
   Copies in `creating` or `failed` with `files: completed` and `cloud_storage: pending` or `failed`
   follow `backup.retain_count` and `backup.retain_time` in `purge` just like `created` backups,
   regardless of `updated_at`. If retained backups include partial copies but none is complete,
@@ -523,10 +522,20 @@ Behavior and limitations:
   `completed` and the part files are present. Otherwise, copy writes the part from source.
   `--all` copies older backups first so later backups can reuse their parts.
 - With a positive target `copy.deduplication_age_limit`, cloud copy can discover a matching
-  part in a completed target backup within that window. Both source references and encryption
+  part in a completed target backup or a surviving part of a partially deleted copy.
+  The window applies to the original owner. Both source references and encryption
   settings must match. With the default zero window, copy still honors usable source links.
+  For external cloud data, a positive window also enables publishing individual parts
+  during copy. Later copies can reuse these parts even while the owner is `creating`
+  or `failed`. This includes `copy.cloud_storage.encrypt_data`. Reencrypted exports
+  still require export publication.
   Changing the key, algorithm, or chunk size requires another copy. Keep old keys while backups
   still reference the old encrypted data. Restore does not support multiple keys in one backup.
+- Before enabling cloud deduplication, upgrade all clients that copy, restore, check,
+  delete or purge backups in the same storage. Older clients cannot safely follow or
+  protect links to unfinished copies. Preserve `copy_context/` when moving backups.
+  Once a copy publishes a cloud part, retries must keep its destination and encryption
+  settings. If the files scope also failed, retry both scopes together.
 - Copy skips a completed backup even with `--no-resume`. If B links to A, copying A
   again preserves the objects, disk archives, and encryption settings that B needs.
   To keep a second representation of A, copy it to a separate backup destination.
@@ -595,10 +604,10 @@ Behavior and limitations:
   cloud-data copy cannot be encrypted again. Encrypting data of backups created with
   `cloud_storage.copy_data=true` is not supported.
   Restore decrypts encrypted blobs into `restore.cloud_storage.decryption_staging` before
-  creating the temporary ClickHouse disk. By default staging uses the destination disk's
-  endpoint, bucket and credentials; disks without static credentials use the storage SDK's
-  normal environment/provider chain. Overriding the staging endpoint or bucket requires both
-  `access_key_id` and `secret_access_key`.
+  copying them to the destination disk. By default, staging uses that disk's endpoint,
+  bucket and credentials. If the disk has no static keys, the storage SDK uses its default
+  credential provider chain. If you set a staging endpoint or bucket, also set staging
+  credentials. Use a staging prefix separate from live data.
   Restore clears the default staging directory before and after use. A configured path or a default
   shared by several owner/disk pairs gets a separate subdirectory per pair. Each staging root must
   be disjoint from all selected encrypted sources on the same storage. Serialize restores that use
@@ -620,9 +629,27 @@ Behavior and limitations:
   For version-5 metadata containing full object keys, a source path override replaces the original
   prefix from stored source metadata or disk configuration. If the original prefix is unknown,
   an explicit path must be nonempty and every full key must start with `<path>/`.
-  Restore reads encrypted external objects in the backup bucket with backup-storage credentials.
-  Other external reads use the destination disk credentials. To restrict backup-credential reads,
-  set `restore.cloud_storage.allowed_backup_prefix` to a nonempty prefix such as `cloud-data/shard1`.
+  By default, restore uses backup-storage credentials for objects stored in the backup and
+  for encrypted external objects in the backup bucket. Other external reads use the destination
+  disk credentials. To override either source or staging credentials, set a static key pair
+  or an `aws_config_file` with `credential_process` in the `[default]` profile. Use only one
+  method per section. For example, you can read with static keys and stage with a profile.
+
+  ```yaml
+  restore:
+    cloud_storage:
+      source:
+        access_key_id: <source-access-key>
+        secret_access_key: <source-secret-key>
+      decryption_staging:
+        bucket: restore-staging
+        aws_config_file: /etc/ch-backup/staging.aws
+  ```
+
+  Session tokens require `clickhouse-disks` 24.6 or later. To copy between disks with
+  separate permissions on the same S3 endpoint, use 25.1 or later.
+  To restrict reads from the backup bucket during decryption, set
+  `restore.cloud_storage.allowed_backup_prefix` to a nonempty prefix such as `cloud-data/shard1`.
   Restore rejects sources outside that directory before staging. The default `null` allows any prefix.
   A recorded endpoint must match a configured disk or backup-storage endpoint. To use another endpoint,
   set `--cloud-storage-source-endpoint` explicitly. A null endpoint selects the AWS default.
@@ -656,7 +683,8 @@ ch-backup -c target.conf delete BACKUP --delete-cloud-storage-data
 ch-backup -c target.conf purge --delete-cloud-storage-data
 ```
 
-If a delta still uses part of a copied backup, explicit cleanup removes the unused
+If a delta still uses part of an unfinished copy, cleanup keeps its external objects
+until the last cloud reference is gone. For a completed owner, explicit cleanup removes the unused
 parts from its disk metadata archives and deletes objects used only by those parts.
 Shared objects remain available for restore. After the last cloud reference is gone,
 cleanup also reclaims uploads recorded by earlier copy attempts. All recorded destinations

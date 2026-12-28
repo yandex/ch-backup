@@ -33,7 +33,7 @@ Feature: Copy backups to another storage
     CREATE DATABASE test_db;
     CREATE TABLE test_db.cloud_test (n UInt32)
     ENGINE = MergeTree ORDER BY n
-    SETTINGS storage_policy = 's3', min_bytes_for_wide_part = 0, min_rows_for_wide_part = 0;
+    SETTINGS storage_policy = 's3', min_bytes_for_wide_part = 0, min_rows_for_wide_part = 0, min_bytes_for_full_part_storage = 0;
     INSERT INTO test_db.cloud_test SELECT number FROM numbers(20);
     """
     And we have created clickhouse01 clickhouse backup
@@ -944,9 +944,10 @@ Feature: Copy backups to another storage
     """
     When we execute query on clickhouse01
     """
-    DROP TABLE test_db.table_01
+    DROP TABLE test_db.table_01 SYNC
     """
     And we delete clickhouse01 clickhouse backup #0
+    And we wait for S3 blob cleanup on clickhouse01
     Then s3 bucket cloud-storage-01 contains 0 objects
     When we restore clickhouse backup #0 to clickhouse02
     And we execute query on clickhouse02
@@ -1142,9 +1143,10 @@ Feature: Copy backups to another storage
     """
     When we execute query on clickhouse01
     """
-    DROP TABLE test_db.encrypted_copy_restore_feature
+    DROP TABLE test_db.encrypted_copy_restore_feature SYNC
     """
     And we delete clickhouse01 clickhouse backup #0
+    And we wait for S3 blob cleanup on clickhouse01
     Then s3 bucket cloud-storage-01 contains 0 objects
     When we restore clickhouse backup #0 to clickhouse02
     And we execute query on clickhouse02
@@ -1163,6 +1165,74 @@ Feature: Copy backups to another storage
       | destination disk         | null             | null                       | null                           | cloud-storage-02 | copy/87654321T123456_decrypted/ |
       | configured source bucket | cloud-storage-02 | {{ conf.s3.access_key_id }} | {{ conf.s3.access_secret_key }} | cloud-storage-02 | copy/87654321T123456_decrypted/ |
       | another bucket           | cloud-storage-01 | {{ conf.s3.access_key_id }} | {{ conf.s3.access_secret_key }} | cloud-storage-01 | copy/87654321T123456/           |
+
+  @require_version_25.1
+  Scenario Outline: Copy, restore and delete with separate S3 credentials (encrypt_data=<encrypt_data>)
+    Given S3 user metadata can access only bucket ch-backup
+    And S3 user source can access only bucket cloud-storage-01
+    And S3 user payload can access only bucket ch-backup-copy
+    And the s3 disk on clickhouse02 can access only bucket cloud-storage-02
+    And we have executed queries on clickhouse01
+    """
+    CREATE DATABASE test_db;
+    CREATE TABLE test_db.cold (n UInt32) ENGINE = MergeTree ORDER BY n SETTINGS storage_policy = 's3';
+    INSERT INTO test_db.cold VALUES (1), (2);
+    """
+    And we have created clickhouse01 clickhouse backup
+    """
+    name: independent
+    """
+    And ch-backup configuration on clickhouse02
+    """
+    storage:
+        credentials: {access_key_id: metadata-key, secret_access_key: metadata-secret}
+    copy:
+        cloud_storage:
+            encrypt_data: <encrypt_data>
+            source: {bucket: cloud-storage-01, <source_credentials>}
+            target: {bucket: ch-backup-copy, path: payload, aws_config_file: /tmp/payload.aws}
+    restore:
+        cloud_storage:
+            source: {aws_config_file: /tmp/payload.aws}
+            decryption_staging: {bucket: cloud-storage-01, aws_config_file: /tmp/source.aws}
+    """
+    When we put following info in "/tmp/source.aws" at clickhouse02
+    """
+    [default]
+    credential_process = echo '{"Version":1,"AccessKeyId":"source-key","SecretAccessKey":"source-secret"}'
+    """
+    And we put following info in "/tmp/payload.aws" at clickhouse02
+    """
+    [default]
+    credential_process = echo '{"Version":1,"AccessKeyId":"payload-key","SecretAccessKey":"payload-secret"}'
+    """
+    And we execute command on clickhouse02
+    """
+    ch-backup -c /etc/yandex/ch-backup/ch-backup.conf copy independent \
+        --target-config-parameter backup.path_root '"copied/"'
+    """
+    Given ch-backup configuration on clickhouse02
+    """
+    backup: {path_root: copied/}
+    """
+    When we put object in S3
+    """
+    {bucket: cloud-storage-01, path: payload/independent/stale, data: stale}
+    """
+    And we restore clickhouse backup "independent" to clickhouse02
+    Then s3 bucket ch-backup-copy contains objects with prefix "payload/independent/"
+    And s3 bucket cloud-storage-01 contains <staging> with prefix "payload/independent/"
+    When we execute command on clickhouse02
+    """
+    ch-backup -c /etc/yandex/ch-backup/ch-backup.conf delete independent --delete-cloud-storage-data
+    """
+    Then s3 bucket ch-backup-copy contains no objects with prefix "payload/independent/"
+    And we got same clickhouse data at clickhouse01 clickhouse02
+
+    Examples:
+      | encrypt_data | source_credentials                                          | staging    |
+      | false        | access_key_id: source-key, secret_access_key: source-secret | objects    |
+      | true         | aws_config_file: /tmp/source.aws                            | no objects |
 
   # A copy prefix can contain foreign objects, and cleanup is optional.
   # Exercise both CLI choices against real storage and restore the original backup.
@@ -1312,7 +1382,7 @@ Feature: Copy backups to another storage
     CREATE DATABASE test_db;
     CREATE TABLE test_db.table_s3 (partition_id UInt32, n UInt32)
     ENGINE = MergeTree() PARTITION BY partition_id ORDER BY n
-    SETTINGS storage_policy = 's3';
+    SETTINGS storage_policy = 's3', min_bytes_for_full_part_storage = 0;
     INSERT INTO test_db.table_s3 SELECT 0, number FROM numbers(10);
     """
     And we have created clickhouse01 clickhouse backup
@@ -1427,7 +1497,7 @@ Feature: Copy backups to another storage
     CREATE DATABASE test_db;
     CREATE TABLE test_db.table_s3 (p UInt32, n UInt32)
     ENGINE = MergeTree() PARTITION BY p ORDER BY n
-    SETTINGS storage_policy = 's3';
+    SETTINGS storage_policy = 's3', min_bytes_for_full_part_storage = 0;
     INSERT INTO test_db.table_s3 SELECT 0, number FROM numbers(10);
     INSERT INTO test_db.table_s3 SELECT 1, number FROM numbers(10);
     """
@@ -1530,7 +1600,7 @@ Feature: Copy backups to another storage
     CREATE DATABASE test_db;
     CREATE TABLE test_db.table_s3 (p UInt32, n UInt32)
     ENGINE = MergeTree() PARTITION BY p ORDER BY n
-    SETTINGS storage_policy = 's3';
+    SETTINGS storage_policy = 's3', min_bytes_for_full_part_storage = 0;
     INSERT INTO test_db.table_s3 SELECT 0, number FROM numbers(10);
     INSERT INTO test_db.table_s3 SELECT 1, number FROM numbers(10);
     """
@@ -1643,7 +1713,7 @@ Feature: Copy backups to another storage
     CREATE DATABASE test_db;
     CREATE TABLE test_db.cloud_test (n UInt32)
     ENGINE = MergeTree ORDER BY n
-    SETTINGS storage_policy = 's3', min_bytes_for_wide_part = 0, min_rows_for_wide_part = 0;
+    SETTINGS storage_policy = 's3', min_bytes_for_wide_part = 0, min_rows_for_wide_part = 0, min_bytes_for_full_part_storage = 0;
     INSERT INTO test_db.cloud_test SELECT number FROM numbers(20);
     """
     And we have created clickhouse01 clickhouse backup
@@ -1798,3 +1868,112 @@ Feature: Copy backups to another storage
       | false    | --scope files | cloud-storage-02 |
       | true     |               | cloud-storage-02 |
       | false    |               | ch-backup-copy   |
+
+  @require_version_24.1
+  Scenario: Reuse encrypted parts from a failed copy and a partially deleted owner
+    Given ch-backup configuration on clickhouse01
+    """
+    backup:
+        deduplicate_parts: false
+    """
+    And ch-backup configuration on clickhouse02
+    """
+    storage:
+        credentials:
+            bucket: ch-backup-copy
+    cloud_storage:
+        data_encryption:
+            key: cccccccccccccccccccccccccccccccc
+            chunk_size: 64
+    backup:
+        retain_count: 0
+        retain_time:
+            days: 0
+    """
+    And we have executed queries on clickhouse01
+    """
+    CREATE DATABASE test_db;
+    CREATE TABLE test_db.cloud_test (n UInt32)
+    ENGINE = MergeTree ORDER BY n
+    SETTINGS storage_policy = 's3', min_bytes_for_wide_part = 0, min_rows_for_wide_part = 0, min_bytes_for_full_part_storage = 0;
+    SYSTEM STOP MERGES test_db.cloud_test;
+    INSERT INTO test_db.cloud_test SELECT number FROM numbers(10);
+    INSERT INTO test_db.cloud_test SELECT number + 10 FROM numbers(10);
+    """
+    And we have created clickhouse01 clickhouse backup
+    """
+    name: first
+    """
+    And we have created clickhouse01 clickhouse backup
+    """
+    name: second
+    """
+    And we have created clickhouse01 clickhouse backup
+    """
+    name: third
+    """
+    When we execute command on clickhouse01
+    """
+    cat > /tmp/copy-parts <<'SH'
+    ch-backup -c /etc/yandex/ch-backup/ch-backup.conf copy "$@" \
+        --target-config-parameter storage.credentials.bucket '"ch-backup-copy"' \
+        --target-config-parameter copy.deduplication_age_limit.days 90 \
+        --target-config-parameter copy.cloud_storage.encrypt_data true \
+        --target-config-parameter cloud_storage.data_encryption.key '"cccccccccccccccccccccccccccccccc"' \
+        --target-config-parameter cloud_storage.data_encryption.chunk_size 64 \
+        --target-cloud-storage-bucket cloud-storage-02 --target-cloud-storage-path copies
+    SH
+    sh /tmp/copy-parts first --scope files
+    """
+    And we save and delete the S3 objects of a data part file on clickhouse01
+    """
+    database: test_db
+    table: cloud_test
+    part: all_1_1_0
+    file: n.bin
+    bucket: cloud-storage-01
+    path: data
+    """
+    And we try to execute command on clickhouse01
+    """
+    sh /tmp/copy-parts first --scope cloud_storage --keep-going
+    """
+    Then command exits with code 1
+    When we restore saved S3 objects
+    And we execute command on clickhouse01
+    """
+    sh /tmp/copy-parts second
+    """
+    And we execute command on clickhouse02
+    """
+    ch-backup -c /etc/yandex/ch-backup/ch-backup.conf delete first --delete-cloud-storage-data
+    """
+    Then we got the following backups on clickhouse02
+      | num | name   | state             | data_count | link_count |
+      | 0   | second | created           | 1          | 1          |
+      | 1   | first  | partially_deleted | 1          | 0          |
+    When we execute command on clickhouse01
+    """
+    sh /tmp/copy-parts third
+    """
+    Then s3 bucket cloud-storage-02 contains no objects with prefix "copies/third/"
+    When we execute command on clickhouse02
+    """
+    ch-backup -c /etc/yandex/ch-backup/ch-backup.conf delete second --delete-cloud-storage-data
+    """
+    And we delete all objects in s3 bucket cloud-storage-01
+    And we restore clickhouse backup "third" to clickhouse02
+    And we execute query on clickhouse02
+    """
+    SELECT count(), sum(n) FROM test_db.cloud_test
+    """
+    Then we get response
+    """
+    20	190
+    """
+    When we execute command on clickhouse02
+    """
+    ch-backup -c /etc/yandex/ch-backup/ch-backup.conf purge --delete-cloud-storage-data
+    """
+    Then s3 bucket ch-backup-copy contains 0 objects
+    And s3 bucket cloud-storage-02 contains no objects with prefix "copies/"

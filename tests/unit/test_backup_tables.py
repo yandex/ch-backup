@@ -503,6 +503,131 @@ class TestValidateUploadedParts:
         assert check_mock.call_count == 3
 
 
+_INNER_UUID = "9e881a76-381f-462f-8cef-b9608d3badac"
+_NEW_UUID = "e168991e-7682-46a1-b0d0-c89f963e1083"
+_INNER_NAME = f".inner_id.{UUID}"
+_MERGE_TREE = "(ts DateTime) ENGINE = MergeTree ORDER BY ts"
+_ALTERED = (
+    "(ts DateTime CODEC(ZSTD(1)), extra UInt32, PROJECTION p (SELECT ts ORDER BY ts), "
+    "INDEX idx ts TYPE minmax GRANULARITY 1) ENGINE = MergeTree "
+    "ORDER BY ts TTL ts + toIntervalDay(1) SETTINGS index_granularity = 4096"
+)
+_TO_INNER = f" TO INNER UUID '{_INNER_UUID}'"
+
+
+def _view_backup(
+    tmp_path: Path, target: str, schema: str, live_uuid: str, conflict: bool
+) -> tuple[BackupContext, MagicMock, MagicMock, dict[str, Table]]:
+    """Build the saved schemas and provide real part files for restore."""
+    context = _make_backup_context()
+    context.config["restore_context_path"] = str(tmp_path / "restore.json")
+    context.ch_ctl = ctl = MagicMock()
+    context.backup_layout = layout = MagicMock()
+    ctl.ch_version_ge.return_value = True
+    ctl.get_databases.return_value = [DATABASE]
+    ctl.get_detached_part_path.side_effect = lambda t, d, p: str(tmp_path / t.name / p)
+    prefix = f"CREATE TABLE db1.`{_INNER_NAME}` "
+    inner_sql = prefix + _MERGE_TREE
+    ddl = (
+        f"CREATE MATERIALIZED VIEW db1.mv UUID '{UUID}'{target} {_MERGE_TREE} "
+        "COMMENT 'My view' AS SELECT arr AS ts "
+        "FROM (SELECT [now()] AS arr FROM system.one) ARRAY JOIN arr"
+    )
+    schemas = {"mv": ddl, _INNER_NAME: prefix + schema}
+    context.backup_meta.add_table(TableMetadata("db1", "mv", "MaterializedView", UUID))
+    files = (md5(b"data").hexdigest(), 512, ["checksums.txt"], True)
+    tables = [TableMetadata("db1", _INNER_NAME, "MergeTree", _INNER_UUID)]
+    if conflict:
+        tables.append(TableMetadata("db1", "healthy", "MergeTree", None))
+        schemas["healthy"] = f"CREATE TABLE db1.healthy {_MERGE_TREE}"
+    else:
+        context.backup_meta.add_table(TableMetadata("db1", "arr", "Dictionary", None))
+        schemas["arr"] = (
+            "CREATE DICTIONARY db1.arr (id UInt64) PRIMARY KEY id "
+            "SOURCE(CLICKHOUSE(QUERY 'SELECT 1 AS id')) LAYOUT(FLAT()) LIFETIME(0)"
+        )
+    for table in tables:
+        table.add_part(PartMetadata("db1", table.name, "all_1_1_0", *files))
+        context.backup_meta.add_table(table)
+
+    def download(_backup, part, path, callback, **_kwargs):
+        """Write a part for the local restore checks."""
+        Path(path).mkdir()
+        (Path(path) / "checksums.txt").write_bytes(b"data")
+        callback(part)
+
+    layout.get_table_create_statements.return_value = schemas.items()
+    layout.download_data_part.side_effect = download
+    mv = Table("db1", "mv", "MaterializedView", [], [], "", ddl, UUID)
+    inner = Table("db1", _INNER_NAME, "MergeTree", [], [], "", inner_sql, live_uuid)
+    return context, ctl, layout, {"mv": mv, _INNER_NAME: inner}
+
+
+@pytest.mark.parametrize(
+    "target,schema,live_uuid,conflict",
+    [
+        (_TO_INNER, _ALTERED, _INNER_UUID, False),
+        (f" REFRESH EVERY 1 DAY APPEND{_TO_INNER}", _MERGE_TREE, _INNER_UUID, False),
+        (" REFRESH EVERY 1 DAY", _MERGE_TREE, _NEW_UUID, False),
+        (_TO_INNER, _MERGE_TREE, _NEW_UUID, True),
+    ],
+    ids=["altered", "append", "replace", "conflict"],
+)
+def test_restore_materialized_view(
+    tmp_path: Path, target: str, schema: str, live_uuid: str, conflict: bool
+) -> None:
+    """Retry a failed ATTACH after loading the saved inner table and dictionaries."""
+    ctx, ctl, layout, pair = _view_backup(tmp_path, target, schema, live_uuid, conflict)
+    live = pair.copy() if conflict else {}
+    ctl.get_tables.return_value = live.values()
+    ctl.get_table.side_effect = lambda db, name, **kwargs: live.get(name)
+    events = []
+    detached: list[Table] = []
+    ctl.get_detached_tables.return_value = detached
+
+    def create(table: Table) -> None:
+        """Expose the schemas that ClickHouse reports after CREATE."""
+        events.append(table.name)
+        live[table.name] = table
+        if table.is_materialized_view():
+            assert table.create_statement == pair["mv"].create_statement
+            live[_INNER_NAME] = pair[_INNER_NAME]
+
+    def detach(table: Table) -> None:
+        """Expose the persisted MV definition to a second restore."""
+        events.append("detach")
+        live.pop(table.name)
+        path = tmp_path / "mv.sql"
+        path.write_text(table.create_statement.replace("CREATE", "ATTACH", 1))
+        detached.append(Table.make_dummy("db1", "mv", UUID, str(path)))
+
+    ctl.create_table.side_effect = create
+    ctl.detach_table.side_effect = detach
+    ctl.drop_table_if_exists.side_effect = lambda t: live.pop(t.name)
+    ctl.attach_part.side_effect = lambda t, name: events.append(f"attach {t.name}")
+    ctl.attach_table.side_effect = [ClickhouseError("attach failed"), None]
+    db = {"db1": DATABASE}
+    if not conflict:
+        with pytest.raises(ClickhouseBackupError, match="attach failed"):
+            TableBackup().restore(ctx, db, Mock(), [], None, False, False, False, False)
+        assert events == ["mv", "detach", _INNER_NAME, f"attach {_INNER_NAME}", "arr"]
+    TableBackup().restore(ctx, db, Mock(), [], None, False, False, conflict, False)
+
+    layout.download_data_part.assert_called_once()
+    part = layout.download_data_part.call_args.args[1]
+    assert part.table == ("healthy" if conflict else _INNER_NAME)
+    assert ctx.restore_context.part_restored(part)
+    if conflict:
+        ctl.drop_table_if_exists.assert_not_called()
+        assert events == ["healthy", "attach healthy"]
+    else:
+        ddl = live[_INNER_NAME].create_statement
+        assert ddl.startswith("CREATE TABLE") and schema in ddl
+        assert _INNER_UUID in ddl
+        ctl.drop_table_if_exists.assert_called_once_with(pair[_INNER_NAME])
+        assert ctl.attach_table.call_count == 2
+
+
 class TestRestorePreprocessing:
     @pytest.mark.parametrize(
         ("backup_uuid", "expected_detached_name"),

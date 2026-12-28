@@ -118,13 +118,7 @@ class CopyContext:
         self._path = os.path.join(
             backup_path, COPY_CONTEXT_DIR, _fingerprint(backup)
         ).lstrip("/")
-        self._run_id = f"{time.strftime('%Y%m%dT%H%M%S')}-{uuid.uuid4().hex[:8]}"
-        self._index = 0
-        self._flush_size = flush_size
-        self._flush_interval = flush_interval
-        self._flushed_at = time.monotonic()
-        self._flushed_size = 0
-        self._buffer = PendingJournalRecords()
+        self._journal = JournalWriter(engine, self._path, flush_size, flush_interval)
         self._recorded = TemporaryDiskIndex()
         self._files_manifest = backup.files_manifest
         self._data_encryption = data_encryption
@@ -136,42 +130,20 @@ class CopyContext:
 
     def load(self) -> None:
         """Read records of previous runs, skipping files that cannot be read."""
-        paths = TemporaryDiskIndex()
         try:
-            continuation = None
-            while True:
-                page, continuation = self._engine.read_listing_page(
-                    self._path, continuation
-                )
-                for path, _ in page:
-                    if os.path.dirname(path) == self._path:
-                        paths.put(path, b"")
-                if continuation is None:
-                    break
-        except Exception as e:
-            logging.warning("Failed to list copy context {}: {}", self._path, e)
-            return
-        position = 0
-        while batch := paths.read_batch(after=position, limit=128):
-            for position, path, _ in batch:
-                if os.path.dirname(path) != self._path or not path.endswith(
-                    ".jsonl.gz"
-                ):
-                    continue
+            for path, lines in journal_batches(self._engine, self._path):
                 try:
-                    with TemporaryDirectory() as directory:
-                        source = Path(directory) / "journal.gz"
-                        self._engine.download_file(path, str(source))
-                        with (
-                            gzip.open(source, "rb") as stream,
-                            self._recorded.importing(),
-                        ):
-                            for line in _journal_lines(stream):
-                                self._recorded.put(_digest(line).hex(), b"")
+                    with self._recorded.importing():
+                        for line in lines:
+                            self._recorded.put(_digest(line).hex(), b"")
                 except Exception as e:
                     logging.warning(
                         "Skipping unreadable copy context file {}: {}", path, e
                     )
+        except Exception as e:
+            self._recorded.clear()
+            logging.warning("Failed to list copy context {}: {}", self._path, e)
+            return
         logging.info(
             "Read {} records of copy context {}", len(self._recorded), self._path
         )
@@ -198,7 +170,7 @@ class CopyContext:
 
     def record(self, entry: CopyEntry) -> None:
         """Remember the confirmed copy until the next flush."""
-        self._buffer.append(
+        self._journal.append(
             _record(entry, self._data_encryption, self._backup_encryption).decode()
         )
 
@@ -206,7 +178,11 @@ class CopyContext:
         self, storage: dict, path: str, files: MetadataFiles, size: int
     ) -> None:
         """Remember the confirmed upload of the rewritten metadata tarball until the next flush."""
-        self._buffer.append(_archive_record(storage, path, files, size).decode())
+        self._journal.append(_archive_record(storage, path, files, size).decode())
+
+    def flush(self, force: bool = False, *, required: bool = False) -> None:
+        """Persist pending object confirmations."""
+        self._journal.flush(force, required=required)
 
     def save_failures(self, scope: CopyScope, failures: FailedObjects) -> None:
         """Replace the list of objects of the scope that failed to copy, removing it if there are none."""
@@ -318,6 +294,31 @@ class CopyContext:
             raise ValueError("Files manifest is incomplete or damaged")
         return entries
 
+
+class JournalWriter:
+    """Append bounded, immutable gzip batches under a private prefix."""
+
+    def __init__(
+        self,
+        engine: PipeLineCompatibleStorageEngine,
+        path: str,
+        flush_size: int = 10000,
+        flush_interval: float = 60,
+    ) -> None:
+        self._engine = engine
+        self._path = path
+        self._run_id = f"{time.strftime('%Y%m%dT%H%M%S')}-{uuid.uuid4().hex[:8]}"
+        self._index = 0
+        self._flush_size = flush_size
+        self._flush_interval = flush_interval
+        self._flushed_at = time.monotonic()
+        self._flushed_size = 0
+        self._buffer = PendingJournalRecords()
+
+    def append(self, record: str) -> None:
+        """Queue one serialized record."""
+        self._buffer.append(record)
+
     def flush(self, force: bool = False, *, required: bool = False) -> None:
         """
         Save buffered records once enough of them or enough time has accumulated.
@@ -352,6 +353,28 @@ class CopyContext:
             self._flushed_size = 0
             if not force:
                 return
+
+
+def journal_batches(
+    engine: PipeLineCompatibleStorageEngine, directory: str
+) -> Iterator[tuple[str, Iterator[bytes]]]:
+    """Stream direct children only. Let each consumer decide how to handle a bad batch."""
+    continuation = None
+    while True:
+        page, continuation = engine.read_listing_page(directory, continuation)
+        for path, _ in page:
+            if os.path.dirname(path) == directory and path.endswith(".jsonl.gz"):
+                yield path, _read_batch(engine, path)
+        if continuation is None:
+            return
+
+
+def _read_batch(engine: PipeLineCompatibleStorageEngine, path: str) -> Iterator[bytes]:
+    with TemporaryDirectory() as directory:
+        source = Path(directory) / "journal.gz"
+        engine.download_file(path, str(source))
+        with gzip.open(source, "rb") as stream:
+            yield from _journal_lines(stream)
 
 
 def write_copy_manifest(path: str, entries: Iterable[CopyEntry]) -> None:

@@ -847,12 +847,12 @@ Feature: Backup & Restore
     1
     """
 
-  Scenario: Perform backup, restore for table with long names.
+  Scenario Outline: Perform backup, restore for table with long names.
     Given we have executed queries on clickhouse01
     """
-    CREATE DATABASE long_names;
+    CREATE DATABASE long;
 
-    ATTACH TABLE long_names.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+    ATTACH TABLE long.<table>
     UUID '474a6d3b-f3f1-4c45-a218-630c7db9a215'
     (
       a UInt32,
@@ -863,7 +863,7 @@ Feature: Backup & Restore
     When we create clickhouse01 clickhouse backup
     And we execute queries on clickhouse01
     """
-    ALTER TABLE long_names.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+    ALTER TABLE long.<table>
     ADD COLUMN b UInt32;
     """
     And we restore clickhouse backup #0 to clickhouse01
@@ -871,9 +871,13 @@ Feature: Backup & Restore
     Then clickhouse02 has same schema as clickhouse01
     When we execute queries on clickhouse01
     """
-    RENAME TABLE long_names.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
-    TO long_names.babacaba;
+    RENAME TABLE long.<table>
+    TO long.babacaba;
     """
+
+    Examples:
+      | table |
+      | {{ 'a' * (208 if ch_version_ge('26.12') else 229) }} |
 
   Scenario: Interrupted replacement reads the backup again and keeps a truncated part private
     Given ch-backup configuration on clickhouse01

@@ -147,11 +147,15 @@ class _AWSConfig(dict):
         self.path = path
 
 
-def load_aws_config(credentials: dict, snapshot: dict | None = None) -> dict | None:
-    """Validate the selected authentication method and load its AWS profile."""
+def validate_credentials(credentials: dict) -> str | None:
+    """Check that the section selects at most one complete authentication method."""
     path = credentials.get("aws_config_file")
     access = credentials.get("access_key_id")
     secret = credentials.get("secret_access_key")
+    if any(
+        value is not None and not isinstance(value, str) for value in (access, secret)
+    ):
+        raise ConfigurationError("access_key_id and secret_access_key must be strings")
     if bool(access) != bool(secret):
         raise ConfigurationError(
             "access_key_id and secret_access_key must be set together"
@@ -159,25 +163,26 @@ def load_aws_config(credentials: dict, snapshot: dict | None = None) -> dict | N
     if path is None or path == "":
         return None
     if not isinstance(path, str):
-        raise ConfigurationError(
-            "storage.credentials.aws_config_file must be a path string"
-        )
+        raise ConfigurationError("aws_config_file must be a path string")
     if access or secret:
         raise ConfigurationError(
             "aws_config_file and static credentials are mutually exclusive"
         )
-    endpoint = credentials.get("endpoint_url")
-    if not isinstance(endpoint, str) or not endpoint.strip():
-        raise ConfigurationError(
-            "storage.credentials.endpoint_url is required with aws_config_file"
-        )
+    return path
+
+
+def load_aws_config(credentials: dict, snapshot: dict | None = None) -> dict | None:
+    """Validate the selected method and reuse or read its AWS profile."""
+    path = validate_credentials(credentials)
+    if path is None:
+        return None
     if isinstance(snapshot, _AWSConfig) and snapshot.path == path:
         return snapshot
     try:
         settings = _AWSConfig(path)
     except (ConfigNotFound, ConfigParseError, OSError, ValueError) as error:
         raise ConfigurationError(
-            f"Cannot read storage.credentials.aws_config_file ({type(error).__name__})"
+            f"Cannot read aws_config_file ({type(error).__name__})"
         ) from None
     process = settings["profiles"].get("default", {}).get("credential_process")
     if not isinstance(process, str) or not process.strip():
@@ -187,13 +192,41 @@ def load_aws_config(credentials: dict, snapshot: dict | None = None) -> dict | N
     return settings
 
 
-def validate_aws_config(storage: dict, snapshot: dict | None = None) -> None:
+def validate_aws_config(
+    storage: dict, snapshot: dict | None = None, *, allow_default_endpoint: bool = False
+) -> None:
     """Capture storage settings before accessing S3 or starting any workers."""
-    settings = load_aws_config(storage["credentials"], snapshot)
+    credentials = storage["credentials"]
+    endpoint = credentials.get("endpoint_url")
+    if credentials.get("aws_config_file") and (
+        endpoint is not None or not allow_default_endpoint
+    ):
+        if not isinstance(endpoint, str) or not endpoint.strip():
+            raise ConfigurationError("endpoint_url is required with aws_config_file")
+    settings = load_aws_config(credentials, snapshot)
     if settings is None:
         storage.pop("_aws_config", None)
     else:
         storage["_aws_config"] = settings
+
+
+def static_credentials(section: dict) -> dict:
+    """Select the S3 key pair without passing any other disk settings."""
+    return {key: section.get(key) for key in ("access_key_id", "secret_access_key")}
+
+
+def cloud_credentials(section: dict, fallback: dict | None = None) -> dict:
+    """Select one authentication method and read its profile once per operation."""
+    settings = load_aws_config(section)
+    if not settings and not section.get("access_key_id"):
+        if fallback is None:
+            return {}
+        section = fallback["credentials"]
+        settings = load_aws_config(section, fallback.get("_aws_config"))
+    keys = static_credentials(section)
+    if settings:
+        keys.update(aws_config_file=section["aws_config_file"], aws_config=settings)
+    return keys
 
 
 def make_storage_config(
@@ -204,6 +237,7 @@ def make_storage_config(
     secret_access_key: str | None,
     *,
     aws_config_file: str | None = None,
+    aws_config: dict | None = None,
 ) -> dict:
     """Make storage config for a bucket, retaining non-credential settings."""
     storage = copy.deepcopy(base)
@@ -215,10 +249,9 @@ def make_storage_config(
     }
     if aws_config_file is not None:
         storage["credentials"]["aws_config_file"] = aws_config_file
-    if not aws_config_file or aws_config_file != base["credentials"].get(
-        "aws_config_file"
-    ):
-        storage.pop("_aws_config", None)
+    validate_aws_config(
+        storage, aws_config or storage.get("_aws_config"), allow_default_endpoint=True
+    )
     # Proxy is configured for backup storage only.
     storage["proxy_resolver"] = {"uri": None, "proxy_port": None}
     return storage

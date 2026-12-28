@@ -206,6 +206,32 @@ Feature: Backup of tables with different engines and configurations
     Then clickhouse02 has same schema as clickhouse01
     And we got same clickhouse data at clickhouse01 clickhouse02
 
+  @merge_tree @require_version_26.8
+  Scenario: Back up, check and restore local Full and Packed parts after native RESTORE DATABASE from S3
+    Given we have executed queries on clickhouse01
+    """
+    {% set backup %}S3('{{ conf.s3.endpoint }}/{{ conf.s3.bucket }}/native-mixed', '{{ conf.s3.access_key_id }}', '{{ conf.s3.access_secret_key }}'){% endset %}
+    CREATE DATABASE test_db;
+    CREATE TABLE test_db.mixed (p UInt8, n UInt8)
+    ENGINE = MergeTree PARTITION BY p ORDER BY n
+    SETTINGS storage_policy = 's3', min_rows_for_full_part_storage = 3;
+    INSERT INTO test_db.mixed VALUES (1, 10);
+    ALTER TABLE test_db.mixed RESET SETTING min_rows_for_full_part_storage;
+    BACKUP DATABASE test_db TO {{ backup }};
+    DROP DATABASE test_db SYNC;
+    RESTORE DATABASE test_db FROM {{ backup }} SETTINGS storage_policy = 'default';
+    INSERT INTO test_db.mixed VALUES (2, 20), (2, 21);
+    """
+    Then clickhouse01 has local Packed and Full parts in test_db.mixed
+    When we create clickhouse01 clickhouse backup
+    And we execute command on clickhouse01
+    """
+    ch-backup -c /etc/yandex/ch-backup/ch-backup.conf check --all --deep
+    """
+    And we restore clickhouse backup #0 to clickhouse02
+    Then we got same clickhouse data at clickhouse01 clickhouse02
+    And clickhouse02 has local Packed and Full parts in test_db.mixed
+
   @merge_tree
   Scenario: Create backup containing merge tree table with implicit structure
     Given we have executed queries on clickhouse01
@@ -504,6 +530,35 @@ Feature: Backup of tables with different engines and configurations
     """
     Then clickhouse02 has same schema as clickhouse01
     And we got same clickhouse data at clickhouse01 clickhouse02
+
+  @view @require_version_26.12
+  Scenario: Restoring a refreshable materialized view on S3 twice preserves its rows
+    Given we have executed queries on clickhouse01
+    """
+    CREATE DATABASE test_db;
+    CREATE TABLE test_db.src ENGINE = MergeTree ORDER BY number AS SELECT number FROM numbers(100);
+    CREATE MATERIALIZED VIEW test_db.mv REFRESH EVERY 100 YEAR
+    ENGINE = MergeTree ORDER BY number SETTINGS storage_policy = 's3'
+    EMPTY AS SELECT number FROM test_db.src;
+    SYSTEM REFRESH VIEW test_db.mv;
+    SYSTEM WAIT VIEW test_db.mv;
+    TRUNCATE TABLE test_db.src;
+    """
+    When we create clickhouse01 clickhouse backup
+    """
+    copy_cloud_storage_data: true
+    """
+    And we restore clickhouse backup #0 to clickhouse02
+    Then we got same clickhouse data at clickhouse01 clickhouse02
+    When we restore clickhouse backup #0 to clickhouse02
+    And we execute query on clickhouse02
+    """
+    SELECT count() FROM test_db.mv
+    """
+    Then we get response
+    """
+    100
+    """
 
   @rocksdb
   Scenario: Create backup containing tables with EmbeddedRocksDB engine

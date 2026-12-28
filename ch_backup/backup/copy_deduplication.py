@@ -95,6 +95,8 @@ def _part_key(part: PartMetadata) -> tuple:
 def _local_parts(backup: BackupMetadata) -> PartsByTable:
     """Parse the entire candidate before indexing it or accessing its data objects."""
     parts: PartsByTable = defaultdict(list)
+    if not local_files_published(backup):
+        return parts
     for part in backup.get_parts():
         # Legacy per-file metadata has no individual sizes. Matching file names
         # cannot verify an existing owner, so materialize those parts from source.
@@ -149,7 +151,14 @@ class CopyDeduplication:
         return (
             backup.start_time is not None
             and self.cutoff <= backup.start_time <= self.command_start
-            and local_files_published(backup)
+            and (
+                local_files_published(backup)
+                or (
+                    self._index_cloud_parts is not None
+                    and backup.cloud_part_journal is not None
+                    and backup.can_own_cloud_parts()
+                )
+            )
             and not backup.schema_only
         )
 
@@ -158,20 +167,23 @@ class CopyDeduplication:
         with ThreadExecPool(workers) as pool:
             reads = (
                 (
-                    summary.name,
+                    summary,
                     pool.submit_future(self._layout.get_backup, summary.name),
                 )
                 for summary in backups
             )
             pending = deque(islice(reads, workers))
             while pending:
-                name, future = pending.popleft()
-                self._load_candidate(name, future)
+                summary, future = pending.popleft()
+                self._load_candidate(summary, future)
                 del future
                 pending.extend(islice(reads, 1))
 
-    def _load_candidate(self, name: str, future: Future[BackupMetadata | None]) -> None:
+    def _load_candidate(
+        self, summary: BackupMetadata, future: Future[BackupMetadata | None]
+    ) -> None:
         """Index one candidate, skipping optional metadata read or parse errors."""
+        name = summary.name
         try:
             backup = future.result()
             if backup is None or backup.name != name or not self.eligible(backup):
@@ -191,7 +203,8 @@ class CopyDeduplication:
             return
         # Storage/executor errors in the shared inventory operation stay fatal.
         self._index_parts(backup, parts, published=False)
-        if self._index_cloud_parts:
+        # A failed light-only deletion can leave a stale full manifest.
+        if self._index_cloud_parts and summary.can_own_cloud_parts():
             try:
                 self._index_cloud_parts(backup)
             except Exception as exc:

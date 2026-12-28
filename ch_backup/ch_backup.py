@@ -48,7 +48,7 @@ from ch_backup.clickhouse.disks import ClickHouseTemporaryDisks
 from ch_backup.clickhouse.metadata_cleaner import MetadataCleaner, select_replica_drop
 from ch_backup.clickhouse.models import Database, Table
 from ch_backup.clickhouse.part_checksums import CLICKHOUSE_BINARY
-from ch_backup.config import Config, as_datetime
+from ch_backup.config import CLOUD_CREDENTIAL_SECTIONS, Config, as_datetime
 from ch_backup.encryption import (
     build_data_encryption_identity,
     read_local_data_encryption,
@@ -70,7 +70,7 @@ from ch_backup.logic.http_handlers import HTTPHandlersBackup
 from ch_backup.logic.lock_manager import storage_locks
 from ch_backup.logic.named_collections import NamedCollectionsBackup
 from ch_backup.logic.partial_restore import PartialRestoreFilter
-from ch_backup.logic.table import TableBackup
+from ch_backup.logic.table import PreparedTableRestore, TableBackup
 from ch_backup.logic.udf import UDFBackup
 from ch_backup.logic.workload_entities import WorkloadEntitiesBackup
 from ch_backup.storage.async_pipeline.restore import local_restore_options
@@ -79,12 +79,14 @@ from ch_backup.storage.engine import delete_key_batches, get_storage_engine
 from ch_backup.storage.engine.s3 import validate_s3_retry_config
 from ch_backup.storage.engine.s3.s3_config import validate_s3_module_config
 from ch_backup.storage.object_copy import (
+    cloud_credentials,
     make_storage_config,
     normalize_s3_endpoint,
     parse_server_side_copy_mode,
     prefixes_overlap,
     same_storage,
     validate_aws_config,
+    validate_credentials,
 )
 from ch_backup.util import cached_property, now, utcnow
 from ch_backup.version import get_version
@@ -127,6 +129,7 @@ class ClickhouseBackup:
     def __init__(self, config: Config) -> None:
         self._validate_config(config)
         self._config = config
+        self._deletion_credentials: dict | None = None
         self._access_backup_manager = AccessBackup()
         self._database_backup_manager = DatabaseBackup()
         self._table_backup_manager = TableBackup()
@@ -141,6 +144,8 @@ class ClickhouseBackup:
         if isinstance(config, Config):
             config.validate_restore_buffers()
         local_restore_options(config)
+        for operation, storage, section in CLOUD_CREDENTIAL_SECTIONS:
+            validate_credentials(config[operation][storage].get(section, {}))
         if not isinstance(config["backup"].get("delete_unreadable", False), bool):
             raise ValueError("backup.delete_unreadable must be true or false")
         parse_server_side_copy_mode(config["copy"]["server_side_copy_mode"])
@@ -426,8 +431,11 @@ class ClickhouseBackup:
             header = self._get_backup(backup_name, use_light_meta=True)
             if header.copy_encryption is not None and any(vars(sources).values()):
                 validate_export_encryption(self._config, header.copy_encryption)
-        with self._context.locker(
-            distributed=not sources.schema_only, operation="RESTORE"
+        with (
+            self._context.locker(
+                distributed=not sources.schema_only, operation="RESTORE"
+            ),
+            ExitStack() as schema_locks,
         ):
             backup = self.get(backup_name)
             layout = self._context.backup_layout
@@ -541,6 +549,28 @@ class ClickhouseBackup:
             else:
                 logging.debug("Picking all tables from backup.")
 
+            prepared = None
+            if (
+                partial_restore_filter
+                and not partial_restore_filter.inverted
+                and sources.schemas_included()
+                and any(t.engine == "MaterializedView" for t in tables)
+                and self._context.ch_ctl.ch_version_ge("26.12")
+            ):
+                selected_dbs = {name: backup.get_database(name) for name in databases}
+                prepared = self._table_backup_manager.prepare_restore(
+                    self._context,
+                    selected_dbs,
+                    tables,
+                    keep_going,
+                    skip_cloud_storage,
+                    restore_tables_in_replicated_database,
+                    schema_locks,
+                    include_inner=True,
+                )
+                databases = list(selected_dbs)
+                tables = prepared.tables_meta or tables
+
             cloud = self._context.backup_meta.cloud_storage
             if sources.data and not skip_cloud_storage and cloud.enabled:
                 selected = tables or [
@@ -558,20 +588,12 @@ class ClickhouseBackup:
                             "use_inplace_cloud_restore"
                         ]
                     )
-                if self._config["storage"]["credentials"].get("aws_config_file") and (
-                    cloud.data_copied
-                    or any(
-                        part.link and part.disk_name in cloud.disks
-                        for table in selected
-                        for part in table.get_parts()
-                    )
-                ):
-                    self._check_backup_disk_credentials()
             self._check_zookeeper_for_restore(sources, databases, tables)
             self._restore(
                 sources=sources,
                 db_names=databases,
                 tables=tables,
+                prepared_restore=prepared,
                 replica_name=replica_name,
                 cloud_storage_source_bucket=cloud_storage_source_bucket,
                 cloud_storage_source_path=cloud_storage_source_path,
@@ -1006,6 +1028,7 @@ class ClickhouseBackup:
         the data validated here without downloading it again.
         A bad later backup must not cause earlier backups to be deleted.
         """
+        self._deletion_credentials = None
         prepared_deletions = []
         for light_metadata in backups_to_delete:
             references = dedup_references[light_metadata.name]
@@ -1054,6 +1077,10 @@ class ClickhouseBackup:
         )
 
         backup.state = BackupState.DELETING
+        if backup.cloud_part_journal:
+            # A failed delete must never look like a resumable copy. Keep the
+            # destination for existing links, but stop issuing new ones.
+            backup.cloud_part_journal["deleting"] = True
         backup.exception = None
 
         try:
@@ -1097,6 +1124,8 @@ class ClickhouseBackup:
             if not cloud_cleanup.keep_frozen_data:
                 self._system_unfreeze(backup)
             backup.state = BackupState.PARTIALLY_DELETED
+            if backup.cloud_part_journal:
+                backup.cloud_part_journal.pop("deleting", None)
             self._context.backup_layout.upload_backup_metadata(
                 backup, light_only=metadata_is_light
             )
@@ -1109,6 +1138,8 @@ class ClickhouseBackup:
         except (Exception, TerminatingSignal) as e:
             logging.critical("Delete failed", exc_info=True)
             backup.state = BackupState.FAILED
+            if backup.cloud_part_journal:
+                backup.cloud_part_journal["deleting"] = True
             backup.exception = f"{type(e).__name__}: {e}"
             self._context.backup_layout.upload_backup_metadata(
                 backup, light_only=metadata_is_light
@@ -1456,18 +1487,15 @@ class ClickhouseBackup:
             )
         self._check_cloud_deletion_overlap(backup.name, recorded_location)
 
-        credentials = (
-            configured_copy_target
-            if configured_copy_target.get("access_key_id")
-            else payload_credentials
-        )
+        if self._deletion_credentials is None:
+            self._deletion_credentials = cloud_credentials(
+                configured_copy_target, payload_storage
+            )
         payload_storage = make_storage_config(
             payload_storage,
             configured_endpoint,
             recorded_location["bucket"],
-            credentials.get("access_key_id"),
-            credentials.get("secret_access_key"),
-            aws_config_file=credentials.get("aws_config_file"),
+            **self._deletion_credentials,
         )
         return payload_storage, object_prefix
 
@@ -1561,6 +1589,7 @@ class ClickhouseBackup:
         clean_zookeeper_mode: CleanZooKeeperMode = CleanZooKeeperMode.DISABLED,
         keep_going: bool = False,
         restore_tables_in_replicated_database: bool = False,
+        prepared_restore: PreparedTableRestore | None = None,
     ) -> None:
         # pylint: disable=too-many-locals
 
@@ -1611,9 +1640,12 @@ class ClickhouseBackup:
             # Validate adapted schemas before DatabaseBackup can drop an entire
             # database. Reuse the prepared tables and locks through table CREATE.
             with ExitStack() as disk_stack, ExitStack() as schema_locks:
-                prepared_restore = None
                 disks = None
-                if skip_cloud_storage or sources.data:
+                if prepared_restore is None and (
+                    skip_cloud_storage
+                    or sources.data
+                    or self._context.ch_ctl.ch_version_ge("26.12")
+                ):
                     prepared_restore = self._table_backup_manager.prepare_restore(
                         self._context,
                         databases,

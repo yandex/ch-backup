@@ -27,17 +27,21 @@ def step_wait_for_s3_alive(context):
     s3.wait_for_s3_buckets(context)
 
 
+@given("S3 user {user:w} can access only bucket {bucket}")
 @given("the s3 disk on {node:w} can access only bucket {bucket}")
-def step_restrict_disk_credentials(context, node, bucket):
+def step_restrict_disk_credentials(context, bucket, user="disk", node=None):
+    """Restrict one S3 user and optionally use its keys on the ClickHouse disk."""
     server = get_container(context, context.conf["s3"]["container"])
     command = (
-        "s3.configure -user=restore-disk -access_key=disk-key -secret_key=disk-secret "
+        f"s3.configure -user={user} -access_key={user}-key -secret_key={user}-secret "
         f"-actions=Read,Write,List,Tagging -buckets={bucket} -apply"
     )
     status, output = server.exec_run(
         ["sh", "-c", 'echo "$1" | weed shell', "sh", command]
     )
     assert status == 0, output
+    if node is None:
+        return
     put_file(
         get_container(context, node),
         b"""<clickhouse><storage_configuration><disks><s3>
