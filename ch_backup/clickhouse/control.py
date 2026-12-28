@@ -35,6 +35,8 @@ from ch_backup.clickhouse.models import (
     Table,
     WorkloadEntityType,
 )
+from ch_backup.clickhouse.part_checksums import get_part_checksum as _get_part_checksum
+from ch_backup.clickhouse.part_checksums import part_checksum_file
 from ch_backup.clickhouse.storage_schema import StoragePolicy
 from ch_backup.exceptions import ClickhouseBackupError, ConfigurationError
 from ch_backup.logic.part_restore import (
@@ -1517,12 +1519,12 @@ class ClickhouseCTL:
                 return False
             if not part.checksum:
                 return True
-            if not part.object_storage and "checksums.txt" not in files:
+            if not part.object_storage and part_checksum_file(files) not in files:
                 return False
             checksum = (
                 _get_cloud_part_checksum_and_size(part_path, files)[0]
                 if part.object_storage
-                else _get_part_checksum(part_path)
+                else _get_part_checksum(part_path, files)
             )
             return checksum == part.checksum
         except OSError:
@@ -1713,7 +1715,7 @@ class ClickhouseCTL:
                     )
                 else:
                     checksum = _get_part_checksum(
-                        part_path, rel_paths if disk.keeps_object_metadata else ()
+                        part_path, rel_paths, metadata_only=disk.keeps_object_metadata
                     )
                     abs_paths = [Path(part_path) / file for file in rel_paths]
                     size = calc_aligned_files_size(abs_paths, alignment=BLOCKSIZE)
@@ -2191,15 +2193,6 @@ class ClickhouseCTL:
         )
 
 
-def _get_part_checksum(part_path: str, metadata_files: Sequence[str] = ()) -> str:
-    """Hash checksums.txt or the local S3 metadata for a packed part."""
-    name = "checksums.txt"
-    if "data.packed" in metadata_files and name not in metadata_files:
-        name = "data.packed"
-    with open(os.path.join(part_path, name), "rb") as f:
-        return md5(f.read()).hexdigest()  # nosec
-
-
 def _get_detached_part_reason(part_name: str) -> str:
     """Parse a detached directory name in the same order as ClickHouse."""
     name_to_parse = part_name
@@ -2226,7 +2219,7 @@ def _get_detached_part_checksum(
         if disk.keeps_object_metadata:
             checksum, _ = _get_cloud_part_checksum_and_size(part_path, rel_paths)
             return checksum
-        return _get_part_checksum(part_path)
+        return _get_part_checksum(part_path, rel_paths)
     except OSError:
         # Broken detached parts are precisely one of the things this feature must
         # preserve, and they may have no checksums.txt.
@@ -2275,7 +2268,7 @@ def _get_cloud_part_checksum_and_size(
         )
         abs_paths = [Path(part_path) / rel_path for rel_path in rel_paths]
         return (
-            _get_part_checksum(part_path, rel_paths),
+            _get_part_checksum(part_path, rel_paths, metadata_only=True),
             calc_aligned_files_size(abs_paths, alignment=BLOCKSIZE),
         )
 

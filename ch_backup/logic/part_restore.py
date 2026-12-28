@@ -2,7 +2,6 @@
 
 import os
 import shutil
-from hashlib import md5
 from pathlib import Path
 from tarfile import BLOCKSIZE
 from typing import Callable
@@ -11,6 +10,7 @@ from ch_backup import logging
 from ch_backup.backup.layout import BackupLayout
 from ch_backup.backup.metadata import BackupMetadata, PartMetadata, split_part_name
 from ch_backup.calculators import calc_aligned_files_size
+from ch_backup.clickhouse.part_checksums import get_part_checksum
 from ch_backup.exceptions import ClickhouseBackupError
 from ch_backup.util import scan_dir_files
 
@@ -45,7 +45,7 @@ def check_local_part(part: PartMetadata, path: str) -> None:
         and calc_aligned_files_size(paths) != part.size
     ):
         raise ClickhouseBackupError(f'Part size does not match backup: "{path}"')
-    if md5((root / "checksums.txt").read_bytes()).hexdigest() != part.checksum:
+    if get_part_checksum(root, files) != part.checksum:
         raise ClickhouseBackupError(f'Part checksum does not match backup: "{path}"')
 
 

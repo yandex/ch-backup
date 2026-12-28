@@ -26,7 +26,7 @@ from ch_backup.clickhouse.client import ClickhouseError, ClickhouseMissingDepend
 from ch_backup.clickhouse.disks import ClickHouseBackupDisks, ClickHouseTemporaryDisks
 from ch_backup.clickhouse.metadata_cleaner import MetadataCleaner
 from ch_backup.clickhouse.models import Database, Disk, FrozenPart, Table
-from ch_backup.clickhouse.part_checksums import check_part_files
+from ch_backup.clickhouse.part_checksums import check_part_files, part_checksum_file
 from ch_backup.clickhouse.schema import (
     CreateQuery,
     bind_inner_table,
@@ -2644,7 +2644,8 @@ class TableBackup(BackupManager):
 
         SYSTEM RESTORE REPLICA takes such a part by checksum instead of fetching it, but
         does not hash its files, so they are checked here. Parts active in the table or
-        already in detached/ are skipped. Any failure leaves the parts to replicas.
+        already in detached/ are skipped. Replicas supply Packed parts because their
+        internal checksums cannot be verified here. Any failure leaves the parts to replicas.
         """
         backup_meta = context.parts_backup_meta
         if not backup_meta:
@@ -2669,7 +2670,9 @@ class TableBackup(BackupManager):
                 for part in table_meta.get_parts(
                     excluded_parts=context.ch_ctl.get_active_parts(table)
                 )
-                if part.name in replica_parts and part.disk_name in local_disks
+                if part.name in replica_parts
+                and part.disk_name in local_disks
+                and part_checksum_file(part.files) == "checksums.txt"
             ]
             part_paths = {
                 part.name: context.ch_ctl.get_detached_part_path(

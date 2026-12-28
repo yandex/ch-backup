@@ -206,6 +206,52 @@ Feature: Backup of tables with different engines and configurations
     Then clickhouse02 has same schema as clickhouse01
     And we got same clickhouse data at clickhouse01 clickhouse02
 
+  @merge_tree @require_version_26.8
+  Scenario: Back up, check and restore local Full and Packed parts after native RESTORE DATABASE from S3
+    Given we have executed queries on clickhouse01
+    """
+    {% set backup %}S3('{{ conf.s3.endpoint }}/{{ conf.s3.bucket }}/native-mixed', '{{ conf.s3.access_key_id }}', '{{ conf.s3.access_secret_key }}'){% endset %}
+    CREATE DATABASE test_db;
+    CREATE TABLE test_db.mixed (p UInt8, n UInt8)
+    ENGINE = MergeTree PARTITION BY p ORDER BY n
+    SETTINGS storage_policy = 's3', min_rows_for_full_part_storage = 3;
+    INSERT INTO test_db.mixed VALUES (1, 10);
+    ALTER TABLE test_db.mixed RESET SETTING min_rows_for_full_part_storage;
+    BACKUP DATABASE test_db TO {{ backup }};
+    DROP DATABASE test_db SYNC;
+    RESTORE DATABASE test_db FROM {{ backup }} SETTINGS storage_policy = 'default';
+    INSERT INTO test_db.mixed VALUES (2, 20), (2, 21);
+    """
+    When we execute query on clickhouse01
+    """
+    SELECT part_storage_type FROM system.parts
+    WHERE database = 'test_db' AND table = 'mixed' AND active AND disk_name = 'default'
+    ORDER BY rows
+    """
+    Then we get response
+    """
+    Packed
+    Full
+    """
+    When we create clickhouse01 clickhouse backup
+    And we execute command on clickhouse01
+    """
+    ch-backup -c /etc/yandex/ch-backup/ch-backup.conf check --all --deep
+    """
+    And we restore clickhouse backup #0 to clickhouse02
+    Then we got same clickhouse data at clickhouse01 clickhouse02
+    When we execute query on clickhouse02
+    """
+    SELECT part_storage_type FROM system.parts
+    WHERE database = 'test_db' AND table = 'mixed' AND active AND disk_name = 'default'
+    ORDER BY rows
+    """
+    Then we get response
+    """
+    Packed
+    Full
+    """
+
   @merge_tree
   Scenario: Create backup containing merge tree table with implicit structure
     Given we have executed queries on clickhouse01
