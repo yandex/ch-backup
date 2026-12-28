@@ -4,6 +4,7 @@ Utilities for schema manipulation.
 
 import re
 from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import Literal
 
 from ch_backup import logging
@@ -13,10 +14,7 @@ from ch_backup.clickhouse.ddl import (
     replace_ddl_target,
 )
 from ch_backup.clickhouse.models import Database, Table
-from ch_backup.clickhouse.storage_schema import (
-    find_merge_tree_engine,
-    top_level_sql,
-)
+from ch_backup.clickhouse.storage_schema import find_merge_tree_engine, top_level_sql
 from ch_backup.exceptions import ClickhouseBackupError
 from ch_backup.util import compare_schema, escape, sql_string_literal
 
@@ -93,6 +91,10 @@ def view_target(query: CreateQuery, db: Database) -> tuple[str, bool]:
     external = bool(target and target[0] == "TO")
     words = prefix.split()
     if not external and "REFRESH" in words:
+        if target and target[0].startswith("TO") and "APPEND" not in words:
+            raise ClickhouseBackupError(
+                "REFRESH without APPEND cannot use TO INNER UUID"
+            )
         if "INCREMENTAL" in words:
             raise ClickhouseBackupError("Missing incremental refresh cursor in backup")
         engine = find_merge_tree_engine(query.body)
@@ -145,14 +147,16 @@ def bind_inner_table(view: Table, inner: Table | None, db: Database) -> None:
         )
 
 
-def same_table_schema(current: Table, saved: Table) -> bool:
-    """Compare MV pairs without folding quoted values or relying on visible UUIDs."""
+def same_table_schema(
+    current: Table, saved: Table, data_path: str | None = None
+) -> bool:
+    """Compare MV pairs, reading the ATTACH statement for a detached view."""
     if not (saved.inner_table or saved.inner_of):
         return compare_schema(current.create_statement, saved.create_statement)
 
-    def tokens(table: Table) -> list[str]:
+    def tokens(table: Table, ddl: str) -> list[str]:
         """Ignore only hidden UUIDs and formatting outside quoted values."""
-        body = CreateQuery.parse(table.create_statement).body
+        body = CreateQuery.parse(ddl).body
         header = _view_header(table, body, saved.inner_table)
         return re.findall(
             rf"{SQL_QUOTED_OR_COMMENT.pattern}|\w+|\S",
@@ -160,13 +164,24 @@ def same_table_schema(current: Table, saved: Table) -> bool:
             re.S,
         )
 
-    return (
-        current.key == saved.key
-        and (saved.dynamic_uuid or current.uuid == saved.uuid)
-        and current.engine == saved.engine
-        and bool(current.create_statement)
-        and tokens(current) == tokens(saved)
-    )
+    if current.key != saved.key or (
+        not saved.dynamic_uuid and current.uuid != saved.uuid
+    ):
+        return False
+    if current.engine == saved.engine:
+        ddl = current.create_statement
+    elif saved.inner_table and not current.engine and data_path is not None:
+        try:
+            ddl = Path(data_path, current.metadata_path).read_text(
+                "utf-8", errors="surrogateescape"
+            )
+        except OSError:
+            return False
+        if not ddl.lstrip().startswith("ATTACH MATERIALIZED VIEW "):
+            return False
+    else:
+        return False
+    return bool(ddl) and tokens(current, ddl) == tokens(saved, saved.create_statement)
 
 
 def to_attach_query(create_query: str) -> str:

@@ -1028,7 +1028,13 @@ class ClickhouseCTL:
         attach_statement = METADATA_PLACEHOLDER_FOR_MISSED_DETACHED_TABLE.format(
             uuid=uuid
         )
-        with open(metadata_path, "w", encoding="utf-8") as f:
+        if self.ch_version_ge("25.3"):
+            metadata_file_path = f"{self._root_data_path}/{metadata_path}"
+        else:
+            # Until 25.3 the metadata is path abs.
+            metadata_file_path = metadata_path
+
+        with open(metadata_file_path, "w", encoding="utf-8") as f:
             f.write(attach_statement)
 
     def get_detached_tables(self) -> Sequence[Table]:
@@ -1046,10 +1052,7 @@ class ClickhouseCTL:
         for row in self._ch_client.query(GET_DETACHED_TABLES_SQL)["data"]:
             result.append(
                 Table.make_dummy(
-                    row["database"],
-                    row["table"],
-                    row["uuid"],
-                    os.path.join(self._root_data_path, row["metadata_path"]),
+                    row["database"], row["table"], row["uuid"], row["metadata_path"]
                 )
             )
         return result

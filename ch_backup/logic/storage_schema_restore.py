@@ -204,7 +204,9 @@ class StorageSchemaRestore:
             table = by_name.get((current.database, current.name))
             if table is None and current.uuid is not None and current.uuid != "":
                 table = by_uuid.get(current.uuid)
-            if table is not None and not same_table_schema(current, table):
+            if table is not None and not same_table_schema(
+                current, table, self.context.ch_ctl_conf["data_path"]
+            ):
                 # Cloud parts are intentionally skipped, so DROP could discard
                 # data that this restore will never replace. Abort the whole
                 # preflight, also with keep-going, before database-level drops.

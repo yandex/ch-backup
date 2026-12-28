@@ -1477,22 +1477,28 @@ class TableBackup(BackupManager):
                     ):
                         protected_inner = True
 
-                if detached_table and inner and not skip_ddl:
-                    ddl = self._load_create_statement_from_disk(detached_table)
-                    if ddl and ddl.lstrip().startswith("ATTACH MATERIALIZED VIEW "):
-                        detached_table.engine = table.engine
-                        detached_table.create_statement = ddl
-                        if same_table_schema(detached_table, table):
-                            table.is_detached = True
-                            if self._prepare_inner_table(
-                                context,
-                                table,
-                                resume=True,
-                                protected=bool(protected_inner),
-                            ):
-                                result.append(inner)
-                            result.append(table)
-                            continue
+                if (
+                    detached_table
+                    and inner
+                    and not skip_ddl
+                    and same_table_schema(
+                        detached_table, table, context.ch_ctl_conf["data_path"]
+                    )
+                ):
+                    table.is_detached = True
+                    for key in (table.key, inner.key):
+                        change = storage_restore and storage_restore.changes.get(key)
+                        if change and change.removed_disk is not None:
+                            protected_inner = True
+                    if self._prepare_inner_table(
+                        context,
+                        table,
+                        restore_data=restore_data,
+                        protected=bool(protected_inner),
+                    ):
+                        result.append(inner)
+                    result.append(table)
+                    continue
 
                 if detached_table and (
                     related or detached_table.key in preprocessing_failed_tables
@@ -1579,15 +1585,27 @@ class TableBackup(BackupManager):
                 ):
                     if not inner_changed and same_table_schema(existing_table, table):
                         if (
+                            inner
+                            and inner.is_replicated()
+                            and inner.key in existing_readonly_tables
+                        ):
+                            if skip_ddl:
+                                raise _ViewConflict(
+                                    f"{inner.qualified_name} is readonly"
+                                )
+                            self._check_reattached_replica(
+                                context, inner, metadata_cleaner
+                            )
+                        if (
                             restore_data
                             and table.is_refreshable
                             and inner
                             and not protected_inner
                         ):
                             context.ch_ctl.detach_table(table)
-                            table.is_detached = True
                             if self._prepare_inner_table(context, table):
                                 result.append(inner)
+                            table.is_detached = True
                             result.append(table)
                             continue
                         if (
@@ -2542,7 +2560,7 @@ class TableBackup(BackupManager):
         context: BackupContext,
         view: Table,
         *,
-        resume: bool = False,
+        restore_data: bool = True,
         protected: bool = False,
     ) -> bool:
         """Drop a generated inner table if its saved DDL must be restored separately."""
@@ -2550,22 +2568,42 @@ class TableBackup(BackupManager):
         assert inner
         if not inner.create_statement:
             return False
-        live = context.ch_ctl.get_table(*inner.key, short_query=True)
+        live = context.ch_ctl.get_table(
+            *inner.key, short_query=not (protected and view.is_refreshable)
+        )
         if not live:
             return True
         if inner.uuid and live.uuid != inner.uuid:
             raise _ViewConflict(f"Unexpected UUID for {inner.qualified_name}")
         if same_table_schema(live, inner):
             if not view.is_refreshable:
-                if resume and inner.is_replicated():
+                if view.is_detached and inner.is_replicated():
                     TableBackup._check_reattached_replica(context, inner)
                 return False
-            if resume and any(
-                context.restore_context.part_restored(part)
-                or context.restore_context.part_downloaded(part)
-                for part in context.backup_meta.get_table(*inner.key).get_parts()
-            ):
-                return False
+            if view.is_detached:
+                meta = context.backup_meta.get_table(*inner.key)
+                parts = meta.get_parts()
+                if any(
+                    context.restore_context.part_restored(part)
+                    or context.restore_context.part_downloaded(part)
+                    for part in parts
+                ):
+                    return False
+                if protected and not (meta.data_skipped_reason or meta.skipped_parts):
+                    skip_data = not restore_data or all(
+                        part.disk_name in context.backup_meta.cloud_storage.disks
+                        for part in parts
+                    )
+                    paths = [p for p, d in live.paths_with_disks if d.type == "local"]
+                    if skip_data or (
+                        paths
+                        and not context.ch_ctl.list_partitions(live)
+                        and all(
+                            set(os.listdir(Path(p) / "detached")) <= {LOCAL_RESTORE_DIR}
+                            for p in paths
+                        )
+                    ):
+                        return False
         if protected:
             raise _ViewConflict(f"Cannot replace incomplete {inner.qualified_name}")
         context.ch_ctl.drop_table_if_exists(live)
@@ -2582,9 +2620,15 @@ class TableBackup(BackupManager):
             ) from error
 
     @staticmethod
-    def _check_reattached_replica(context: BackupContext, table: Table) -> None:
-        # Detached replicas were absent from the initial system.replicas query.
+    def _check_reattached_replica(
+        context: BackupContext,
+        table: Table,
+        metadata_cleaner: MetadataCleaner | None = None,
+    ) -> None:
+        """Repair a matching replica only if it is still readonly."""
         if context.ch_ctl.get_replicas(table.database, [table.name], readonly=True):
+            if metadata_cleaner:
+                metadata_cleaner.clean_tables_metadata([table])
             TableBackup._restore_attached_replica(context, table)
             if not context.ch_ctl.get_replicas(
                 table.database, [table.name], readonly=False

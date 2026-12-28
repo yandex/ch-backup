@@ -530,8 +530,10 @@ def _view_backup(
     ctl.ch_version_ge.return_value = True
     ctl.get_databases.return_value = [DATABASE]
     ctl.get_detached_part_path.side_effect = lambda t, d, p: str(tmp_path / t.name / p)
-    inner_sql = f"CREATE TABLE db1.`{_INNER_NAME}` {schema}"
-    schemas = {"mv": f"{header} {_MERGE_TREE}{_VIEW_SELECT}", _INNER_NAME: inner_sql}
+    prefix = f"CREATE TABLE db1.`{_INNER_NAME}` "
+    inner_sql = prefix + _MERGE_TREE
+    ddl = f"{header} {_MERGE_TREE}{_VIEW_SELECT}"
+    schemas = {"mv": ddl, _INNER_NAME: prefix + schema}
     context.backup_meta.add_table(TableMetadata("db1", "mv", "MaterializedView", UUID))
     files = (md5(b"data").hexdigest(), 512, ["checksums.txt"], True)
     tables = [TableMetadata("db1", _INNER_NAME, "MergeTree", _INNER_UUID)]
@@ -556,7 +558,7 @@ def _view_backup(
 
     layout.get_table_create_statements.return_value = schemas.items()
     layout.download_data_part.side_effect = download
-    mv = Table("db1", "mv", "MaterializedView", [], [], "", schemas["mv"], UUID)
+    mv = Table("db1", "mv", "MaterializedView", [], [], "", ddl, UUID)
     target = Table("db1", _INNER_NAME, "MergeTree", [], [], "", inner_sql, live_uuid)
     return context, ctl, layout, {"mv": mv, _INNER_NAME: target}
 
@@ -591,9 +593,6 @@ def test_restore_materialized_view(
         if table.is_materialized_view():
             assert table.create_statement == pair["mv"].create_statement
             live.update(pair)
-            live[_INNER_NAME].create_statement = (
-                f"CREATE TABLE db1.`{_INNER_NAME}` {_MERGE_TREE}"
-            )
         else:
             live[table.name] = table
 
