@@ -892,7 +892,8 @@ class BackupLayout:
         ):
             return False
         if not backup.state.has_published_parts:
-            # A failed deletion can leave files marked completed after removing parts.
+            # Older versions could leave FAILED with files completed after a failed
+            # deletion removed parts, so FAILED does not prove that files are complete.
             return (
                 skip_cloud_storage
                 and backup.copy_reencrypted is True

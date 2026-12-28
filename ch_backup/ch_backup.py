@@ -1137,7 +1137,8 @@ class ClickhouseBackup:
 
         except (Exception, TerminatingSignal) as e:
             logging.critical("Delete failed", exc_info=True)
-            backup.state = BackupState.FAILED
+            # Retry the deletion; copy must not resume from the reduced metadata.
+            backup.state = BackupState.DELETING
             if backup.cloud_part_journal:
                 backup.cloud_part_journal["deleting"] = True
             backup.exception = f"{type(e).__name__}: {e}"

@@ -562,7 +562,7 @@ def test_delete_referenced_backup_requires_full_metadata() -> None:
 
 
 @pytest.mark.parametrize("referenced", [False, True])
-def test_delete_failure_persists_failed_state(referenced: bool) -> None:
+def test_delete_failure_persists_deleting_state(referenced: bool) -> None:
     backup, context = _backup_with_context()
     light_metadata = _mock_backup_metadata("old")
     light_metadata.exception = None
@@ -598,7 +598,7 @@ def test_delete_failure_persists_failed_state(referenced: bool) -> None:
     context.ch_ctl.system_unfreeze.assert_not_called()
     assert uploaded_states == [
         (BackupState.DELETING, None, not referenced),
-        (BackupState.FAILED, "StorageError: deletion failed", not referenced),
+        (BackupState.DELETING, "StorageError: deletion failed", not referenced),
     ]
 
 

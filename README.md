@@ -412,14 +412,8 @@ Behavior and limitations:
   object-storage disks are unsupported. Before creating target backup metadata, the export
   checks that the backup prefix and any external cold prefix used in that run are empty.
 - For a staged export, run `--scope files` first. After it succeeds, the original
-  backup files and source backup key are no longer needed by this export.
-  While the copy is `creating` with `files: completed` and `cloud_storage: pending`,
-  use `ch-backup restore --skip-cloud-storage BACKUP` with the target key to restore
-  schemas and local data. If the cloud stage fails, retry it before restoring.
-  Restore rejects `failed` exports because an interrupted deletion can also leave
-  `files: completed` after removing parts. If you start a separate full restore
-  later, use a fresh `backup.restore_context_path` so it does not skip previously restored parts.
-  The subsequent `--scope cloud_storage` run resumes the export and can overwrite matching keys. Choose
+  backup files and source backup key are no longer needed by this export. The subsequent
+  `--scope cloud_storage` run resumes the export and can overwrite matching keys. Choose
   an empty cold prefix for this stage and keep it dedicated to the export on retries.
   Keep the original disk objects and their read credentials until
   `--scope cloud_storage` succeeds and the destination backup reaches `created`.
@@ -427,6 +421,14 @@ Behavior and limitations:
   uses `restore.cloud_storage.decryption_staging`; in-place cloud restore is unavailable.
   A subsequent ordinary copy preserves the export's encryption metadata and key
   and materializes its dependencies without deduplicating against target backups.
+- Between the stages, while the export is `creating` with `files: completed` and
+  `cloud_storage: pending`, use `ch-backup restore --skip-cloud-storage BACKUP` with
+  the target key to restore schemas and local data. If the cloud stage fails, retry it
+  before restoring. Restore rejects `failed` exports because older versions could also
+  leave this state after a failed deletion removed parts. A failed deletion now leaves
+  the backup `deleting`: finish the deletion, since neither restore nor the cloud stage
+  accepts such an export. If you start a separate full restore later, use a fresh
+  `backup.restore_context_path` so it does not skip previously restored parts.
 - `copy.server_side_copy_mode` selects `strict`, `auto` (the default) or `disabled`. In `auto`, objects are copied
   on the server side if both buckets belong to the same S3 service and are accessible with the same
   credentials; otherwise, data is streamed through ch-backup. `disabled` always streams objects.
