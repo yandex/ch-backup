@@ -92,7 +92,7 @@ def _hide_signed_url_on_error(
                 error[key] = "<redacted>"
 
 
-class _StorageSession(botocore.session.Session):
+class StorageSession(botocore.session.Session):
     """Use the storage's validated settings for every client in this session."""
 
     def __init__(self, settings: dict):
@@ -152,10 +152,20 @@ class S3ClientFactory:
         self._config = config
         self._botocore_config = build_botocore_config(config)
         settings = load_aws_config(credentials_config, config.get("_aws_config"))
+        if settings and credentials_config["endpoint_url"] is None:
+            if "ignore_configured_endpoint_urls" not in Config.OPTION_DEFAULTS:
+                raise ConfigurationError(
+                    "This botocore version requires an explicit endpoint_url with aws_config_file"
+                )
+            self._botocore_config = self._botocore_config.merge(
+                Config(ignore_configured_endpoint_urls=True)
+            )
         self._s3_session = boto3.session.Session(
-            botocore_session=_StorageSession(settings) if settings else None,
-            aws_access_key_id=credentials_config["access_key_id"],
-            aws_secret_access_key=credentials_config["secret_access_key"],
+            botocore_session=StorageSession(settings) if settings else None,
+            aws_access_key_id=None if settings else credentials_config["access_key_id"],
+            aws_secret_access_key=(
+                None if settings else credentials_config["secret_access_key"]
+            ),
             region_name=self._config["boto_config"]["region_name"],
         )
 

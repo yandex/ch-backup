@@ -169,6 +169,66 @@ storage:
     assert config["backup"]["path_root"] == "ch_backup"
 
 
+STATIC_KEYS = {"access_key_id": "id", "secret_access_key": "key"}
+CLOUD_SECTIONS = [
+    ("copy", "source"),
+    ("copy", "target"),
+    ("restore", "source"),
+    ("restore", "decryption_staging"),
+]
+
+
+@pytest.mark.parametrize("operation,section", CLOUD_SECTIONS)
+def test_derive_cloud_credentials(operation, section, tmp_path):
+    """Replace the inherited method while preserving the bucket."""
+    config = Config("/dev/null")
+    original = config[operation]["cloud_storage"][section]
+    original.update(STATIC_KEYS)
+    if "bucket" in original:
+        original["bucket"] = "payload"
+
+    profile = {"aws_config_file": "new.aws"}
+    overrides = {operation: {"cloud_storage": {section: profile}}}
+    derived = config.derive(patch=overrides)
+    assert derived[operation]["cloud_storage"][section] == dict(
+        original, **profile, access_key_id=None, secret_access_key=None
+    )
+    restored = derived.derive(
+        patch={operation: {"cloud_storage": {section: STATIC_KEYS}}}
+    )
+    assert restored[operation]["cloud_storage"][section] == original
+    config.merge(overrides)
+    assert config[operation] == derived[operation]
+
+    target = tmp_path / "target.yaml"
+    target.write_text(
+        f"{operation}:\n  cloud_storage:\n    {section}: {{access_key_id: old, secret_access_key: secret}}"
+    )
+    override = {operation: {"cloud_storage": {section: {"access_key_id": "new"}}}}
+    with pytest.raises(ConfigurationError, match="must be set together"):
+        ClickhouseBackup(config.derive(str(target), override))
+
+
+@pytest.mark.parametrize("operation,section", CLOUD_SECTIONS)
+@pytest.mark.parametrize(
+    "credentials,error",
+    [
+        (dict(STATIC_KEYS, aws_config_file="file"), "mutually exclusive"),
+        ({"access_key_id": "key"}, "must be set together"),
+        ({"secret_access_key": "secret"}, "must be set together"),
+        ({"aws_config_file": False}, "path string"),
+        ({"access_key_id": False}, "must be strings"),
+    ],
+)
+def test_invalid_cloud_credentials(operation, section, credentials, error):
+    """Reject ambiguous credentials before contacting ClickHouse or S3."""
+    config = Config("/dev/null")
+    config[operation]["cloud_storage"][section].update(STATIC_KEYS)
+    config.merge({operation: {"cloud_storage": {section: credentials}}})
+    with pytest.raises(ConfigurationError, match=error):
+        ClickhouseBackup(config)
+
+
 def test_derive_without_changes(tmp_path: Path) -> None:
     main_config = tmp_path / "main.yaml"
     main_config.write_text("backup:\n    path_root: ch_backup\n")

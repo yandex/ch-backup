@@ -106,6 +106,7 @@ class Table(SimpleNamespace):
         self.engine = engine
         self.create_statement = create_statement
         self._uuid = uuid
+        self.inner_table: Table | None = None
         self.paths_with_disks = self._map_paths_to_disks(disks, data_paths)
         self.metadata_path = metadata_path
         self.data_skipped_reason: str | None = None

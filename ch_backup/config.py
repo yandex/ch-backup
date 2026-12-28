@@ -46,6 +46,14 @@ _RESTORE_WIRE_FRAME = (
 )
 _RESTORE_BUFFER = parse_size("129 MiB")
 
+S3_CREDENTIAL_KEYS = {"aws_config_file", "access_key_id", "secret_access_key"}
+CLOUD_CREDENTIAL_SECTIONS = (
+    ("copy", "cloud_storage", "source"),
+    ("copy", "cloud_storage", "target"),
+    ("restore", "cloud_storage", "source"),
+    ("restore", "cloud_storage", "decryption_staging"),
+)
+
 DEFAULT_CONFIG: dict[str, Any] = {
     "clickhouse": {
         "data_path": "/var/lib/clickhouse",
@@ -171,6 +179,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
                 "endpoint_url": None,
                 "bucket": None,
                 "path": None,
+                "aws_config_file": None,
                 "access_key_id": None,
                 "secret_access_key": None,
             },
@@ -180,6 +189,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
                 "endpoint_url": None,
                 "bucket": None,
                 "path": "",
+                "aws_config_file": None,
                 "access_key_id": None,
                 "secret_access_key": None,
             },
@@ -201,12 +211,14 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # from the destination ClickHouse disk. An unset path is selected safely at
         # restore time depending on whether source and staging buckets are the same.
         # An explicit path or a shared default gets a subdirectory per owner/disk.
-        # An explicitly configured endpoint or bucket requires both credentials.
+        # An explicitly configured endpoint or bucket requires its own credentials.
         "cloud_storage": {
+            "source": dict.fromkeys(S3_CREDENTIAL_KEYS),
             "decryption_staging": {
                 "endpoint_url": None,
                 "bucket": None,
                 "path": None,
+                "aws_config_file": None,
                 "access_key_id": None,
                 "secret_access_key": None,
             },
@@ -473,10 +485,15 @@ class Config:
         self._implicit_write_chunk = _DEFAULT_ENCRYPTION_CHUNK if restore else None
         self._read_config(file_name=config_file)
 
-    def _recursively_update(self, base_dict, update_dict):
+    def _recursively_update(self, base_dict, update_dict, path=()):
+        """Replace cloud credentials together so different layers cannot supply half a key pair."""
+        if path in CLOUD_CREDENTIAL_SECTIONS and any(
+            update_dict.get(key) for key in S3_CREDENTIAL_KEYS
+        ):
+            base_dict.update(dict.fromkeys(S3_CREDENTIAL_KEYS))
         for key, value in update_dict.items():
             if isinstance(value, dict) and isinstance(base_dict.get(key), dict):
-                self._recursively_update(base_dict[key], update_dict[key])
+                self._recursively_update(base_dict[key], value, (*path, key))
             else:
                 base_dict[key] = copy.deepcopy(value)
 
@@ -546,11 +563,10 @@ class Config:
         if patch:
             self._recursively_update(overrides, patch)
         credentials = overrides.get("storage", {}).get("credentials", {})
-        auth_keys = {"aws_config_file", "access_key_id", "secret_access_key"}
         storage = self["storage"]
         parent = None
-        if auth_keys.intersection(credentials):
-            config["storage"]["credentials"].update(dict.fromkeys(auth_keys))
+        if S3_CREDENTIAL_KEYS.intersection(credentials):
+            config["storage"]["credentials"].update(dict.fromkeys(S3_CREDENTIAL_KEYS))
             config["storage"].pop("_aws_config", None)
         elif storage["credentials"].get("aws_config_file"):
             parent = (

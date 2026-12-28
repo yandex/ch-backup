@@ -119,11 +119,39 @@ def test_cleanup_uses_explicit_credentials_with_recorded_bucket(cleanup):
     }
 
 
+def test_cleanup_profile_retry(cleanup, seed_manifests, aws_profile, tmp_path):
+    """Keep data until the cleanup profile is available for all buckets."""
+    c = cleanup
+    c.config["storage"]["credentials"].update(
+        endpoint_url=None, access_key_id="id", secret_access_key="k"
+    )
+    target = c.config["copy"]["cloud_storage"]["target"]
+    previous = dict(c.meta.cloud_storage.source, bucket="old", path="old/backup1")
+    c.objects.add("old/backup1/part")
+    seed_manifests(c, (previous, ["old/backup1/part"]))
+    target["aws_config_file"] = str(tmp_path / "missing")
+    before = c.records.copy(), c.objects.copy()
+    with pytest.raises(ConfigurationError, match="Cannot read"):
+        c.manager.delete(c.meta.name, False, delete_cloud_storage_data=True)
+    assert (c.records, c.objects) == before
+    c.layout.upload_backup_metadata.assert_not_called()
+
+    target["aws_config_file"] = aws_profile("cleanup")
+    c.manager.delete(c.meta.name, False, delete_cloud_storage_data=True)
+    assert c.objects == {"copies/backup1/foreign"}
+    old, current = [call.args[0] for call in c.engine_factory.call_args_list]
+    assert old["_aws_config"] is current["_aws_config"]
+    assert current["credentials"]["endpoint_url"] is None
+    assert current["credentials"]["aws_config_file"] == target["aws_config_file"]
+    assert current["credentials"]["access_key_id"] is None
+
+
 def test_disabled_external_cleanup_retains_payload_without_validating_target(
     cleanup, messages
 ):
     """Retaining external data needs no authorized deletion target, but must warn the caller."""
     c = cleanup
+    c.config["copy"]["cloud_storage"]["target"]["aws_config_file"] = "/missing/profile"
     c.meta.cloud_storage.source["endpoint_url"] = "https://untrusted.test"
     c.records[c.meta.name] = c.meta.dump_json()
     before = dict(c.records)

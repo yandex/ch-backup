@@ -117,6 +117,14 @@ def local_files_published(backup: BackupMetadata) -> bool:
     return backup.state.has_published_parts or backup.files_copied()
 
 
+def cloud_scope_published(backup: BackupMetadata) -> bool:
+    """Cloud fingerprints were introduced after copy scopes."""
+    return (
+        backup.state.has_published_parts
+        and backup.copy_scopes.get(CopyScope.CLOUD_STORAGE) == CopyScopeStatus.COMPLETED
+    )
+
+
 class CopyDeduplication:
     """Index verified physical local parts without keeping full metadata in the index."""
 
@@ -158,20 +166,23 @@ class CopyDeduplication:
         with ThreadExecPool(workers) as pool:
             reads = (
                 (
-                    summary.name,
+                    summary,
                     pool.submit_future(self._layout.get_backup, summary.name),
                 )
                 for summary in backups
             )
             pending = deque(islice(reads, workers))
             while pending:
-                name, future = pending.popleft()
-                self._load_candidate(name, future)
+                summary, future = pending.popleft()
+                self._load_candidate(summary, future)
                 del future
                 pending.extend(islice(reads, 1))
 
-    def _load_candidate(self, name: str, future: Future[BackupMetadata | None]) -> None:
+    def _load_candidate(
+        self, summary: BackupMetadata, future: Future[BackupMetadata | None]
+    ) -> None:
         """Index one candidate, skipping optional metadata read or parse errors."""
+        name = summary.name
         try:
             backup = future.result()
             if backup is None or backup.name != name or not self.eligible(backup):
@@ -191,7 +202,8 @@ class CopyDeduplication:
             return
         # Storage/executor errors in the shared inventory operation stay fatal.
         self._index_parts(backup, parts, published=False)
-        if self._index_cloud_parts:
+        # A failed light-only deletion can leave a stale full manifest.
+        if self._index_cloud_parts and cloud_scope_published(summary):
             try:
                 self._index_cloud_parts(backup)
             except Exception as exc:
