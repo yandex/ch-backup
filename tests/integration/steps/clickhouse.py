@@ -30,6 +30,16 @@ def step_sync_replica(context, database, table, node):
     sync_replica(context, node, database, table)
 
 
+@then("{node:w} has local Packed and Full parts in test_db.mixed")
+def step_local_mixed_parts(context, node):
+    """Check the part formats on the local disk before and after restore."""
+    result = ClickhouseClient(context, node).get_response(
+        "SELECT part_storage_type FROM system.parts WHERE database = 'test_db' "
+        "AND table = 'mixed' AND active AND disk_name = 'default' ORDER BY rows"
+    )
+    assert_that(result, equal_to("Packed\nFull"))
+
+
 @when("we wait for S3 blob cleanup on {node:w}")
 def step_wait_for_s3_blob_cleanup(context, node):
     """Wait for ClickHouse to delete the blobs queued by SYSTEM UNFREEZE."""

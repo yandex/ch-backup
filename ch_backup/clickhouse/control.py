@@ -37,7 +37,7 @@ from ch_backup.clickhouse.models import (
 )
 from ch_backup.clickhouse.part_checksums import get_part_checksum as _get_part_checksum
 from ch_backup.clickhouse.part_checksums import part_checksum_file
-from ch_backup.clickhouse.storage_schema import StoragePolicy
+from ch_backup.clickhouse.storage_schema import StoragePolicy, top_level_sql
 from ch_backup.exceptions import ClickhouseBackupError, ConfigurationError
 from ch_backup.logic.part_restore import (
     LOCAL_RESTORE_DIR,
@@ -1257,11 +1257,17 @@ class ClickhouseCTL:
 
         Materialized views relax SELECT validation only after a missing dependency
         error, so valid views work with profiles that prohibit changing the setting.
+        ClickHouse omits EMPTY from saved DDL. Restore it for REFRESH views
+        with their own table to prevent a refresh between CREATE and DETACH.
         """
         settings = (
             {"allow_experimental_unique_key": 1} if table.has_unique_key() else {}
         )
         statement = table.create_statement
+        if table.inner_table and table.is_refreshable:
+            if select := re.search(r"(?<!\S)AS\b", top_level_sql(statement), re.I):
+                pos = select.start()
+                statement = statement[:pos] + "EMPTY " + statement[pos:]
         # Before 26.6 a view parameter disables substitution in the whole CREATE.
         if (
             table.engine == "View"
@@ -1891,9 +1897,8 @@ class ClickhouseCTL:
         Get workload entity names, types and live create queries from system tables.
         """
         condition = "WHERE source != 'implicit'" if self.ch_version_ge("26.12") else ""
-        resp = self._ch_client.query(
-            GET_WORKLOAD_ENTITIES_QUERY_SQL.format(condition=condition)
-        )
+        query = GET_WORKLOAD_ENTITIES_QUERY_SQL.format(condition=condition)
+        resp = self._ch_client.query(query)
         return {
             (row["name"], WorkloadEntityType(row["type"])): row["create_query"]
             for row in resp.get("data", [])

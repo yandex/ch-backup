@@ -923,8 +923,7 @@ class TableBackup(BackupManager):
                 for table in tables_after_data:
                     if table.inner_table and table.inner_table.key in failed_data:
                         logging.error(
-                            "Cannot attach {} because its inner table failed to restore",
-                            table.qualified_name,
+                            "Skipping ATTACH of {} after inner failure", table
                         )
                         continue
                     ready.append(table)
@@ -1461,30 +1460,33 @@ class TableBackup(BackupManager):
                 if related and table.uuid:
                     owner = existing_tables_by_uuid.get(table.uuid)
                     if owner and owner.key != table.key:
-                        raise _ViewConflict(
-                            f"UUID already used by {owner.qualified_name}"
-                        )
+                        raise _ViewConflict(f"UUID already used by {owner!r}")
 
                 protected_inner = inner and (skip_ddl or not inner.create_statement)
                 if inner and inner.create_statement and (live or detached_table):
                     meta = context.backup_meta.get_table(*inner.key)
                     if meta.data_skipped_reason or meta.skipped_parts:
                         protected_inner = True
-                    if storage_restore and any(
+                    elif storage_restore and any(
                         (part.get("disk_name") or "default")
                         in context.backup_meta.cloud_storage.disks
                         for part in meta.raw_metadata["parts"].values()
                     ):
                         protected_inner = True
 
-                if (
-                    detached_table
-                    and inner
-                    and not skip_ddl
-                    and same_table_schema(
-                        detached_table, table, context.ch_ctl_conf["data_path"]
-                    )
+                if detached_table and (
+                    related or detached_table.key in preprocessing_failed_tables
                 ):
+                    if (
+                        not inner
+                        or skip_ddl
+                        or not same_table_schema(
+                            detached_table, table, context.ch_ctl_conf["data_path"]
+                        )
+                    ):
+                        raise _ViewConflict(
+                            f"Cannot replace detached {detached_table!r}"
+                        )
                     table.is_detached = True
                     for key in (table.key, inner.key):
                         change = storage_restore and storage_restore.changes.get(key)
@@ -1500,13 +1502,6 @@ class TableBackup(BackupManager):
                     result.append(table)
                     continue
 
-                if detached_table and (
-                    related or detached_table.key in preprocessing_failed_tables
-                ):
-                    raise _ViewConflict(
-                        f"Cannot replace detached {detached_table.qualified_name}"
-                    )
-
                 if table.inner_of:
                     if not live and metadata_cleaner and table.is_replicated():
                         tables_to_clean_metadata.append(table)
@@ -1517,22 +1512,21 @@ class TableBackup(BackupManager):
                     target = existing_tables_by_name.get(inner.key)
                     if live and live.uuid != table.uuid:
                         if target:
-                            raise _ViewConflict(
-                                f"Cannot replace {target.qualified_name}"
-                            )
+                            raise _ViewConflict(f"Cannot replace {target!r}")
                         target = existing_tables_by_name.get(
                             (live.database, Table.inner_name(live.name, live.uuid))
                         )
-                    elif target and inner.uuid and target.uuid != inner.uuid:
-                        raise _ViewConflict(
-                            f"Unexpected UUID for {inner.qualified_name}"
-                        )
+                    elif (
+                        target
+                        and inner.uuid
+                        and not inner.dynamic_uuid
+                        and target.uuid != inner.uuid
+                    ):
+                        raise _ViewConflict(f"Unexpected UUID for {inner!r}")
                     if live and target and live.is_materialized_view():
                         bind_inner_table(live, target, databases[table.database])
                         if live.inner_table is not target:
-                            raise _ViewConflict(
-                                f"Unexpected target of {live.qualified_name}"
-                            )
+                            raise _ViewConflict(f"Unexpected target of {live!r}")
                         if inner.create_statement:
                             inner_changed = not same_table_schema(target, inner)
                     elif live or target:
@@ -1590,24 +1584,10 @@ class TableBackup(BackupManager):
                             and inner.key in existing_readonly_tables
                         ):
                             if skip_ddl:
-                                raise _ViewConflict(
-                                    f"{inner.qualified_name} is readonly"
-                                )
+                                raise _ViewConflict(f"{inner!r} is readonly")
                             self._check_reattached_replica(
                                 context, inner, metadata_cleaner
                             )
-                        if (
-                            restore_data
-                            and table.is_refreshable
-                            and inner
-                            and not protected_inner
-                        ):
-                            context.ch_ctl.detach_table(table)
-                            if self._prepare_inner_table(context, table):
-                                result.append(inner)
-                            table.is_detached = True
-                            result.append(table)
-                            continue
                         if (
                             existing_table is attached
                             and existing_table.is_replicated()
@@ -1855,9 +1835,8 @@ class TableBackup(BackupManager):
         if views and context.ch_ctl.ch_version_ge("26.12"):
             live = {db.name: db.engine for db in context.ch_ctl.get_databases()}
             for view in views:
-                if view.database not in databases:
+                if (db := databases.get(view.database)) is None:
                     continue
-                db = databases[view.database]
                 incompatible = db.name in live and live[db.name] != db.engine
                 inner = tables.get((db.name, Table.inner_name(view.name, view.uuid)))
                 try:
@@ -1873,11 +1852,7 @@ class TableBackup(BackupManager):
                         logging.warning("Skipping database {}: {}", db.name, error)
                         del databases[db.name]
                         continue
-                    logging.warning(
-                        "Skipping {} and its inner table: {}",
-                        view.qualified_name,
-                        error,
-                    )
+                    logging.warning("Skipping MV pair {}: {}", view, error)
                     view.create_statement = ""
                     if inner:
                         inner.create_statement = ""
@@ -1885,9 +1860,9 @@ class TableBackup(BackupManager):
         result = []
         missing_create_statement_skipped = 0
         for table in tables.values():
-            if table.database not in databases:
-                continue
-            if table.key in inner_candidates and not table.inner_of:
+            if table.database not in databases or (
+                table.key in inner_candidates and not table.inner_of
+            ):
                 continue
             if table.create_statement:
                 result.append(table)
@@ -2568,33 +2543,36 @@ class TableBackup(BackupManager):
         assert inner
         if not inner.create_statement:
             return False
-        live = context.ch_ctl.get_table(
-            *inner.key, short_query=not (protected and view.is_refreshable)
-        )
+        resume_refresh = view.is_detached and view.is_refreshable
+        live = context.ch_ctl.get_table(*inner.key, short_query=not resume_refresh)
         if not live:
             return True
-        if inner.uuid and live.uuid != inner.uuid:
+        if inner.uuid and not inner.dynamic_uuid and live.uuid != inner.uuid:
             raise _ViewConflict(f"Unexpected UUID for {inner.qualified_name}")
         if same_table_schema(live, inner):
             if not view.is_refreshable:
                 if view.is_detached and inner.is_replicated():
                     TableBackup._check_reattached_replica(context, inner)
                 return False
-            if view.is_detached:
+            if resume_refresh:
                 meta = context.backup_meta.get_table(*inner.key)
-                parts = meta.get_parts()
-                if any(
+                parts = meta.get_parts() if restore_data else []
+                if not parts or any(
                     context.restore_context.part_restored(part)
                     or context.restore_context.part_downloaded(part)
                     for part in parts
                 ):
                     return False
-                if protected and not (meta.data_skipped_reason or meta.skipped_parts):
-                    skip_data = not restore_data or all(
+                if not (meta.data_skipped_reason or meta.skipped_parts):
+                    skip_data = protected and all(
                         part.disk_name in context.backup_meta.cloud_storage.disks
                         for part in parts
                     )
-                    paths = [p for p, d in live.paths_with_disks if d.type == "local"]
+                    paths = [
+                        p
+                        for p, d in live.paths_with_disks
+                        if not protected or d.type == "local"
+                    ]
                     if skip_data or (
                         paths
                         and not context.ch_ctl.list_partitions(live)
@@ -2604,8 +2582,8 @@ class TableBackup(BackupManager):
                         )
                     ):
                         return False
-        if protected:
-            raise _ViewConflict(f"Cannot replace incomplete {inner.qualified_name}")
+        if protected or resume_refresh:
+            raise _ViewConflict(f"Cannot safely replace {inner.qualified_name}")
         context.ch_ctl.drop_table_if_exists(live)
         return True
 

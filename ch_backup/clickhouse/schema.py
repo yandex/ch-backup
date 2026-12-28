@@ -92,9 +92,7 @@ def view_target(query: CreateQuery, db: Database) -> tuple[str, bool]:
     words = prefix.split()
     if not external and "REFRESH" in words:
         if target and target[0].startswith("TO") and "APPEND" not in words:
-            raise ClickhouseBackupError(
-                "REFRESH without APPEND cannot use TO INNER UUID"
-            )
+            raise ClickhouseBackupError("REFRESH TO INNER UUID requires APPEND")
         if "INCREMENTAL" in words:
             raise ClickhouseBackupError("Missing incremental refresh cursor in backup")
         engine = find_merge_tree_engine(query.body)
@@ -122,17 +120,13 @@ def bind_inner_table(view: Table, inner: Table | None, db: Database) -> None:
     if external:
         return
     if view.is_refreshable and (not inner or not inner.is_merge_tree()):
-        raise ClickhouseBackupError(
-            f"Missing MergeTree inner table for {view.qualified_name}"
-        )
+        raise ClickhouseBackupError(f"Missing MergeTree inner table for {view!r}")
     if inner and not inner.create_statement:
         view.create_statement = ""
         return
     header = _view_header(view, query.body, inner)
     if not inner:
-        logging.warning(
-            "No inner table selected for {}; restoring schema only", view.qualified_name
-        )
+        logging.warning("No inner table selected for {}, restoring schema only", view)
         inner = Table.make_dummy(
             db.name, Table.inner_name(view.name, view.uuid), header[3]
         )
@@ -211,11 +205,8 @@ def rewrite_table_schema(
     logging.info("Rewriting schema for table {!r}.{!r}", table.database, table.name)
     query = CreateQuery.parse(table.create_statement)
     if table.dynamic_uuid:
-        query = replace(
-            query, body=query.body[_view_header(table, query.body, None).end() :]
-        )
-        table.uuid = None
-    elif add_uuid and table.uuid:
+        _view_header(table, query.body, None)
+    if add_uuid and table.uuid:
         query = query.with_uuid_if_missing(
             table.uuid, inner_uuid=inner_uuid if table.is_view() else None
         )

@@ -95,12 +95,10 @@ class WorkloadEntitiesBackup(BackupManager):
             )
             return
 
-        from_config = get_config_workload_entity_names(
-            context.ch_config, context.ch_ctl.ch_version_ge("26.12")
-        )
-        entities = workload_entities_for_backup(
-            context.ch_ctl.get_workload_entities(), from_config
-        )
+        ctl = context.ch_ctl
+        by_type = ctl.ch_version_ge("26.12")
+        excluded = get_config_workload_entity_names(context.ch_config, by_type)
+        entities = workload_entities_for_backup(ctl.get_workload_entities(), excluded)
         for name, (_, statement) in entities.items():
             context.backup_meta.add_workload_entity(name)
             context.backup_layout.upload_workload_entity(
@@ -120,15 +118,19 @@ class WorkloadEntitiesBackup(BackupManager):
             return
 
         we_list = restorable_workload_entities(context.backup_meta)
+        if we_list is None:
+            raise InvalidBackupStruct(
+                "workload entity: invalid list of definition names"
+            )
         if not we_list:
             return
 
         logging.info("Restoring workload entities: {}", ", ".join(we_list))
 
-        live = context.ch_ctl.get_workload_entities()
+        we_on_clickhouse = context.ch_ctl.get_workload_entities()
         by_type = context.ch_ctl.ch_version_ge("26.12")
         from_config = get_config_workload_entity_names(context.ch_config, by_type)
-        legacy_types = {} if by_type else dict(live.keys())
+        legacy_types = {} if by_type else dict(we_on_clickhouse.keys())
 
         resources_from_backup: list[WorkloadEntity] = []
         workloads_from_backup: list[WorkloadEntity] = []
@@ -158,13 +160,17 @@ class WorkloadEntitiesBackup(BackupManager):
 
         sorted_workloads = self.topologically_sort_workload_entities(
             workloads_from_backup,
-            {name for name, kind in live if kind == WorkloadEntityType.WORKLOAD},
+            {
+                name
+                for name, entity_type in we_on_clickhouse
+                if entity_type == WorkloadEntityType.WORKLOAD
+            },
         )
 
         for entity in [*resources_from_backup, *sorted_workloads]:
             try:
                 self._restore_entity_with_collision_check(
-                    context, entity, live.get((entity.name, entity.type))
+                    context, entity, we_on_clickhouse
                 )
             except ClickhouseError as error:
                 raise RuntimeError(
@@ -177,7 +183,7 @@ class WorkloadEntitiesBackup(BackupManager):
     def _restore_entity_with_collision_check(
         context: BackupContext,
         entity: "WorkloadEntity",
-        existing_statement: str | None,
+        existing: dict[tuple[str, WorkloadEntityType], str],
     ) -> None:
         """
         Restore a single workload entity, handling collisions with existing entities on server.
@@ -187,6 +193,7 @@ class WorkloadEntitiesBackup(BackupManager):
         - If name collision with same type but different create statement: replace without dropping.
         """
         statement = entity.create_statement
+        existing_statement = existing.get((entity.name, entity.type))
         if existing_statement is not None:
             if context.ch_ctl.format_query(
                 existing_statement
@@ -250,11 +257,11 @@ class WorkloadEntitiesBackup(BackupManager):
         return result
 
 
-def restorable_workload_entities(backup: BackupMetadata) -> list[str]:
-    """Skip implicit entities that older ch-backup versions stored in backups."""
+def restorable_workload_entities(backup: BackupMetadata) -> list[str] | None:
+    """Skip implicit entities and return None for malformed lists."""
     names = backup.get_workload_entities()
     if not isinstance(names, list):
-        raise InvalidBackupStruct("workload entity: invalid list of definition names")
+        return None
     return [
         name
         for name in names
@@ -291,10 +298,9 @@ def get_config_workload_entity_names(
     statements = ch_config.config.get("resources_and_workloads") or ""
     if isinstance(statements, dict):
         statements = statements.get("#text", "")
-    entities = {
-        (name.strip("`"), WorkloadEntityType(kind.lower()))
-        for kind, name in CONFIG_ENTITY_NAME_RE.findall(statements)
+    return {
+        (name.strip("`"), kind)
+        for tag, name in CONFIG_ENTITY_NAME_RE.findall(statements)
+        for kind in WorkloadEntityType
+        if not by_type or kind.value == tag.lower()
     }
-    if by_type:
-        return entities
-    return {(name, kind) for name, _ in entities for kind in WorkloadEntityType}

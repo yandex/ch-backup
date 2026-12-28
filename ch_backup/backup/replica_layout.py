@@ -265,13 +265,14 @@ class ReplicaLayout(BackupLayout):
         by_type = self._local_ctl.ch_version_ge("26.12")
         legacy_types = {} if by_type else dict(local.keys())
         excluded = get_config_workload_entity_names(self._ch_config, by_type)
-        entities = self._source_ctl.get_workload_entities()
-        if "workload_zookeeper_path" in self._ch_config.config:
+        shared = "workload_zookeeper_path" in self._ch_config.config
+        source = self._source_ctl.get_workload_entities()
+        if shared:
             excluded.update(
-                key for key in entities if key in local or key[0] in legacy_types
+                key for key in source if key in local or key[0] in legacy_types
             )
-        source = workload_entities_for_backup(entities, excluded)
-        for name, (entity_type, statement) in source.items():
+        selected = workload_entities_for_backup(source, excluded)
+        for name, (entity_type, statement) in selected.items():
             if name in legacy_types:
                 local_type = legacy_types[name]
                 if local_type != entity_type:

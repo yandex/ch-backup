@@ -513,14 +513,10 @@ _ALTERED = (
     "ORDER BY ts TTL ts + toIntervalDay(1) SETTINGS index_granularity = 4096"
 )
 _TO_INNER = f" TO INNER UUID '{_INNER_UUID}'"
-_VIEW_SELECT = (
-    " COMMENT 'My view' AS SELECT arr AS ts "
-    "FROM (SELECT [now()] AS arr FROM system.one) ARRAY JOIN arr"
-)
 
 
 def _view_backup(
-    tmp_path: Path, header: str, schema: str, live_uuid: str, conflict: bool
+    tmp_path: Path, target: str, schema: str, live_uuid: str, conflict: bool
 ) -> tuple[BackupContext, MagicMock, MagicMock, dict[str, Table]]:
     """Build the saved schemas and provide real part files for restore."""
     context = _make_backup_context()
@@ -532,7 +528,11 @@ def _view_backup(
     ctl.get_detached_part_path.side_effect = lambda t, d, p: str(tmp_path / t.name / p)
     prefix = f"CREATE TABLE db1.`{_INNER_NAME}` "
     inner_sql = prefix + _MERGE_TREE
-    ddl = f"{header} {_MERGE_TREE}{_VIEW_SELECT}"
+    ddl = (
+        f"CREATE MATERIALIZED VIEW db1.mv UUID '{UUID}'{target} {_MERGE_TREE} "
+        "COMMENT 'My view' AS SELECT arr AS ts "
+        "FROM (SELECT [now()] AS arr FROM system.one) ARRAY JOIN arr"
+    )
     schemas = {"mv": ddl, _INNER_NAME: prefix + schema}
     context.backup_meta.add_table(TableMetadata("db1", "mv", "MaterializedView", UUID))
     files = (md5(b"data").hexdigest(), 512, ["checksums.txt"], True)
@@ -559,8 +559,8 @@ def _view_backup(
     layout.get_table_create_statements.return_value = schemas.items()
     layout.download_data_part.side_effect = download
     mv = Table("db1", "mv", "MaterializedView", [], [], "", ddl, UUID)
-    target = Table("db1", _INNER_NAME, "MergeTree", [], [], "", inner_sql, live_uuid)
-    return context, ctl, layout, {"mv": mv, _INNER_NAME: target}
+    inner = Table("db1", _INNER_NAME, "MergeTree", [], [], "", inner_sql, live_uuid)
+    return context, ctl, layout, {"mv": mv, _INNER_NAME: inner}
 
 
 @pytest.mark.parametrize(
@@ -577,24 +577,21 @@ def test_restore_materialized_view(
     tmp_path: Path, target: str, schema: str, live_uuid: str, conflict: bool
 ) -> None:
     """Retry a failed ATTACH after loading the saved inner table and dictionaries."""
-    header = f"CREATE MATERIALIZED VIEW db1.mv UUID '{UUID}'{target}"
-    context, ctl, layout, pair = _view_backup(
-        tmp_path, header, schema, live_uuid, conflict
-    )
+    ctx, ctl, layout, pair = _view_backup(tmp_path, target, schema, live_uuid, conflict)
     live = pair.copy() if conflict else {}
     ctl.get_tables.return_value = live.values()
     ctl.get_table.side_effect = lambda db, name, **kwargs: live.get(name)
     events = []
-    ctl.get_detached_tables.return_value = []
+    detached: list[Table] = []
+    ctl.get_detached_tables.return_value = detached
 
     def create(table: Table) -> None:
         """Expose the schemas that ClickHouse reports after CREATE."""
         events.append(table.name)
+        live[table.name] = table
         if table.is_materialized_view():
             assert table.create_statement == pair["mv"].create_statement
-            live.update(pair)
-        else:
-            live[table.name] = table
+            live[_INNER_NAME] = pair[_INNER_NAME]
 
     def detach(table: Table) -> None:
         """Expose the persisted MV definition to a second restore."""
@@ -602,38 +599,32 @@ def test_restore_materialized_view(
         live.pop(table.name)
         path = tmp_path / "mv.sql"
         path.write_text(table.create_statement.replace("CREATE", "ATTACH", 1))
-        ctl.get_detached_tables.return_value = [
-            Table.make_dummy("db1", "mv", UUID, str(path))
-        ]
+        detached.append(Table.make_dummy("db1", "mv", UUID, str(path)))
 
     ctl.create_table.side_effect = create
     ctl.detach_table.side_effect = detach
     ctl.drop_table_if_exists.side_effect = lambda t: live.pop(t.name)
     ctl.attach_part.side_effect = lambda t, name: events.append(f"attach {t.name}")
     ctl.attach_table.side_effect = [ClickhouseError("attach failed"), None]
-    databases = {"db1": DATABASE}
+    db = {"db1": DATABASE}
     if not conflict:
         with pytest.raises(ClickhouseBackupError, match="attach failed"):
-            TableBackup().restore(
-                context, databases, MagicMock(), [], None, False, False, False, False
-            )
+            TableBackup().restore(ctx, db, Mock(), [], None, False, False, False, False)
         assert events == ["mv", "detach", _INNER_NAME, f"attach {_INNER_NAME}", "arr"]
-    TableBackup().restore(
-        context, databases, MagicMock(), [], None, False, False, conflict, False
-    )
+    TableBackup().restore(ctx, db, Mock(), [], None, False, False, conflict, False)
 
     layout.download_data_part.assert_called_once()
     part = layout.download_data_part.call_args.args[1]
     assert part.table == ("healthy" if conflict else _INNER_NAME)
-    assert context.restore_context.part_restored(part)
+    assert ctx.restore_context.part_restored(part)
     if conflict:
         ctl.drop_table_if_exists.assert_not_called()
         assert events == ["healthy", "attach healthy"]
     else:
         ddl = live[_INNER_NAME].create_statement
         assert ddl.startswith("CREATE TABLE") and schema in ddl
-        assert (_INNER_UUID in ddl) == ("TO INNER" in target)
-        ctl.drop_table_if_exists.assert_called_once()
+        assert _INNER_UUID in ddl
+        ctl.drop_table_if_exists.assert_called_once_with(pair[_INNER_NAME])
         assert ctl.attach_table.call_count == 2
 
 

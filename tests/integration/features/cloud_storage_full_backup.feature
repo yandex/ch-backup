@@ -288,16 +288,9 @@ Feature: Full backup of cloud storage data
     INSERT INTO test_db.table_s3 SELECT 0, number, repeat('a', 256) FROM system.numbers LIMIT 1000;
     INSERT INTO test_db.table_s3 SELECT 1, number, repeat('b', 256) FROM system.numbers LIMIT 1000;
     INSERT INTO test_db.table_s3 SELECT 2, number, repeat('c', 256) FROM system.numbers LIMIT 1000;
-    """
-    When we execute query on clickhouse01
-    """
-    SELECT count() FROM system.parts
+    SELECT throwIf(count() != 3, 'Expected three <storage> parts') FROM system.parts
     WHERE database = 'test_db' AND table = 'table_s3' AND active
-    {% if ch_version_ge('26.12') %}AND part_storage_type = '<storage>'{% endif %}
-    """
-    Then we get response
-    """
-    3
+    {% if ch_version_ge('26.12') %}AND part_storage_type = '<storage>'{% endif %};
     """
     When we create clickhouse01 clickhouse backup
     """

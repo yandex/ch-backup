@@ -222,17 +222,7 @@ Feature: Backup of tables with different engines and configurations
     RESTORE DATABASE test_db FROM {{ backup }} SETTINGS storage_policy = 'default';
     INSERT INTO test_db.mixed VALUES (2, 20), (2, 21);
     """
-    When we execute query on clickhouse01
-    """
-    SELECT part_storage_type FROM system.parts
-    WHERE database = 'test_db' AND table = 'mixed' AND active AND disk_name = 'default'
-    ORDER BY rows
-    """
-    Then we get response
-    """
-    Packed
-    Full
-    """
+    Then clickhouse01 has local Packed and Full parts in test_db.mixed
     When we create clickhouse01 clickhouse backup
     And we execute command on clickhouse01
     """
@@ -240,17 +230,7 @@ Feature: Backup of tables with different engines and configurations
     """
     And we restore clickhouse backup #0 to clickhouse02
     Then we got same clickhouse data at clickhouse01 clickhouse02
-    When we execute query on clickhouse02
-    """
-    SELECT part_storage_type FROM system.parts
-    WHERE database = 'test_db' AND table = 'mixed' AND active AND disk_name = 'default'
-    ORDER BY rows
-    """
-    Then we get response
-    """
-    Packed
-    Full
-    """
+    And clickhouse02 has local Packed and Full parts in test_db.mixed
 
   @merge_tree
   Scenario: Create backup containing merge tree table with implicit structure
@@ -550,6 +530,35 @@ Feature: Backup of tables with different engines and configurations
     """
     Then clickhouse02 has same schema as clickhouse01
     And we got same clickhouse data at clickhouse01 clickhouse02
+
+  @view @require_version_26.12
+  Scenario: Restoring a refreshable materialized view on S3 twice preserves its rows
+    Given we have executed queries on clickhouse01
+    """
+    CREATE DATABASE test_db;
+    CREATE TABLE test_db.src ENGINE = MergeTree ORDER BY number AS SELECT number FROM numbers(100);
+    CREATE MATERIALIZED VIEW test_db.mv REFRESH EVERY 100 YEAR
+    ENGINE = MergeTree ORDER BY number SETTINGS storage_policy = 's3'
+    EMPTY AS SELECT number FROM test_db.src;
+    SYSTEM REFRESH VIEW test_db.mv;
+    SYSTEM WAIT VIEW test_db.mv;
+    TRUNCATE TABLE test_db.src;
+    """
+    When we create clickhouse01 clickhouse backup
+    """
+    copy_cloud_storage_data: true
+    """
+    And we restore clickhouse backup #0 to clickhouse02
+    Then we got same clickhouse data at clickhouse01 clickhouse02
+    When we restore clickhouse backup #0 to clickhouse02
+    And we execute query on clickhouse02
+    """
+    SELECT count() FROM test_db.mv
+    """
+    Then we get response
+    """
+    100
+    """
 
   @rocksdb
   Scenario: Create backup containing tables with EmbeddedRocksDB engine

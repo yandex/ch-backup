@@ -99,9 +99,7 @@ def test_restore_replaces_changed_definition(
 
 
 def test_restore_rejects_type_mismatch(restore_context: MagicMock) -> None:
-    restore_context.ch_ctl.ch_version_ge.side_effect = (
-        lambda version: version == "24.11"
-    )
+    restore_context.ch_ctl.ch_version_ge.side_effect = lambda v: v == "24.11"
     restore_context.ch_ctl.get_workload_entities.return_value = {
         ("io", WorkloadEntityType.WORKLOAD): "CREATE WORKLOAD io"
     }
