@@ -15,7 +15,6 @@ from ch_backup.clickhouse.ddl import (
 from ch_backup.clickhouse.models import Database, Table
 from ch_backup.clickhouse.storage_schema import (
     find_merge_tree_engine,
-    storage_end,
     top_level_sql,
 )
 from ch_backup.exceptions import ClickhouseBackupError
@@ -144,85 +143,6 @@ def bind_inner_table(view: Table, inner: Table | None, db: Database) -> None:
         view.create_statement = query.sql(
             body=query.body[:pos] + clause + query.body[pos:]
         )
-    materialized_view_query(view)
-
-
-def _tokens(sql: str) -> list[str]:
-    """Keep quoted values intact when comparing formatted DDL."""
-    return re.findall(rf"{SQL_QUOTED_OR_COMMENT.pattern}|\w+|\S", sql, re.S)
-
-
-def deferred_tables(tables: list[Table]) -> list[Table]:
-    """Keep non-MergeTree objects deferred unless an inner table needs their source."""
-    later = {t.key: t for t in tables if not t.is_merge_tree() and not t.inner_table}
-    pending = [t for t in tables if t.inner_table]
-    while pending and later:
-        view = pending.pop()
-        tokens = _tokens(view.create_statement)
-        aliases = {
-            name
-            for i, name in enumerate(tokens[:-2])
-            if tokens[i + 1].upper() == "AS" and tokens[i + 2] == "("
-        }
-        for i, token in enumerate(tokens[:-1]):
-            word = token.upper()
-            if word == "FROM" or (word == "JOIN" and tokens[i - 1].upper() != "ARRAY"):
-                db, name = view.database, tokens[i + 1]
-                if i + 3 < len(tokens) and tokens[i + 2] == ".":
-                    db, name = name.strip('"`'), tokens[i + 3]
-                elif name in aliases or (i + 2 < len(tokens) and tokens[i + 2] == "("):
-                    continue
-            elif word.startswith(("DICTGET", "DICTHAS")) and tokens[i + 1] == "(":
-                if not tokens[i + 2].startswith("'"):
-                    continue
-                db, _, name = tokens[i + 2].strip("'").rpartition(".")
-            else:
-                continue
-            source = later.get((db or view.database, name.strip('"`')))
-            if source and not source.is_refreshable:
-                del later[source.key]
-                if source.is_view():
-                    pending.append(source)
-    return list(later.values())
-
-
-def _inner_definition(sql: str) -> tuple[int, int, list[str]]:
-    """Compare columns and engine arguments, allowing separate index changes."""
-    engine = find_merge_tree_engine(sql)
-    if not engine:
-        raise ClickhouseBackupError("Missing MergeTree engine in view definition")
-    prefix = sql[: engine.start()].rstrip()
-    start = len(top_level_sql(prefix, keep_atoms=True).rstrip()) - 1
-    columns = prefix[start + 1 : -1] if start >= 0 and prefix[start] == "(" else ""
-    if not columns:
-        raise ClickhouseBackupError("Missing materialized view columns")
-    fields = []
-    for item in re.finditer("[^,]+", top_level_sql(columns)):
-        field = columns[item.start() : item.end()].strip()
-        if not re.match(r"INDEX\s", field, re.I):
-            fields.append(field)
-    rest = top_level_sql(sql[engine.end() :])
-    args_end = len(sql) - len(rest.lstrip())
-    fields.append(sql[engine.start("engine") : args_end])
-    return start, storage_end(sql, engine.end()), _tokens(",".join(fields))
-
-
-def materialized_view_query(view: Table, *, empty: bool = False) -> str:
-    """Use the inner table's saved indexes, TTL and settings when creating its owner."""
-    inner = view.inner_table
-    if not inner or not inner.create_statement or not inner.is_merge_tree():
-        return view.create_statement
-    sql = view.create_statement
-    start, end, columns = _inner_definition(sql)
-    left, right, actual = _inner_definition(inner.create_statement)
-    if columns != actual or end == len(sql):
-        raise ClickhouseBackupError(
-            f"Incompatible inner definition for {view.qualified_name}"
-        )
-    storage = inner.create_statement[left:right].strip()
-    if empty and not sql[end:].upper().startswith("EMPTY"):
-        storage += " EMPTY"
-    return sql[:start] + storage + " " + sql[end:]
 
 
 def same_table_schema(current: Table, saved: Table) -> bool:
@@ -230,24 +150,22 @@ def same_table_schema(current: Table, saved: Table) -> bool:
     if not (saved.inner_table or saved.inner_of):
         return compare_schema(current.create_statement, saved.create_statement)
 
-    def tokens(table: Table, sql: str | None = None) -> list[str]:
+    def tokens(table: Table) -> list[str]:
         """Ignore only hidden UUIDs and formatting outside quoted values."""
-        body = CreateQuery.parse(sql or table.create_statement).body
+        body = CreateQuery.parse(table.create_statement).body
         header = _view_header(table, body, saved.inner_table)
-        return _tokens((header[2] or "") + body[header.end() :])
+        return re.findall(
+            rf"{SQL_QUOTED_OR_COMMENT.pattern}|\w+|\S",
+            (header[2] or "") + body[header.end() :],
+            re.S,
+        )
 
     return (
         current.key == saved.key
         and (saved.dynamic_uuid or current.uuid == saved.uuid)
         and current.engine == saved.engine
         and bool(current.create_statement)
-        and (
-            (live := tokens(current)) == tokens(saved)
-            or (
-                saved.inner_table is not None
-                and live == tokens(saved, materialized_view_query(saved))
-            )
-        )
+        and tokens(current) == tokens(saved)
     )
 
 
@@ -277,7 +195,12 @@ def rewrite_table_schema(
     """
     logging.info("Rewriting schema for table {!r}.{!r}", table.database, table.name)
     query = CreateQuery.parse(table.create_statement)
-    if add_uuid and table.uuid:
+    if table.dynamic_uuid:
+        query = replace(
+            query, body=query.body[_view_header(table, query.body, None).end() :]
+        )
+        table.uuid = None
+    elif add_uuid and table.uuid:
         query = query.with_uuid_if_missing(
             table.uuid, inner_uuid=inner_uuid if table.is_view() else None
         )

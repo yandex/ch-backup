@@ -23,6 +23,7 @@ from ch_backup.clickhouse.client import (
     ClickhouseClient,
     ClickhouseConnectTimeout,
     ClickhouseError,
+    ClickhouseMissingDependency,
 )
 from ch_backup.clickhouse.ddl import has_query_parameters, replace_ddl_target
 from ch_backup.clickhouse.models import (
@@ -764,6 +765,14 @@ class ClickhouseCTL:
             table_name=table.name,
         )
 
+    def detach_table(self, table: Table) -> None:
+        """Keep the view detached until its inner table and dependencies are ready."""
+        self._execute_ddl(
+            "DETACH TABLE {db_name:Identifier}.{table_name:Identifier} PERMANENTLY SYNC",
+            db_name=table.database,
+            table_name=table.name,
+        )
+
     def attach_table(self, table: TableMetadata | Table) -> None:
         """Attach a detached table."""
         self._execute_ddl(
@@ -1019,13 +1028,7 @@ class ClickhouseCTL:
         attach_statement = METADATA_PLACEHOLDER_FOR_MISSED_DETACHED_TABLE.format(
             uuid=uuid
         )
-        if self.ch_version_ge("25.3"):
-            metadata_file_path = f"{self._root_data_path}/{metadata_path}"
-        else:
-            # Until 25.3 the metadata is path abs.
-            metadata_file_path = metadata_path
-
-        with open(metadata_file_path, "w", encoding="utf-8") as f:
+        with open(metadata_path, "w", encoding="utf-8") as f:
             f.write(attach_statement)
 
     def get_detached_tables(self) -> Sequence[Table]:
@@ -1043,7 +1046,10 @@ class ClickhouseCTL:
         for row in self._ch_client.query(GET_DETACHED_TABLES_SQL)["data"]:
             result.append(
                 Table.make_dummy(
-                    row["database"], row["table"], row["uuid"], row["metadata_path"]
+                    row["database"],
+                    row["table"],
+                    row["uuid"],
+                    os.path.join(self._root_data_path, row["metadata_path"]),
                 )
             )
         return result
@@ -1273,7 +1279,13 @@ class ClickhouseCTL:
             if not (
                 table.is_materialized_view()
                 and self.ch_version_ge("24.9")
-                and error.has_error_name("UNKNOWN_TABLE", "UNKNOWN_IDENTIFIER")
+                and (
+                    error.has_error_name("UNKNOWN_TABLE", "UNKNOWN_IDENTIFIER")
+                    or (
+                        table.inner_table
+                        and isinstance(error, ClickhouseMissingDependency)
+                    )
+                )
             ):
                 raise
 
@@ -1322,25 +1334,6 @@ class ClickhouseCTL:
                 )
             )["data"]
         ]
-
-    def stop_new_refreshable_view(self, table: Table) -> None:
-        """Stop the schedule before restoring parts into a newly created view."""
-        self._execute_ddl(f"SYSTEM STOP VIEW {table.qualified_name}")
-        self._wait_for_refreshable_materialized_views_to_stop()
-        self.check_refresh_idle(table)
-
-    def check_refresh_idle(self, table: Table) -> None:
-        """Reject a refresh that raced with CREATE EMPTY or ran between attempts."""
-        stopped = self._ch_client.query(
-            "SELECT count() FROM system.view_refreshes "
-            "WHERE database = {db:String} AND view = {name:String} "
-            "AND last_refresh_time IS NULL AND status NOT IN ('Running', 'RunningOnAnotherReplica') FORMAT TSVRaw",
-            settings={"param_db": table.database, "param_name": table.name},
-        )
-        if int(stopped) != 1:
-            raise ClickhouseBackupError(
-                f"Cannot confirm that {table.qualified_name} stayed idle after CREATE"
-            )
 
     def _set_refreshable_materialized_views_running(self, running: bool) -> None:
         query = SYSTEM_START_VIEW_SQL if running else SYSTEM_STOP_VIEW_SQL

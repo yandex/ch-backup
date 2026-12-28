@@ -89,6 +89,7 @@ class Table(SimpleNamespace):
     ZERO_UUID = "00000000-0000-0000-0000-000000000000"
     inner_of: tuple[str, str] | None = None
     is_refreshable = False
+    is_detached = False
     dynamic_uuid = False
 
     # pylint: disable=too-many-positional-arguments
