@@ -128,6 +128,7 @@ class BackupMetadata:
         # Location of the storage the backup was copied from (for backups created by "copy" command).
         self.copied_from: dict | None = None
         self.files_manifest: dict | None = None
+        self.cloud_part_journal: dict | None = None
         self.copy_reencrypted = False
         self.copy_encryption: dict[str, Any] | None = None
         self.local_data_encryption: dict | None = None
@@ -215,6 +216,29 @@ class BackupMetadata:
             and self.copy_scopes.get(CopyScope.FILES) == CopyScopeStatus.COMPLETED
         )
 
+    def can_own_cloud_parts(self) -> bool:
+        """Incomplete copies need positive per-part evidence, even after pruning."""
+        if self.cloud_part_journal is not None:
+            return (
+                self.state.can_resume_copy
+                or self.state == BackupState.PARTIALLY_DELETED
+            ) and not self.cloud_part_journal.get("deleting")
+        return (
+            self.state.has_published_parts
+            and self.copy_scopes.get(CopyScope.CLOUD_STORAGE)
+            == CopyScopeStatus.COMPLETED
+        )
+
+    def as_cloud_owner(self) -> "BackupMetadata":
+        """Resolve links at the destination while retaining the source for resume."""
+        if self.cloud_part_journal is None:
+            return self
+        owner = copy.copy(self)
+        owner.cloud_storage = copy.copy(self.cloud_storage)
+        owner.cloud_storage.source = self.cloud_part_journal["destination"]
+        owner.cloud_storage.data_encryption = self.cloud_part_journal["encryption"]
+        return owner
+
     def to_light(self) -> "BackupMetadata":
         """Return the summary represented by the light manifest."""
         return BackupMetadata.load(self.dump(light=True))
@@ -241,6 +265,8 @@ class BackupMetadata:
             if self.copy_encryption is not None:
                 meta["copy"]["encryption"] = self.copy_encryption
                 meta["copy"]["reencrypted"] = self.copy_reencrypted
+            if self.cloud_part_journal is not None:
+                meta["copy"]["cloud_part_journal"] = self.cloud_part_journal
             if self.files_manifest is not None:
                 meta["copy"]["files_manifest"] = self.files_manifest
             if self.copy_updated_at:
@@ -472,6 +498,7 @@ class BackupMetadata:
                 raise ValueError("Invalid local_data_encryption descriptor")
             backup.copy_reencrypted = copy_meta.get("reencrypted", False)
             backup.files_manifest = copy_meta.get("files_manifest")
+            backup.cloud_part_journal = copy_meta.get("cloud_part_journal")
             for scope in CopyScope:
                 with suppress(ValueError):
                     backup.copy_scopes[scope] = CopyScopeStatus(
@@ -623,14 +650,18 @@ class BackupMetadata:
 
         return parts
 
-    def iter_local_parts(self) -> Iterator[PartMetadata]:
-        """Yield local parts in manifest order without sorting or collecting them."""
+    def iter_parts(self) -> Iterator[PartMetadata]:
+        """Yield parts in manifest order without sorting or collecting them."""
         for db_name, database in self._databases.items():
             for table_name, table in database["tables"].items():
                 for name, raw in table["parts"].items():
-                    part = PartMetadata.load(db_name, table_name, name, raw)
-                    if part.disk_name not in self.cloud_storage.disks:
-                        yield part
+                    yield PartMetadata.load(db_name, table_name, name, raw)
+
+    def iter_local_parts(self) -> Iterator[PartMetadata]:
+        """Yield parts stored on local disks."""
+        for part in self.iter_parts():
+            if part.disk_name not in self.cloud_storage.disks:
+                yield part
 
     def get_detached_parts(self) -> Sequence[DetachedPartMetadata]:
         """Get detached data parts of all tables."""

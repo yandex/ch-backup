@@ -23,7 +23,7 @@ Feature: Retry deletion of backups without readable manifests
     CREATE DATABASE test_db;
     CREATE TABLE test_db.pending_data (id UInt32)
     ENGINE = MergeTree() PARTITION BY id ORDER BY id
-    SETTINGS storage_policy = '<policy>';
+    SETTINGS storage_policy = '<policy>'{% if ch_version_ge('26.12') %}, min_bytes_for_full_part_storage = 0{% endif %};
     INSERT INTO test_db.pending_data VALUES (1), (2);
     """
     And we have created clickhouse01 clickhouse backup

@@ -2,6 +2,8 @@
 
 The README covers commands and recovery. This note explains the constraints behind
 cloud deduplication and cleanup.
+For guidance on evolving these mechanisms, see
+[Architecture direction for backup metadata](architecture-direction.md).
 
 ## Preserve references to a completed owner
 
@@ -10,15 +12,31 @@ original encryption settings must still decode those bytes. Copy therefore skips
 a completed A even with `--no-resume`. An unfinished backup can still complete
 its scopes in separate runs.
 
+## Publish parts of an unfinished external copy
+
+With a positive copy deduplication window, the copier uploads destination disk
+archives before transferring payload objects. It keeps a temporary reverse index
+from each destination key to the parts that need it. A shared key counts once per
+part. After all files are accounted for and all required keys are confirmed, the
+copier appends a completion record to a batch under
+`copy_context/parts/<generation>/`. Only durable batches count for discovery.
+
+The pending manifest keeps the original source for resume. Its
+`meta.copy.cloud_part_journal` identifies the generation, destination and encryption
+used for linked reads. A retry pins committed parts to that representation and
+checks their destination objects before writing. Linked restore decrypts only the
+requested parts because other members of the same archive may be incomplete.
+Once both scopes complete, the normal full manifest supersedes the part journal.
+
 ## Separate source identity from stored representation
 
 Copy can skip transferring a part if the destination already has the same source
 objects in a form that restore can read. To discover a new owner, copy uses the same
 `copy.deduplication_age_limit` as the files scope. Zero disables discovery. A positive
-window includes completed copies and surviving parts of partially deleted copies.
-Both the light and full manifests must show a published owner and a completed
-cloud scope. A failed deletion can update only the light manifest after removing
-objects referenced by the full manifest.
+window includes completed copies, surviving parts of partially deleted copies
+and parts published by unfinished copies. Copy checks both the light and full
+manifests because a failed deletion can leave stale full metadata. Reuse requires
+an explicitly completed cloud scope or a durable record for the specific part.
 The window starts at the physical owner’s original start time. A newer reference
 does not extend it. A freeze or a mutation can change part
 metadata while leaving those objects unchanged. A fingerprint identifies the original
@@ -51,7 +69,7 @@ used only by partition 2. It checks all of A's disk archives because parts on
 different disks can share a key. It preserves unidentified entries and their objects.
 
 Cleanup records the exact keys in `copy_context/pending-prune.jsonl.gz`, then
-publishes the trimmed archives before deleting those keys. Encrypted restore
+publishes the trimmed archives before deleting those keys. For completed owners, encrypted restore
 reads every object named by a selected archive, including entries for other parts.
 If cleanup stops between archive uploads or during object deletion, the next
 explicit cleanup reads the journal and checks surviving references again.

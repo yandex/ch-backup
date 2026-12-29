@@ -41,10 +41,10 @@ WORKLOADS = {
 ALL = BackupSources(data=False)
 
 
-def _entities(statements: dict[str, str]) -> dict[str, tuple[WorkloadEntityType, str]]:
+def _entities(statements: dict[str, str]) -> dict[tuple[str, WorkloadEntityType], str]:
     """Helper: workload entities with the given statements as ClickHouse returns them."""
     return {
-        name: (WorkloadEntity.from_create_statement(statement).type, statement)
+        (name, WorkloadEntity.from_create_statement(statement).type): statement
         for name, statement in statements.items()
     }
 

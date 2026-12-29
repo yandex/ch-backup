@@ -1,12 +1,14 @@
 """
-Check of data part files against their checksums.txt.
+Checksums of physical parts and validation of ClickHouse file checksums.
 """
 
 import os
 import struct
+from hashlib import md5
 from io import BytesIO
+from pathlib import Path
 from subprocess import PIPE, run
-from typing import BinaryIO, NamedTuple
+from typing import BinaryIO, Collection, NamedTuple
 
 from clickhouse_cityhash.cityhash import CityHash128
 
@@ -19,6 +21,32 @@ _FORMAT_PREFIX = b"checksums format version: "
 _HASHING_BLOCK_SIZE = 2048
 _HASH = struct.Struct("<QQ")
 _BLOCK_HEADER = struct.Struct("<BII")
+
+
+def part_checksum_file(files: Collection[str]) -> str:
+    """Require checksums.txt unless the part has a root data.packed instead."""
+    if "checksums.txt" not in files and "data.packed" in files:
+        return "data.packed"
+    return "checksums.txt"
+
+
+def get_part_checksum(
+    part_path: str | Path, files: Collection[str], *, metadata_only: bool = False
+) -> str:
+    """Hash the checksum file or all local Packed files, including projections."""
+    source = part_checksum_file(files)
+    if source == "checksums.txt" or metadata_only:
+        files = (source,)
+
+    checksum = md5()
+    for name in sorted(files):
+        with open(os.path.join(part_path, name), "rb") as stream:
+            if len(files) > 1:
+                checksum.update(os.fsencode(name) + b"\0")
+                checksum.update(os.fstat(stream.fileno()).st_size.to_bytes(8, "little"))
+            for block in read_by_chunks(stream, 1024 * 1024):
+                checksum.update(block)
+    return checksum.hexdigest()
 
 
 class _FileChecksum(NamedTuple):

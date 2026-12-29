@@ -9,7 +9,7 @@ from typing import Literal, Sequence
 from urllib.parse import urlparse
 
 from ch_backup import logging
-from ch_backup.backup.layout import BackupLayout
+from ch_backup.backup.layout import BackupLayout, CloudArchiveTables
 from ch_backup.backup.metadata import BackupMetadata, TableMetadata
 from ch_backup.backup.metadata.cloud_storage_metadata import CloudStorageBackup
 from ch_backup.clickhouse.object_storage_metadata import (
@@ -234,11 +234,31 @@ class CloudStorageDecryption:
             self._cleanup_prefix(staging_storage, staging_path)
             prefixes[staging_path] = staging_storage
 
+        # A linked part can share an archive with parts still being transferred.
+        # Only the stored names referenced by this child are safe to decrypt.
+        identify = None
+        requested = set()
+        if isinstance(backup, BackupMetadata) and backup.cloud_part_journal:
+            if desired_tables == "all":
+                raise ClickhouseBackupError(
+                    "Incomplete cloud owner requires explicit links"
+                )
+            identify = CloudArchiveTables(
+                (table.database, table.name, table.uuid) for table in desired_tables
+            ).for_disk(disk_name)
+            requested = {
+                part.stored_identity
+                for table in desired_tables
+                for part in table.get_parts()
+                if part.link == backup.name and part.disk_name == disk_name
+            }
         entries: dict[str, CopyEntry] = {}
         for remote_path in remote_paths:
             for file_name, data in self._layout.read_cloud_storage_metadata_archive(
                 backup, remote_path
             ):
+                if identify and identify(remote_path, file_name) not in requested:
+                    continue
                 if os.path.basename(file_name) == FROZEN_METADATA_FNAME:
                     continue
                 try:
