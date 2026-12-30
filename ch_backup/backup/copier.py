@@ -1133,9 +1133,7 @@ class BackupCopier:
                 )
             )
         ):
-            raise ClickhouseBackupError(
-                f'Backup "{backup.name}" has pending deletion work and may still own referenced parts'
-            )
+            raise _pending_deletion(backup.name)
         if published:
             if (
                 not self._reencrypt
@@ -1218,6 +1216,8 @@ class BackupCopier:
             return backup
         if target_backup and target_backup.state == BackupState.CREATED:
             return target_backup
+        if target_backup and target_backup.state == BackupState.DELETING:
+            raise _pending_deletion(backup_name)
         if not target_backup or not target_backup.files_copied():
             raise _files_scope_required(backup_name)
         return target_backup
@@ -4508,6 +4508,13 @@ def _add_cloud_storage_copy_entry(entries: EntryIndex, entry: CopyEntry) -> None
         raise ClickhouseBackupError(
             f'Objects "{planned.src_path}" and "{entry.src_path}" can\'t be copied to the same location'
         )
+
+
+def _pending_deletion(backup_name: str) -> ClickhouseBackupError:
+    """Return the error for copying over a backup whose deletion is not finished."""
+    return ClickhouseBackupError(
+        f'Backup "{backup_name}" has pending deletion work and may still own referenced parts'
+    )
 
 
 def _files_scope_required(backup_name: str) -> ClickhouseBackupError:

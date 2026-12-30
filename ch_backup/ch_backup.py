@@ -443,7 +443,9 @@ class ClickhouseBackup:
             self._context.backup_meta = backup
             export = backup.copy_encryption
             if export is not None:
-                if not layout.export_matches_publication(backup, light):
+                if not layout.export_matches_publication(
+                    backup, light, skip_cloud_storage=skip_cloud_storage
+                ):
                     raise ClickhouseBackupError(
                         f"Export of backup {backup_name} is incomplete"
                     )
@@ -1135,7 +1137,8 @@ class ClickhouseBackup:
 
         except (Exception, TerminatingSignal) as e:
             logging.critical("Delete failed", exc_info=True)
-            backup.state = BackupState.FAILED
+            # Retry the deletion; copy must not resume from the reduced metadata.
+            backup.state = BackupState.DELETING
             if backup.cloud_part_journal:
                 backup.cloud_part_journal["deleting"] = True
             backup.exception = f"{type(e).__name__}: {e}"
