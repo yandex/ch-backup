@@ -604,7 +604,9 @@ def test_restore_materialized_view(
     ctl.create_table.side_effect = create
     ctl.detach_table.side_effect = detach
     ctl.drop_table_if_exists.side_effect = lambda t: live.pop(t.name)
-    ctl.attach_part.side_effect = lambda t, name: events.append(f"attach {t.name}")
+    ctl.attach_part.side_effect = lambda t, name, query_id: events.append(
+        f"attach {t.name}"
+    )
     ctl.attach_table.side_effect = [ClickhouseError("attach failed"), None]
     db = {"db1": DATABASE}
     if not conflict:
@@ -2405,6 +2407,7 @@ def test_restore_skips_unreadable_database_schemas(
     context = _make_backup_context()
     context.restore_context = Mock(
         spec=RestoreContext,
+        pending_attach=Mock(return_value=None),
         part_restored=Mock(return_value=False),
         part_downloaded=Mock(return_value=False),
     )
@@ -2533,7 +2536,7 @@ def test_restore_skips_unreadable_database_schemas(
     if keep_going and not all_failed:
         restored = tables[(healthy_db, "healthy")]
         controller.create_table.assert_called_once_with(restored)
-        controller.attach_part.assert_called_once_with(restored, "all_1_1_0")
+        controller.attach_part.assert_called_once_with(restored, "all_1_1_0", ANY)
         layout.download_data_part.assert_called_once_with(
             context.backup_meta,
             healthy.get_parts()[0],

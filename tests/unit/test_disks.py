@@ -22,11 +22,12 @@ import xmltodict
 from botocore.exceptions import CredentialRetrievalError
 
 from ch_backup.backup.layout import BackupLayout
-from ch_backup.backup.metadata import BackupMetadata, PartMetadata
+from ch_backup.backup.metadata import BackupMetadata, PartMetadata, TableMetadata
 from ch_backup.backup.restore_context import PartState, RestoreContext
 from ch_backup.backup.sources import BackupSources
 from ch_backup.backup_context import BackupContext
 from ch_backup.ch_backup import ClickhouseBackup
+from ch_backup.clickhouse.client import ClickhouseConnectTimeout
 from ch_backup.clickhouse.config import ClickhouseConfig
 from ch_backup.clickhouse.disks import (
     CH_DISK_CONFIG_PATH,
@@ -43,6 +44,7 @@ from ch_backup.clickhouse.models import Disk, FrozenPart, Table
 from ch_backup.config import DEFAULT_CONFIG, Config
 from ch_backup.encryption import build_data_encryption_identity
 from ch_backup.exceptions import ConfigurationError
+from ch_backup.logic.table import TableBackup
 from ch_backup.storage.object_copy import validate_aws_config
 from tests.unit.utils import assert_equal
 
@@ -1189,6 +1191,69 @@ def test_restore_does_not_copy_or_mark_downloaded_when_cleanup_fails(
     copy_command.assert_not_called()
     callback.assert_not_called()
     assert RestoreContext(config).owns_cloud_part(part) is owned
+
+
+@pytest.mark.parametrize("inplace", [False, True])
+# pylint: disable=protected-access,too-many-locals,too-many-statements
+def test_restore_keeps_copy_ownership_until_attach_succeeds(
+    part_copy, tmp_path, inplace
+):
+    manager, table, part, source, detached = part_copy
+    manager._use_local_copy = inplace
+    manager._backup_meta.cloud_storage.disks = [part.disk_name]
+    manager._ch_ctl.get_table.return_value = table
+    target = detached / part.name
+    config = _make_backup_storage_config()
+    config["backup"]["restore_context_path"] = str(tmp_path / "restore-state.json")
+    config["multiprocessing"]["cloud_storage_restore_workers"] = 1
+    context = BackupContext(config)  # type: ignore[arg-type]
+    context.restore_context.set_cloud_restore_mode(inplace)
+    context.ch_ctl = manager._ch_ctl
+    context.backup_meta = manager._backup_meta
+    context.backup_layout = unittest.mock.Mock()
+    table_meta = TableMetadata(part.database, part.table, "MergeTree", None)
+    table_meta.add_part(part)
+
+    def copy_objects(*_args):
+        """Copy the part into detached."""
+        shutil.copytree(source, target)
+
+    def attach(_table, _name, query_id):
+        """Fail before sending the first request and interrupt after the second."""
+        assert RestoreContext(config["backup"]).pending_attach(part) == query_id
+        if manager._ch_ctl.attach_part.call_count == 1:
+            raise ClickhouseConnectTimeout("injected ATTACH failure")
+        target.rename(tmp_path / "active-part")
+        raise SystemExit("interrupted after ATTACH")
+
+    manager._ch_ctl.attach_part.side_effect = attach
+    with (
+        unittest.mock.patch.object(manager, "_copy_dir", side_effect=copy_objects),
+        unittest.mock.patch(
+            "ch_backup.clickhouse.disks._ch_disks_remove", side_effect=_remove_objects
+        ) as remove,
+    ):
+        TableBackup._restore_data(context, [table_meta], manager, False, False)
+        assert context.restore_context.has_failed_parts()
+        assert (target / "id.bin").read_text() == "complete part"
+
+        context.restore_context = RestoreContext(config["backup"])
+        assert context.restore_context.owns_cloud_part(part) is (not inplace)
+        with pytest.raises(SystemExit, match="interrupted after ATTACH"):
+            TableBackup._restore_data(context, [table_meta], manager, False, False)
+
+        context.restore_context = RestoreContext(config["backup"])
+        query_id = manager._ch_ctl.attach_part.call_args.args[2]
+        manager._ch_ctl.attach_succeeded.return_value = True
+        TableBackup._restore_data(context, [table_meta], manager, False, False)
+
+    manager._ch_ctl.attach_succeeded.assert_called_once_with(query_id)
+    assert remove.call_count == (0 if inplace else 1)
+    assert manager._ch_ctl.attach_part.call_count == 2
+    assert context.restore_context.part_restored(part)
+    assert not context.restore_context.has_failed_parts()
+    assert (tmp_path / "active-part/id.bin").read_text() == "complete part"
+    assert (source / "id.bin").read_text() == "complete part"
 
 
 @pytest.mark.parametrize("checkpoint_fails", [False, True])

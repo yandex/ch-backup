@@ -22,7 +22,11 @@ from ch_backup.backup.metadata import DetachedPartMetadata, PartMetadata, TableM
 from ch_backup.backup.metadata.table_metadata import DataSkippedReason, split_part_name
 from ch_backup.backup.restore_context import PartState
 from ch_backup.backup_context import BackupContext
-from ch_backup.clickhouse.client import ClickhouseError, ClickhouseMissingDependency
+from ch_backup.clickhouse.client import (
+    ClickhouseConnectTimeout,
+    ClickhouseError,
+    ClickhouseMissingDependency,
+)
 from ch_backup.clickhouse.disks import ClickHouseBackupDisks, ClickHouseTemporaryDisks
 from ch_backup.clickhouse.metadata_cleaner import MetadataCleaner
 from ch_backup.clickhouse.models import Database, Disk, FrozenPart, Table
@@ -817,6 +821,12 @@ class TableBackup(BackupManager):
                     storage_restore=storage_restore,
                     restore_data=disks is not None,
                 )
+                inner = (
+                    t.inner_table
+                    for t in tables_to_restore
+                    if t.inner_table and not t.is_detached
+                )
+                context.restore_context.reset_progress(chain(tables_to_restore, inner))
                 self._log_restore_preprocess_summary(
                     duplicate_uuid_skipped=prepared.duplicate_uuid_skipped,
                     missing_create_statement_skipped=prepared.missing_create_statement_skipped,
@@ -2059,7 +2069,20 @@ class TableBackup(BackupManager):
                     )
                     attach_parts.append(part)
 
-                def part_failed(part: PartMetadata, error: BaseException) -> None:
+                def retry_state(part: PartMetadata) -> PartState:
+                    """Keep ownership of incomplete cloud copies for cleanup on retry."""
+                    return (
+                        PartState.COPYING
+                        if part.disk_name in context.backup_meta.cloud_storage.disks
+                        and context.restore_context.owns_cloud_part(part)
+                        else PartState.INVALID
+                    )
+
+                def part_failed(
+                    part: PartMetadata,
+                    error: BaseException,
+                    query_id: str | None = None,
+                ) -> None:
                     if (
                         not isinstance(error, Exception)
                         or part.logical_identity in failed_part_identities
@@ -2067,22 +2090,15 @@ class TableBackup(BackupManager):
                         return
                     failed_part_identities.add(part.logical_identity)
                     failed.add(table.key)
-                    # Preserve ownership of incomplete cloud copies for cleanup
-                    # on retry. Local and unknown parts remain INVALID.
-                    state = (
-                        PartState.COPYING
-                        if part.disk_name in context.backup_meta.cloud_storage.disks
-                        and context.restore_context.owns_cloud_part(part)
-                        else PartState.INVALID
-                    )
-                    context.restore_context.change_part_state(state, part)
+                    context.restore_context.change_part_state(retry_state(part), part)
                     context.restore_context.add_failed_part(part, error)
                     logging.warning(
-                        'Restoring part {} of "{}"."{}" from backup {} failed: {}',
+                        'Restoring part {} of "{}"."{}" from backup {} failed{}: {}',
                         part.name,
                         part.database,
                         part.table,
                         context.backup_meta.name,
+                        f" (ATTACH query_id={query_id})" if query_id else "",
                         repr(error),
                     )
 
@@ -2107,6 +2123,11 @@ class TableBackup(BackupManager):
                         )
                     )
                 for part in parts:
+                    if query_id := context.restore_context.pending_attach(part):
+                        succeeded = context.ch_ctl.attach_succeeded(query_id)
+                        context.restore_context.change_part_state(
+                            PartState.RESTORED if succeeded else retry_state(part), part
+                        )
                     if context.restore_context.part_restored(part):
                         logging.debug(
                             f"{table.database}.{table.name} part {part.name} already restored, skipping it"
@@ -2176,14 +2197,15 @@ class TableBackup(BackupManager):
                         table.name,
                         part.name,
                     )
+                    query_id = context.restore_context.begin_attach(part)
                     try:
-                        context.ch_ctl.attach_part(table, part.name)
+                        context.ch_ctl.attach_part(table, part.name, query_id)
                     except Exception as error:
-                        part_failed(part, error)
-                    else:
-                        context.restore_context.change_part_state(
-                            PartState.RESTORED, part
-                        )
+                        not_sent = isinstance(error, ClickhouseConnectTimeout)
+                        if not_sent or not context.ch_ctl.attach_succeeded(query_id):
+                            part_failed(part, error, query_id)
+                            continue
+                    context.restore_context.change_part_state(PartState.RESTORED, part)
             finally:
                 context.restore_context.dump_state()
 
@@ -2560,6 +2582,7 @@ class TableBackup(BackupManager):
                 if not parts or any(
                     context.restore_context.part_restored(part)
                     or context.restore_context.part_downloaded(part)
+                    or context.restore_context.pending_attach(part)
                     for part in parts
                 ):
                     return False
