@@ -218,7 +218,7 @@ def test_whole_cleanup_reloads_retry_metadata_after_late_batch_failure(
         else:
             c.manager.purge(delete_cloud_storage_data=True)
     failed = BackupMetadata.load_json(c.records["backup1"])
-    assert failed.state == BackupState.FAILED
+    assert failed.state == BackupState.DELETING
     assert failed.cloud_storage.source["path"] == (
         "original" if incomplete_copy else "copies/backup1"
     )
@@ -486,7 +486,7 @@ def test_s3_per_key_error_keeps_cleanup_metadata_for_retry(cleanup):
     with pytest.raises(StorageError, match="AccessDenied"):
         c.manager.delete("backup1", purge_partial=False, delete_cloud_storage_data=True)
     failed = BackupMetadata.load_json(c.records["backup1"])
-    assert failed.state == BackupState.FAILED and failed.cloud_storage.source
+    assert failed.state == BackupState.DELETING and failed.cloud_storage.source
     assert c.archives
     c.layout.delete_backup.assert_not_called()
     assert client.delete_objects.call_args.kwargs["Delete"]["Objects"] == [

@@ -15,14 +15,17 @@ from ch_backup.backup.copier import BackupCopier, _cloud_part_reuse_key
 from ch_backup.backup.copy_context import JournalWriter
 from ch_backup.backup.layout import BackupLayout
 from ch_backup.backup.metadata import BackupState, CopyScope, CopyScopeStatus
+from ch_backup.calculators import calc_tarball_size
 from ch_backup.ch_backup import _CloudCleanupPlan
 from ch_backup.encryption import (
     build_data_encryption_identity,
+    calc_encrypted_size_from_config,
 )
 from ch_backup.exceptions import ClickhouseBackupError, StorageError
 from tests.unit.test_backup_copy import (
     FakeEngine,
     UnavailableLayout,
+    _backup,
     _cloud_storage_context,
     _linked_cloud_copy_context,
     _object_storage_metadata,
@@ -857,10 +860,58 @@ def test_final_prune_write_failure_blocks_copy_retry():
             _CloudCleanupPlan(keep_frozen_data=True),
         )
     owner = layout.backups["owner"]
-    assert owner.state == BackupState.FAILED
+    assert owner.state == BackupState.DELETING
     assert len(owner.get_parts()) == 1
     with pytest.raises(ClickhouseBackupError, match="pending deletion"):
         ctx.copy(["owner"], scopes=["cloud_storage"])
+
+
+def test_failed_delete_blocks_cloud_stage_of_export():
+    """Metadata reduced by a failed delete must not be published by a cloud retry."""
+    ctx = _cloud_storage_context()
+    ctx.layout.backups["b1"] = _backup(
+        "b1",
+        cloud_storage_disks=["s3"],
+        parts={"all_1_1_0": {**_part(), "disk_name": "s3"}, "all_2_2_0": _part()},
+    )
+    local = ctx.layout.backups["b1"].find_part("db1", "t1", "all_2_2_0")
+    assert local is not None
+    ctx.layout.cloud_storage_files["ch_backup/b1/disks/s3/db1/t1.tar.gz"] = [
+        (f"data/db1/t1/all_1_1_0/{name}", _object_storage_metadata(("xyz/aaa", 1000)))
+        for name in ("data.bin", "checksums.txt")
+    ]
+    ctx.target_layout.store = ctx.store
+    ctx.target_config["copy"]["reencrypt"] = True
+    ctx.target_config["encryption"]["key"] = "b" * 32
+    _with_files(
+        ctx,
+        "b1",
+        {
+            "metadata/databases.tar": 100,
+            "metadata/db1.tar": 100,
+            "data/db1/t1/all_2_2_0/all_2_2_0.tar": calc_encrypted_size_from_config(
+                ctx.config["encryption"], calc_tarball_size(local.files, local.size)
+            ),
+        },
+    )
+    ctx.copy(["b1"], scopes=["files"])
+    layout = ctx.target_layout
+    manager, context = _backup_with_context()
+    context.backup_layout.upload_backup_metadata.side_effect = (
+        lambda backup, **_: layout.upload_backup_metadata(backup)
+    )
+    context.backup_layout.wait.side_effect = StorageError("deletion failed")
+    with pytest.raises(StorageError, match="deletion failed"):
+        manager._execute_backup_deletion(
+            layout.get_backup("b1"),
+            {"db1": {"t1": {local.name}}},
+            False,
+            _CloudCleanupPlan(),
+        )
+    assert [part.name for part in layout.backups["b1"].get_parts()] == [local.name]
+    with pytest.raises(ClickhouseBackupError, match="pending deletion"):
+        ctx.copy(["b1"], scopes=["cloud_storage"])
+    assert layout.backups["b1"].state == BackupState.DELETING
 
 
 def test_keep_going_copies_payload_without_publishing_after_archive_failure():

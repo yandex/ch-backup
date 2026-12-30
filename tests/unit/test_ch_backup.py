@@ -45,6 +45,7 @@ from ch_backup.exceptions import (
     InvalidBackupStruct,
     StorageError,
 )
+from tests.unit.test_layout import make_layout
 
 
 def test_future_start_time_rejected_before_operations(tmp_path, monkeypatch):
@@ -561,7 +562,7 @@ def test_delete_referenced_backup_requires_full_metadata() -> None:
 
 
 @pytest.mark.parametrize("referenced", [False, True])
-def test_delete_failure_persists_failed_state(referenced: bool) -> None:
+def test_delete_failure_persists_deleting_state(referenced: bool) -> None:
     backup, context = _backup_with_context()
     light_metadata = _mock_backup_metadata("old")
     light_metadata.exception = None
@@ -597,7 +598,7 @@ def test_delete_failure_persists_failed_state(referenced: bool) -> None:
     context.ch_ctl.system_unfreeze.assert_not_called()
     assert uploaded_states == [
         (BackupState.DELETING, None, not referenced),
-        (BackupState.FAILED, "StorageError: deletion failed", not referenced),
+        (BackupState.DELETING, "StorageError: deletion failed", not referenced),
     ]
 
 
@@ -1381,3 +1382,37 @@ def test_wrong_export_key_fails_before_restore(
 
     restore.assert_not_called()
     context.locker.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "state,files,cloud,allowed",
+    [
+        ("creating", "completed", "pending", True),
+        ("creating", "pending", "pending", False),
+        ("creating", "failed", "pending", False),
+        ("failed", "completed", "pending", False),
+        ("failed", "completed", "failed", False),
+        ("deleting", "completed", "pending", False),
+        ("created", "completed", "completed", False),  # Missing cloud descriptor.
+    ],
+)
+def test_restore_export_without_cloud_descriptor(state, files, cloud, allowed):
+    layout = make_layout()
+    meta = _backup_metadata()
+    meta.state = BackupState(state)
+    meta.copy_reencrypted = True
+    meta.copy_encryption = {"version": 1, "target": {"key_id": "export-key"}}
+    meta.copy_scopes = {
+        CopyScope.FILES: CopyScopeStatus(files),
+        CopyScope.CLOUD_STORAGE: CopyScopeStatus(cloud),
+    }
+    light = deepcopy(meta)
+    check = layout.export_matches_publication
+    assert not check(meta, light)
+    assert check(meta, light, skip_cloud_storage=True) is allowed
+    assert not check(meta, None, skip_cloud_storage=True)
+    light.copy_reencrypted = False
+    assert not check(meta, light, skip_cloud_storage=True)
+    light.copy_reencrypted = True
+    light.copy_scopes.clear()
+    assert not check(meta, light, skip_cloud_storage=True)

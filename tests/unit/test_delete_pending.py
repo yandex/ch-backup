@@ -616,7 +616,7 @@ def test_partial_deletion_retries_remaining_cloud_files(referenced_legacy_cloud)
         manager.delete("old", purge_partial=False)
     assert blob not in objects
     assert archive in objects
-    assert layout.get_backup("old").state == BackupState.FAILED
+    assert layout.get_backup("old").state == BackupState.DELETING
     storage.delete_files.side_effect = delete_files
     manager.delete("old", purge_partial=False)
     assert archive not in objects
